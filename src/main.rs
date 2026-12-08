@@ -371,8 +371,18 @@ async fn main() {
         Commands::Status { state, port } => (|| {
             let root = compat::locate_state(state)?;
             let up = std::net::TcpStream::connect(("127.0.0.1", port)).is_ok();
+            let service = crate::service::installed();
             println!("State: {}", root.display());
-            println!("Desk: {}", if up { format!("running on http://127.0.0.1:{port}/") } else { "not running (start it with `krino serve`)".into() });
+            if up {
+                println!("Desk: running on http://127.0.0.1:{port}/");
+            } else if service {
+                println!("Desk: not running (service is installed; start it with `krino service start`)");
+            } else {
+                println!("Desk: not running (start it with `krino serve`)");
+            }
+            if service {
+                println!("Service: installed");
+            }
             if root.join("krino.db").is_file() {
                 let db = rusqlite::Connection::open_with_flags(root.join("krino.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
                 match store::Store::verify_audit_in(&db)? {

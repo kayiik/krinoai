@@ -29,38 +29,7 @@ fn install(exe: &Path, state: &Path, port: u16, bind: &str) -> Result<String> {
     let exe_str = exe.display().to_string().trim_start_matches(r"\\?\").to_owned();
     let state_str = state.display().to_string().trim_start_matches(r"\\?\").to_owned();
     let args = format!("serve --bind {bind} --port {port} --state \"{state_str}\"");
-    let xml = format!(
-        r#"<?xml version="1.0" encoding="UTF-16"?>
-<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo>
-    <Description>Krino always-on agent command center</Description>
-  </RegistrationInfo>
-  <Triggers>
-    <LogonTrigger>
-      <Enabled>true</Enabled>
-    </LogonTrigger>
-  </Triggers>
-  <Settings>
-    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
-    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
-    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
-    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
-    <RestartOnFailure>
-      <Interval>PT1M</Interval>
-      <Count>999</Count>
-    </RestartOnFailure>
-    <Enabled>true</Enabled>
-  </Settings>
-  <Actions Context="Author">
-    <Exec>
-      <Command>{}</Command>
-      <Arguments>{}</Arguments>
-    </Exec>
-  </Actions>
-</Task>"#,
-        xml_escape(&exe_str),
-        xml_escape(&args),
-    );
+    let xml = windows_task_xml(&exe_str, &args, &current_user_identity());
     let xml_path = state.join("krino-service-task.xml");
     // schtasks /XML expects UTF-16LE with BOM on Windows.
     let mut utf16 = Vec::with_capacity(2 + xml.len() * 2);
@@ -76,12 +45,91 @@ fn install(exe: &Path, state: &Path, port: u16, bind: &str) -> Result<String> {
     let _ = std::fs::remove_file(&xml_path);
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
-        return Err(internal(format!("Could not install Windows scheduled task: {}", err.trim())));
+        return Err(internal(format!(
+            "Could not install Windows scheduled task: {}\n\
+             The task uses an S4U (non-interactive) logon, which needs administrator rights. \
+             Re-run this from an elevated terminal.",
+            err.trim()
+        )));
     }
     let _ = start();
     Ok(format!(
-        "Installed Windows service task \"Krino\" (auto-starts at logon, restarts on failure, state: {state_str}, bind: {bind}:{port})."
+        "Installed Windows service task \"Krino\" (S4U: runs headless in session 0, auto-starts at logon, restarts on failure, state: {state_str}, bind: {bind}:{port}).\n\
+         Note: the service has no interactive desktop, so browser/terminal windows cannot be opened from the desk."
     ))
+}
+
+/// The logon task XML. `S4U` avoids the interactive session entirely: without it, a console
+/// binary started by Task Scheduler is handed to Windows Terminal on Windows 11 and leaves a
+/// visible terminal window on every logon. `Hidden` is a belt-and-braces setting for hosts where
+/// a console is still allocated.
+#[cfg(windows)]
+fn windows_task_xml(exe_str: &str, args: &str, user: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>Krino always-on agent command center</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>{}</UserId>
+      <LogonType>S4U</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <RestartOnFailure>
+      <Interval>PT1M</Interval>
+      <Count>999</Count>
+    </RestartOnFailure>
+    <Enabled>true</Enabled>
+    <Hidden>true</Hidden>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{}</Command>
+      <Arguments>{}</Arguments>
+    </Exec>
+  </Actions>
+</Task>"#,
+        xml_escape(user),
+        xml_escape(exe_str),
+        xml_escape(args),
+    )
+}
+
+/// Identify the account for the task. A SID is preferred: it survives renames and is
+/// locale-independent, unlike `DOMAIN\user` and the localized `whoami` output.
+#[cfg(windows)]
+fn current_user_identity() -> String {
+    if let Ok(out) = helper_command("whoami").args(["/user", "/fo", "csv", "/nh"]).output() {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some(sid) = text
+                .split('"')
+                .nth(3)
+                .map(str::trim)
+                .filter(|s| s.starts_with("S-1-"))
+            {
+                return sid.to_owned();
+            }
+        }
+    }
+    let user = std::env::var("USERNAME").unwrap_or_else(|_| ".".into());
+    match std::env::var("USERDOMAIN") {
+        Ok(domain) if !domain.is_empty() => format!("{domain}\\{user}"),
+        _ => user,
+    }
 }
 
 #[cfg(windows)]
@@ -313,4 +361,54 @@ fn xml_escape(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+}
+
+/// Whether the always-on service is registered on this host. Reads the OS registry of services;
+/// never starts or stops anything.
+pub fn installed() -> bool {
+    #[cfg(windows)]
+    {
+        return helper_command("schtasks")
+            .args(["/Query", "/TN", "Krino"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return plist_path().is_ok_and(|p| p.is_file());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        return unit_path().is_ok_and(|p| p.is_file());
+    }
+    #[allow(unreachable_code)]
+    false
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_runs_headless_without_a_console_window() {
+        let xml = windows_task_xml(
+            r"C:\Program Files\Krino\krino.exe",
+            r#"serve --bind 127.0.0.1 --port 7878 --state "C:\state""#,
+            r"S-1-5-21-1111-2222-3333-1001",
+        );
+        assert!(xml.contains("<LogonType>S4U</LogonType>"), "must not use InteractiveToken");
+        assert!(xml.contains("<Hidden>true</Hidden>"));
+        assert!(xml.contains("<UserId>S-1-5-21-1111-2222-3333-1001</UserId>"));
+        assert!(xml.contains(r#"<Actions Context="Author">"#));
+        // The principal and the action must agree, or Task Scheduler rejects the XML.
+        assert!(xml.contains(r#"<Principal id="Author">"#));
+    }
+
+    #[test]
+    fn task_xml_escapes_paths_and_identity() {
+        let xml = windows_task_xml(r"C:\A&B\krino.exe", r#"serve --state "C:\x""#, r"DOM\user");
+        assert!(xml.contains(r"C:\A&amp;B\krino.exe"));
+        assert!(xml.contains(r"<UserId>DOM\user</UserId>"));
+        assert!(!xml.contains("A&B"), "unescaped ampersand would break the XML");
+    }
 }
