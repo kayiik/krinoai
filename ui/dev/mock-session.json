@@ -1,0 +1,1573 @@
+{
+  "session": {
+    "id": "s-ratelimit",
+    "name": "T-2 Add rate limiting to the public API",
+    "workspace": "C:\\src\\atlas-api",
+    "origin": "launched",
+    "tool": "agency",
+    "model": "claude-sonnet-4.5",
+    "permissions": "guarded",
+    "parent_id": null,
+    "task_id": 2,
+    "schedule_id": null,
+    "state": "running",
+    "waiting": null,
+    "status": "active",
+    "waiting_reason": null,
+    "activity": "Editing src/gateway/limiter.rs: per-token buckets",
+    "activity_at": "2026-11-24T22:29:00Z",
+    "attention": null,
+    "workflow": {
+      "current": "rate-limit-api",
+      "items": {
+        "rate-limit-api": {
+          "schemaVersion": 1,
+          "revision": 14,
+          "startedAt": "2026-11-24T21:10:00Z",
+          "updatedAt": "2026-11-24T22:28:30Z",
+          "workflowId": "rate-limit-api",
+          "title": "Add rate limiting to the public API",
+          "sourceSkill": "delivery-kit:kit-do",
+          "state": "active",
+          "phases": [
+            {
+              "id": "understand",
+              "title": "Understand"
+            },
+            {
+              "id": "design",
+              "title": "Design"
+            },
+            {
+              "id": "build",
+              "title": "Build"
+            },
+            {
+              "id": "review",
+              "title": "Review"
+            },
+            {
+              "id": "ship",
+              "title": "Ship"
+            }
+          ],
+          "steps": [
+            {
+              "id": "read",
+              "phaseId": "understand",
+              "title": "Read the request and the gateway code",
+              "state": "done"
+            },
+            {
+              "id": "map",
+              "phaseId": "understand",
+              "title": "Map public endpoints and their callers",
+              "state": "done",
+              "detail": "41 public routes across 6 services."
+            },
+            {
+              "id": "options",
+              "phaseId": "design",
+              "title": "Compare limiter algorithms",
+              "state": "done",
+              "skill": "delivery-kit:design",
+              "reviewers": [
+                {
+                  "id": "arch",
+                  "name": "Architecture review",
+                  "state": "done",
+                  "result": "Token bucket approved"
+                },
+                {
+                  "id": "alt",
+                  "name": "Sliding-window prototype",
+                  "state": "failed",
+                  "result": "p99 +38% under burst"
+                }
+              ]
+            },
+            {
+              "id": "confirm",
+              "phaseId": "design",
+              "title": "Confirm limits with the operator",
+              "state": "done",
+              "detail": "100 req/min, burst 20, keyed by API token."
+            },
+            {
+              "id": "core",
+              "phaseId": "build",
+              "title": "Implement the token-bucket limiter",
+              "state": "done"
+            },
+            {
+              "id": "wire",
+              "phaseId": "build",
+              "title": "Wire the limiter into the gateway middleware",
+              "state": "working",
+              "skill": "rust",
+              "detail": "Per-token buckets in a sharded map; 429 responses carry Retry-After.",
+              "reviewers": [
+                {
+                  "id": "bench",
+                  "name": "Benchmark agent",
+                  "agentId": "agent-7",
+                  "state": "working"
+                },
+                {
+                  "id": "lint",
+                  "name": "Clippy pass",
+                  "state": "done",
+                  "result": "No warnings"
+                },
+                {
+                  "id": "compat",
+                  "name": "Compatibility check",
+                  "state": "waiting"
+                }
+              ]
+            },
+            {
+              "id": "tests",
+              "phaseId": "build",
+              "title": "Add unit and load tests",
+              "state": "planned"
+            },
+            {
+              "id": "docs",
+              "phaseId": "build",
+              "title": "Document the 429 contract",
+              "state": "skipped",
+              "detail": "Covered by T-1."
+            },
+            {
+              "id": "code-review",
+              "phaseId": "review",
+              "title": "Parallel code review",
+              "state": "planned",
+              "reviewers": [
+                {
+                  "id": "sec",
+                  "name": "Security",
+                  "state": "planned"
+                },
+                {
+                  "id": "perf",
+                  "name": "Performance",
+                  "state": "planned"
+                },
+                {
+                  "id": "api",
+                  "name": "API design",
+                  "state": "planned"
+                }
+              ]
+            },
+            {
+              "id": "fixups",
+              "phaseId": "review",
+              "title": "Address review findings",
+              "state": "planned"
+            },
+            {
+              "id": "pr",
+              "phaseId": "ship",
+              "title": "Open the pull request",
+              "state": "planned"
+            },
+            {
+              "id": "green",
+              "phaseId": "ship",
+              "title": "Get checks green",
+              "state": "planned"
+            }
+          ],
+          "currentStepId": "wire",
+          "ticket": {
+            "label": "#482 Rate limit the public API",
+            "url": "https://github.com/example/atlas/issues/482",
+            "state": "open"
+          },
+          "pullRequest": {
+            "label": "PR #511",
+            "url": "https://github.com/example/atlas/pull/511",
+            "state": "draft"
+          },
+          "checks": {
+            "completed": 7,
+            "total": 9,
+            "running": 1,
+            "failed": 1,
+            "url": "https://github.com/example/atlas/pull/511/checks"
+          },
+          "branch": "feature/rate-limit-public-api",
+          "skillsUsed": [
+            "delivery-kit:kit-do",
+            "delivery-kit:design",
+            "rust"
+          ],
+          "items": [
+            {
+              "id": "W1",
+              "title": "Limiter core",
+              "kind": "wave",
+              "phaseId": "build",
+              "state": "done",
+              "pullRequest": {
+                "label": "#505",
+                "url": "https://github.com/example/atlas/pull/505"
+              },
+              "checks": {
+                "completed": 9,
+                "total": 9,
+                "running": 0,
+                "failed": 0
+              }
+            },
+            {
+              "id": "W2",
+              "title": "Gateway middleware",
+              "kind": "wave",
+              "phaseId": "build",
+              "state": "working",
+              "dependsOn": [
+                "W1"
+              ],
+              "pullRequest": {
+                "label": "#511",
+                "url": "https://github.com/example/atlas/pull/511"
+              },
+              "checks": {
+                "completed": 7,
+                "total": 9,
+                "running": 1,
+                "failed": 1
+              },
+              "sessionId": "s-bench"
+            },
+            {
+              "id": "W3",
+              "title": "Per-plan burst config",
+              "kind": "wave",
+              "phaseId": "build",
+              "state": "waiting",
+              "dependsOn": [
+                "W1"
+              ],
+              "detail": "Waits for the plan schema change."
+            },
+            {
+              "id": "W4",
+              "title": "Load tests at 5k rps",
+              "kind": "wave",
+              "phaseId": "build",
+              "state": "planned",
+              "dependsOn": [
+                "W2",
+                "W3"
+              ]
+            },
+            {
+              "id": "W5",
+              "title": "Staged rollout",
+              "kind": "wave",
+              "state": "planned",
+              "dependsOn": [
+                "W4"
+              ]
+            }
+          ]
+        },
+        "triage-gateway-errors": {
+          "schemaVersion": 1,
+          "revision": 6,
+          "startedAt": "2026-11-24T20:00:00Z",
+          "updatedAt": "2026-11-24T20:55:00Z",
+          "workflowId": "triage-gateway-errors",
+          "title": "Triage the gateway 5xx spike",
+          "sourceSkill": "delivery-kit:investigate",
+          "state": "complete",
+          "phases": [
+            {
+              "id": "collect",
+              "title": "Collect"
+            },
+            {
+              "id": "analyze",
+              "title": "Analyze"
+            },
+            {
+              "id": "report",
+              "title": "Report"
+            }
+          ],
+          "steps": [
+            {
+              "id": "logs",
+              "phaseId": "collect",
+              "title": "Pull gateway logs",
+              "state": "done"
+            },
+            {
+              "id": "cluster",
+              "phaseId": "analyze",
+              "title": "Cluster errors by route",
+              "state": "done"
+            },
+            {
+              "id": "write",
+              "phaseId": "report",
+              "title": "Write findings",
+              "state": "done"
+            }
+          ],
+          "skillsUsed": [
+            "delivery-kit:investigate"
+          ],
+          "outcome": "The spike came from unbounded retries by one client; rate limiting (T-2) addresses it."
+        }
+      }
+    },
+    "children": [
+      "s-bench",
+      "s-notes"
+    ],
+    "runs": 3,
+    "created_at": "2026-11-24T20:58:00Z",
+    "updated_at": "2026-11-24T22:29:00Z",
+    "agent_id": "coder",
+    "agent_name": "Coder"
+  },
+  "runs": [
+    {
+      "id": 40,
+      "session_id": "s-ratelimit",
+      "kind": "start",
+      "pid": 4120,
+      "permissions": "guarded",
+      "started_at": "2026-11-24T20:58:00Z",
+      "ended_at": "2026-11-24T21:02:10Z",
+      "exit_code": 1,
+      "outcome": "failed"
+    },
+    {
+      "id": 41,
+      "session_id": "s-ratelimit",
+      "kind": "resume",
+      "pid": 5532,
+      "permissions": "guarded+publish",
+      "started_at": "2026-11-24T21:05:00Z",
+      "ended_at": "2026-11-24T21:40:00Z",
+      "exit_code": 0,
+      "outcome": "idle"
+    },
+    {
+      "id": 42,
+      "session_id": "s-ratelimit",
+      "kind": "children",
+      "pid": 7781,
+      "permissions": "guarded",
+      "started_at": "2026-11-24T22:10:00Z",
+      "ended_at": null,
+      "exit_code": null,
+      "outcome": null
+    }
+  ],
+  "events": [
+    {
+      "id": 101,
+      "at": "2026-11-24T20:58:00Z",
+      "session_id": "s-ratelimit",
+      "run_id": 40,
+      "type": "RUN_STARTED",
+      "threadId": "s-ratelimit",
+      "runId": 40
+    },
+    {
+      "id": 102,
+      "at": "2026-11-24T20:58:01Z",
+      "session_id": "s-ratelimit",
+      "run_id": 40,
+      "type": "CUSTOM",
+      "name": "krino.prompt",
+      "value": {
+        "kind": "start",
+        "text": "You own task T-2: Add rate limiting to the public API.\n\nBrief: Public endpoints need per-token rate limits (default 100 requests/min, burst 20) that answer 429 with Retry-After. Split the work if it helps; ask before changing public contracts.\n\nPermissions: guarded. Do not publish or contact anyone unless the task says so; ask first."
+      }
+    },
+    {
+      "id": 103,
+      "at": "2026-11-24T20:58:05Z",
+      "session_id": "s-ratelimit",
+      "run_id": 40,
+      "type": "STEP_STARTED",
+      "stepName": "turn 1"
+    },
+    {
+      "id": 104,
+      "at": "2026-11-24T20:58:20Z",
+      "session_id": "s-ratelimit",
+      "run_id": 40,
+      "type": "TEXT_MESSAGE_START",
+      "messageId": "m1",
+      "role": "assistant"
+    },
+    {
+      "id": 105,
+      "at": "2026-11-24T20:58:20Z",
+      "session_id": "s-ratelimit",
+      "run_id": 40,
+      "type": "TEXT_MESSAGE_CONTENT",
+      "messageId": "m1",
+      "delta": "I'll read the gateway middleware first."
+    },
+    {
+      "id": 106,
+      "at": "2026-11-24T20:58:20Z",
+      "session_id": "s-ratelimit",
+      "run_id": 40,
+      "type": "TEXT_MESSAGE_END",
+      "messageId": "m1"
+    },
+    {
+      "id": 107,
+      "at": "2026-11-24T21:02:10Z",
+      "session_id": "s-ratelimit",
+      "run_id": 40,
+      "type": "RUN_ERROR",
+      "message": "copilot exited with code 1: the model provider rate-limited the request (429)"
+    },
+    {
+      "id": 108,
+      "at": "2026-11-24T21:05:00Z",
+      "session_id": "s-ratelimit",
+      "run_id": 41,
+      "type": "RUN_STARTED",
+      "threadId": "s-ratelimit",
+      "runId": 41
+    },
+    {
+      "id": 109,
+      "at": "2026-11-24T21:05:01Z",
+      "session_id": "s-ratelimit",
+      "run_id": 41,
+      "type": "CUSTOM",
+      "name": "krino.prompt",
+      "value": {
+        "kind": "resume",
+        "text": "Continue where you left off."
+      }
+    },
+    {
+      "id": 110,
+      "at": "2026-11-24T21:05:10Z",
+      "session_id": "s-ratelimit",
+      "run_id": 41,
+      "type": "TOOL_CALL_START",
+      "toolCallId": "t1",
+      "toolCallName": "krino-state",
+      "title": "Krino state"
+    },
+    {
+      "id": 111,
+      "at": "2026-11-24T21:05:10Z",
+      "session_id": "s-ratelimit",
+      "run_id": 41,
+      "type": "TOOL_CALL_ARGS",
+      "toolCallId": "t1",
+      "delta": "{}"
+    },
+    {
+      "id": 112,
+      "at": "2026-11-24T21:05:10Z",
+      "session_id": "s-ratelimit",
+      "run_id": 41,
+      "type": "TOOL_CALL_END",
+      "toolCallId": "t1"
+    },
+    {
+      "id": 113,
+      "at": "2026-11-24T21:05:10Z",
+      "session_id": "s-ratelimit",
+      "run_id": 41,
+      "type": "TOOL_CALL_RESULT",
+      "toolCallId": "t1",
+      "content": "{\"you\": {\"session\": \"s-ratelimit\", \"task\": \"T-2\"}, \"workspace\": {\"open_tasks\": 6, \"claims\": []}}",
+      "success": true
+    },
+    {
+      "id": 114,
+      "at": "2026-11-24T21:05:40Z",
+      "session_id": "s-ratelimit",
+      "run_id": 41,
+      "type": "TOOL_CALL_START",
+      "toolCallId": "t2",
+      "toolCallName": "view",
+      "title": "View src/gateway/middleware.rs"
+    },
+    {
+      "id": 115,
+      "at": "2026-11-24T21:05:40Z",
+      "session_id": "s-ratelimit",
+      "run_id": 41,
+      "type": "TOOL_CALL_ARGS",
+      "toolCallId": "t2",
+      "delta": "{\"path\": \"src/gateway/middleware.rs\"}"
+    },
+    {
+      "id": 116,
+      "at": "2026-11-24T21:05:40Z",
+      "session_id": "s-ratelimit",
+      "run_id": 41,
+      "type": "TOOL_CALL_END",
+      "toolCallId": "t2"
+    },
+    {
+      "id": 117,
+      "at": "2026-11-24T21:05:40Z",
+      "session_id": "s-ratelimit",
+      "run_id": 41,
+      "type": "TOOL_CALL_RESULT",
+      "toolCallId": "t2",
+      "content": "pub fn layer(cfg: &Config) -> Stack {\n    Stack::new()\n        .with(auth::layer(cfg))\n        .with(trace::layer())\n}",
+      "success": true
+    },
+    {
+      "id": 118,
+      "at": "2026-11-24T21:07:00Z",
+      "session_id": "s-ratelimit",
+      "run_id": 41,
+      "type": "TEXT_MESSAGE_START",
+      "messageId": "m2",
+      "role": "assistant"
+    },
+    {
+      "id": 119,
+      "at": "2026-11-24T21:07:00Z",
+      "session_id": "s-ratelimit",
+      "run_id": 41,
+      "type": "TEXT_MESSAGE_CONTENT",
+      "messageId": "m2",
+      "delta": "The gateway already has a per-request middleware stack, so a **token bucket** per API token fits cleanly:\n\n"
+    },
+    {
+      "id": 120,
+      "at": "2026-11-24T21:07:00Z",
+      "session_id": "s-ratelimit",
+      "run_id": 41,
+      "type": "TEXT_MESSAGE_CONTENT",
+      "messageId": "m2",
+      "delta": "- `Limiter::check(token)` returns `Allow` or `Deny { retry_after }`\n- buckets live in a sharded map\n- 429 responses carry `Retry-After`\n\nI'll publish a workflow so you can follow the phases."
+    },
+    {
+      "id": 121,
+      "at": "2026-11-24T21:07:00Z",
+      "session_id": "s-ratelimit",
+      "run_id": 41,
+      "type": "TEXT_MESSAGE_END",
+      "messageId": "m2"
+    },
+    {
+      "id": 122,
+      "at": "2026-11-24T21:10:00Z",
+      "session_id": "s-ratelimit",
+      "run_id": 41,
+      "type": "TOOL_CALL_START",
+      "toolCallId": "t3",
+      "toolCallName": "krino-update_workflow",
+      "title": "Update workflow"
+    },
+    {
+      "id": 123,
+      "at": "2026-11-24T21:10:00Z",
+      "session_id": "s-ratelimit",
+      "run_id": 41,
+      "type": "TOOL_CALL_ARGS",
+      "toolCallId": "t3",
+      "delta": "{\"expectedRevision\": 0, \"mutationId\": \"wf-1\", \"workflow\": {\"workflowId\": \"rate-limit-api\", \"title\": \"Add rate limiting to the public API\", \"state\": \"active\"}}"
+    },
+    {
+      "id": 124,
+      "at": "2026-11-24T21:10:00Z",
+      "session_id": "s-ratelimit",
+      "run_id": 41,
+      "type": "TOOL_CALL_END",
+      "toolCallId": "t3"
+    },
+    {
+      "id": 125,
+      "at": "2026-11-24T21:10:00Z",
+      "session_id": "s-ratelimit",
+      "run_id": 41,
+      "type": "TOOL_CALL_RESULT",
+      "toolCallId": "t3",
+      "content": "{\"revision\": 1}",
+      "success": true
+    },
+    {
+      "id": 126,
+      "at": "2026-11-24T21:10:01Z",
+      "session_id": "s-ratelimit",
+      "run_id": 41,
+      "type": "STATE_SNAPSHOT",
+      "snapshot": {
+        "workflow": {
+          "schemaVersion": 1,
+          "revision": 1,
+          "startedAt": "2026-11-24T21:10:00Z",
+          "updatedAt": "2026-11-24T22:28:30Z",
+          "workflowId": "rate-limit-api",
+          "title": "Add rate limiting to the public API",
+          "sourceSkill": "delivery-kit:kit-do",
+          "state": "active",
+          "phases": [
+            {
+              "id": "understand",
+              "title": "Understand"
+            },
+            {
+              "id": "design",
+              "title": "Design"
+            },
+            {
+              "id": "build",
+              "title": "Build"
+            },
+            {
+              "id": "review",
+              "title": "Review"
+            },
+            {
+              "id": "ship",
+              "title": "Ship"
+            }
+          ],
+          "steps": [
+            {
+              "id": "read",
+              "phaseId": "understand",
+              "title": "Read the request and the gateway code",
+              "state": "done"
+            },
+            {
+              "id": "map",
+              "phaseId": "understand",
+              "title": "Map public endpoints and their callers",
+              "state": "done",
+              "detail": "41 public routes across 6 services."
+            },
+            {
+              "id": "options",
+              "phaseId": "design",
+              "title": "Compare limiter algorithms",
+              "state": "done",
+              "skill": "delivery-kit:design",
+              "reviewers": [
+                {
+                  "id": "arch",
+                  "name": "Architecture review",
+                  "state": "done",
+                  "result": "Token bucket approved"
+                },
+                {
+                  "id": "alt",
+                  "name": "Sliding-window prototype",
+                  "state": "failed",
+                  "result": "p99 +38% under burst"
+                }
+              ]
+            },
+            {
+              "id": "confirm",
+              "phaseId": "design",
+              "title": "Confirm limits with the operator",
+              "state": "done",
+              "detail": "100 req/min, burst 20, keyed by API token."
+            },
+            {
+              "id": "core",
+              "phaseId": "build",
+              "title": "Implement the token-bucket limiter",
+              "state": "done"
+            },
+            {
+              "id": "wire",
+              "phaseId": "build",
+              "title": "Wire the limiter into the gateway middleware",
+              "state": "working",
+              "skill": "rust",
+              "detail": "Per-token buckets in a sharded map; 429 responses carry Retry-After.",
+              "reviewers": [
+                {
+                  "id": "bench",
+                  "name": "Benchmark agent",
+                  "agentId": "agent-7",
+                  "state": "working"
+                },
+                {
+                  "id": "lint",
+                  "name": "Clippy pass",
+                  "state": "done",
+                  "result": "No warnings"
+                },
+                {
+                  "id": "compat",
+                  "name": "Compatibility check",
+                  "state": "waiting"
+                }
+              ]
+            },
+            {
+              "id": "tests",
+              "phaseId": "build",
+              "title": "Add unit and load tests",
+              "state": "planned"
+            },
+            {
+              "id": "docs",
+              "phaseId": "build",
+              "title": "Document the 429 contract",
+              "state": "skipped",
+              "detail": "Covered by T-1."
+            },
+            {
+              "id": "code-review",
+              "phaseId": "review",
+              "title": "Parallel code review",
+              "state": "planned",
+              "reviewers": [
+                {
+                  "id": "sec",
+                  "name": "Security",
+                  "state": "planned"
+                },
+                {
+                  "id": "perf",
+                  "name": "Performance",
+                  "state": "planned"
+                },
+                {
+                  "id": "api",
+                  "name": "API design",
+                  "state": "planned"
+                }
+              ]
+            },
+            {
+              "id": "fixups",
+              "phaseId": "review",
+              "title": "Address review findings",
+              "state": "planned"
+            },
+            {
+              "id": "pr",
+              "phaseId": "ship",
+              "title": "Open the pull request",
+              "state": "planned"
+            },
+            {
+              "id": "green",
+              "phaseId": "ship",
+              "title": "Get checks green",
+              "state": "planned"
+            }
+          ],
+          "currentStepId": "read",
+          "ticket": {
+            "label": "#482 Rate limit the public API",
+            "url": "https://github.com/example/atlas/issues/482",
+            "state": "open"
+          },
+          "pullRequest": {
+            "label": "PR #511",
+            "url": "https://github.com/example/atlas/pull/511",
+            "state": "draft"
+          },
+          "checks": {
+            "completed": 7,
+            "total": 9,
+            "running": 1,
+            "failed": 1,
+            "url": "https://github.com/example/atlas/pull/511/checks"
+          },
+          "branch": "feature/rate-limit-public-api",
+          "skillsUsed": [
+            "delivery-kit:kit-do",
+            "delivery-kit:design",
+            "rust"
+          ],
+          "items": [
+            {
+              "id": "W1",
+              "title": "Limiter core",
+              "kind": "wave",
+              "phaseId": "build",
+              "state": "done",
+              "pullRequest": {
+                "label": "#505",
+                "url": "https://github.com/example/atlas/pull/505"
+              },
+              "checks": {
+                "completed": 9,
+                "total": 9,
+                "running": 0,
+                "failed": 0
+              }
+            },
+            {
+              "id": "W2",
+              "title": "Gateway middleware",
+              "kind": "wave",
+              "phaseId": "build",
+              "state": "working",
+              "dependsOn": [
+                "W1"
+              ],
+              "pullRequest": {
+                "label": "#511",
+                "url": "https://github.com/example/atlas/pull/511"
+              },
+              "checks": {
+                "completed": 7,
+                "total": 9,
+                "running": 1,
+                "failed": 1
+              },
+              "sessionId": "s-bench"
+            },
+            {
+              "id": "W3",
+              "title": "Per-plan burst config",
+              "kind": "wave",
+              "phaseId": "build",
+              "state": "waiting",
+              "dependsOn": [
+                "W1"
+              ],
+              "detail": "Waits for the plan schema change."
+            },
+            {
+              "id": "W4",
+              "title": "Load tests at 5k rps",
+              "kind": "wave",
+              "phaseId": "build",
+              "state": "planned",
+              "dependsOn": [
+                "W2",
+                "W3"
+              ]
+            },
+            {
+              "id": "W5",
+              "title": "Staged rollout",
+              "kind": "wave",
+              "state": "planned",
+              "dependsOn": [
+                "W4"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 127,
+      "at": "2026-11-24T21:12:00Z",
+      "session_id": "s-ratelimit",
+      "run_id": 41,
+      "type": "CUSTOM",
+      "name": "krino.task",
+      "value": {
+        "code": "T-7",
+        "title": "Benchmark limiter algorithms",
+        "action": "created"
+      }
+    },
+    {
+      "id": 128,
+      "at": "2026-11-24T21:12:00Z",
+      "session_id": "s-ratelimit",
+      "run_id": 41,
+      "type": "CUSTOM",
+      "name": "krino.task",
+      "value": {
+        "code": "T-8",
+        "title": "Load-test the gateway at 5k rps",
+        "action": "created"
+      }
+    },
+    {
+      "id": 129,
+      "at": "2026-11-24T21:30:00Z",
+      "session_id": "s-ratelimit",
+      "run_id": 41,
+      "type": "TOOL_CALL_START",
+      "toolCallId": "t4",
+      "toolCallName": "powershell",
+      "title": "Run cargo test -p limiter"
+    },
+    {
+      "id": 130,
+      "at": "2026-11-24T21:30:00Z",
+      "session_id": "s-ratelimit",
+      "run_id": 41,
+      "type": "TOOL_CALL_ARGS",
+      "toolCallId": "t4",
+      "delta": "{\"command\": \"cargo test -p limiter\"}"
+    },
+    {
+      "id": 131,
+      "at": "2026-11-24T21:30:00Z",
+      "session_id": "s-ratelimit",
+      "run_id": 41,
+      "type": "TOOL_CALL_END",
+      "toolCallId": "t4"
+    },
+    {
+      "id": 132,
+      "at": "2026-11-24T21:30:00Z",
+      "session_id": "s-ratelimit",
+      "run_id": 41,
+      "type": "TOOL_CALL_RESULT",
+      "toolCallId": "t4",
+      "content": "running 12 tests\ntest bucket::allows_burst ... ok\ntest window::refill_after_idle ... FAILED\ntest window::refill_partial ... FAILED\n\ntest result: FAILED. 10 passed; 2 failed",
+      "success": false
+    },
+    {
+      "id": 133,
+      "at": "2026-11-24T21:31:00Z",
+      "session_id": "s-ratelimit",
+      "run_id": 41,
+      "type": "TEXT_MESSAGE_START",
+      "messageId": "m3",
+      "role": "assistant"
+    },
+    {
+      "id": 134,
+      "at": "2026-11-24T21:31:00Z",
+      "session_id": "s-ratelimit",
+      "run_id": 41,
+      "type": "TEXT_MESSAGE_CONTENT",
+      "messageId": "m3",
+      "delta": "Two tests fail because the refill math used whole seconds. Switching to fractional refill based on `Instant`."
+    },
+    {
+      "id": 135,
+      "at": "2026-11-24T21:31:00Z",
+      "session_id": "s-ratelimit",
+      "run_id": 41,
+      "type": "TEXT_MESSAGE_END",
+      "messageId": "m3"
+    },
+    {
+      "id": 136,
+      "at": "2026-11-24T21:38:00Z",
+      "session_id": "s-ratelimit",
+      "run_id": 41,
+      "type": "CUSTOM",
+      "name": "krino.mail",
+      "value": {
+        "to": "all",
+        "subject": "Heads-up: editing the gateway middleware"
+      }
+    },
+    {
+      "id": 137,
+      "at": "2026-11-24T21:40:00Z",
+      "session_id": "s-ratelimit",
+      "run_id": 41,
+      "type": "RUN_FINISHED",
+      "threadId": "s-ratelimit",
+      "runId": 41,
+      "result": {
+        "exitCode": 0,
+        "usage": {
+          "input_tokens": 182340,
+          "output_tokens": 9120
+        }
+      }
+    },
+    {
+      "id": 138,
+      "at": "2026-11-24T22:10:00Z",
+      "session_id": "s-ratelimit",
+      "run_id": 42,
+      "type": "RUN_STARTED",
+      "threadId": "s-ratelimit",
+      "runId": 42
+    },
+    {
+      "id": 139,
+      "at": "2026-11-24T22:10:01Z",
+      "session_id": "s-ratelimit",
+      "run_id": 42,
+      "type": "CUSTOM",
+      "name": "krino.prompt",
+      "value": {
+        "kind": "children",
+        "text": "Your child sessions reported back:\n- Draft rollout notes (idle): Wrote docs/rollout/rate-limits.md with the staged rollout plan.\n- Benchmark token bucket vs sliding window (running): still running."
+      }
+    },
+    {
+      "id": 140,
+      "at": "2026-11-24T22:12:00Z",
+      "session_id": "s-ratelimit",
+      "run_id": 42,
+      "type": "CUSTOM",
+      "name": "krino.prompt",
+      "value": {
+        "kind": "message",
+        "text": "Keep the default at 100 req/min, but make the burst configurable per plan."
+      }
+    },
+    {
+      "id": 141,
+      "at": "2026-11-24T22:12:30Z",
+      "session_id": "s-ratelimit",
+      "run_id": 42,
+      "type": "TEXT_MESSAGE_START",
+      "messageId": "m4",
+      "role": "assistant"
+    },
+    {
+      "id": 142,
+      "at": "2026-11-24T22:12:30Z",
+      "session_id": "s-ratelimit",
+      "run_id": 42,
+      "type": "TEXT_MESSAGE_CONTENT",
+      "messageId": "m4",
+      "delta": "Got it: burst becomes a per-plan setting (`plans.<name>.burst`), default 20."
+    },
+    {
+      "id": 143,
+      "at": "2026-11-24T22:12:30Z",
+      "session_id": "s-ratelimit",
+      "run_id": 42,
+      "type": "TEXT_MESSAGE_END",
+      "messageId": "m4"
+    },
+    {
+      "id": 144,
+      "at": "2026-11-24T22:28:30Z",
+      "session_id": "s-ratelimit",
+      "run_id": 42,
+      "type": "TOOL_CALL_START",
+      "toolCallId": "t5",
+      "toolCallName": "edit",
+      "title": "Edit src/gateway/limiter.rs"
+    },
+    {
+      "id": 145,
+      "at": "2026-11-24T22:28:30Z",
+      "session_id": "s-ratelimit",
+      "run_id": 42,
+      "type": "TOOL_CALL_ARGS",
+      "toolCallId": "t5",
+      "delta": "{\"path\": \"src/gateway/limiter.rs\", \"old_str\": \"let burst = 20;\", \"new_str\": \"let burst = plan.burst.unwrap_or(20);\"}"
+    }
+  ],
+  "questions": [
+    {
+      "id": "qs_r4t3l1m1t0",
+      "session_id": "s-ratelimit",
+      "title": "Rate limit defaults",
+      "round": 1,
+      "state": "closed",
+      "summary": "Default 100 req/min with burst 20; 429 with Retry-After; limits keyed by API token.",
+      "questions": [
+        {
+          "id": "q-limit",
+          "headline": "Default limit per token?",
+          "choices": [
+            {
+              "id": "100",
+              "label": "100 req/min",
+              "recommended": true
+            },
+            {
+              "id": "300",
+              "label": "300 req/min"
+            }
+          ],
+          "answer": {
+            "kind": "choice",
+            "choice_id": "100"
+          }
+        },
+        {
+          "id": "q-key",
+          "headline": "Key limits by API token or by client IP?",
+          "choices": [
+            {
+              "id": "token",
+              "label": "API token",
+              "recommended": true
+            },
+            {
+              "id": "ip",
+              "label": "Client IP"
+            }
+          ],
+          "answer": {
+            "kind": "own",
+            "words": "API token, but fall back to the IP for anonymous calls."
+          }
+        },
+        {
+          "id": "q-headers",
+          "headline": "Expose X-RateLimit-* headers?",
+          "choices": [
+            {
+              "id": "yes",
+              "label": "Yes"
+            },
+            {
+              "id": "no",
+              "label": "No"
+            }
+          ],
+          "answer": {
+            "kind": "agent"
+          }
+        },
+        {
+          "id": "q-sdk",
+          "headline": "Update the SDKs in the same change?",
+          "owner": "SDK team",
+          "choices": [],
+          "answer": {
+            "kind": "owner"
+          },
+          "withdrawn": false
+        }
+      ]
+    }
+  ],
+  "output": [],
+  "children": [
+    {
+      "id": "s-bench",
+      "name": "Benchmark token bucket vs sliding window",
+      "workspace": "C:\\src\\atlas-api",
+      "origin": "launched",
+      "tool": "agency",
+      "model": "claude-sonnet-4.5",
+      "permissions": "guarded",
+      "parent_id": "s-ratelimit",
+      "task_id": null,
+      "schedule_id": null,
+      "state": "running",
+      "waiting": null,
+      "status": "active",
+      "waiting_reason": null,
+      "activity": "cargo bench --bench limiter (suite 3 of 4)",
+      "activity_at": "2026-11-24T22:29:40Z",
+      "attention": null,
+      "workflow": null,
+      "children": [],
+      "runs": 1,
+      "created_at": "2026-11-24T22:05:00Z",
+      "updated_at": "2026-11-24T22:29:40Z",
+      "agent_id": "coder",
+      "agent_name": "Coder"
+    },
+    {
+      "id": "s-notes",
+      "name": "Draft rollout notes",
+      "workspace": "C:\\src\\atlas-api",
+      "origin": "launched",
+      "tool": "agency",
+      "model": "claude-sonnet-4.5",
+      "permissions": "guarded",
+      "parent_id": "s-ratelimit",
+      "task_id": null,
+      "schedule_id": null,
+      "state": "idle",
+      "waiting": null,
+      "status": "ready",
+      "waiting_reason": null,
+      "activity": "Wrote docs/rollout/rate-limits.md",
+      "activity_at": "2026-11-24T22:16:00Z",
+      "attention": null,
+      "workflow": null,
+      "children": [],
+      "runs": 1,
+      "created_at": "2026-11-24T22:05:00Z",
+      "updated_at": "2026-11-24T22:16:00Z",
+      "agent_id": "coder",
+      "agent_name": "Coder"
+    }
+  ],
+  "_mock": {
+    "note": "Only used by ?mock=1. stream: played back as live SSE events. sessions: timelines of particular sessions. generic_*: timeline for every other session.",
+    "stream": [
+      {
+        "id": 1001,
+        "session_id": "s-ratelimit",
+        "run_id": 42,
+        "type": "TOOL_CALL_END",
+        "toolCallId": "t5"
+      },
+      {
+        "id": 1002,
+        "session_id": "s-ratelimit",
+        "run_id": 42,
+        "type": "TOOL_CALL_RESULT",
+        "toolCallId": "t5",
+        "content": "Edited 1 file (+3 -1)",
+        "success": true
+      },
+      {
+        "id": 1003,
+        "session_id": "s-ratelimit",
+        "run_id": 42,
+        "type": "TOOL_CALL_START",
+        "toolCallId": "t6",
+        "toolCallName": "powershell",
+        "title": "Run cargo test -p limiter"
+      },
+      {
+        "id": 1004,
+        "session_id": "s-ratelimit",
+        "run_id": 42,
+        "type": "TOOL_CALL_ARGS",
+        "toolCallId": "t6",
+        "delta": "{\"command\": \"cargo test -p limiter\"}"
+      },
+      {
+        "id": 1005,
+        "session_id": "s-ratelimit",
+        "run_id": 42,
+        "type": "TOOL_CALL_END",
+        "toolCallId": "t6"
+      },
+      {
+        "id": 1006,
+        "session_id": "s-ratelimit",
+        "run_id": 42,
+        "type": "TOOL_CALL_RESULT",
+        "toolCallId": "t6",
+        "content": "running 12 tests\n...\ntest result: ok. 12 passed; 0 failed",
+        "success": true
+      },
+      {
+        "id": 1007,
+        "session_id": "s-ratelimit",
+        "run_id": 42,
+        "type": "TEXT_MESSAGE_START",
+        "messageId": "m5",
+        "role": "assistant"
+      },
+      {
+        "id": 1008,
+        "session_id": "s-ratelimit",
+        "run_id": 42,
+        "type": "TEXT_MESSAGE_CONTENT",
+        "messageId": "m5",
+        "delta": "All 12 limiter tests pass now. "
+      },
+      {
+        "id": 1009,
+        "session_id": "s-ratelimit",
+        "run_id": 42,
+        "type": "TEXT_MESSAGE_CONTENT",
+        "messageId": "m5",
+        "delta": "Next: wiring the middleware into the public router."
+      },
+      {
+        "id": 1010,
+        "session_id": "s-ratelimit",
+        "run_id": 42,
+        "type": "TEXT_MESSAGE_END",
+        "messageId": "m5"
+      }
+    ],
+    "generic_runs": [
+      {
+        "id": 7,
+        "kind": "start",
+        "permissions": "guarded",
+        "started_at": "2026-11-24T21:00:00Z",
+        "ended_at": "2026-11-24T21:02:00Z",
+        "exit_code": 0,
+        "outcome": "idle"
+      }
+    ],
+    "generic_events": [
+      {
+        "id": 1,
+        "at": "2026-11-24T21:00:00Z",
+        "type": "RUN_STARTED",
+        "runId": 7,
+        "run_id": 7
+      },
+      {
+        "id": 2,
+        "at": "2026-11-24T21:00:01Z",
+        "type": "CUSTOM",
+        "run_id": 7,
+        "name": "krino.prompt",
+        "value": {
+          "kind": "start",
+          "text": "Mock timeline shared by every session except s-ratelimit."
+        }
+      },
+      {
+        "id": 3,
+        "at": "2026-11-24T21:00:30Z",
+        "type": "TOOL_CALL_START",
+        "run_id": 7,
+        "toolCallId": "g1",
+        "toolCallName": "grep",
+        "title": "Search the workspace"
+      },
+      {
+        "id": 4,
+        "at": "2026-11-24T21:00:31Z",
+        "type": "TOOL_CALL_ARGS",
+        "run_id": 7,
+        "toolCallId": "g1",
+        "delta": "{\"pattern\": \"TODO\"}"
+      },
+      {
+        "id": 5,
+        "at": "2026-11-24T21:00:32Z",
+        "type": "TOOL_CALL_RESULT",
+        "run_id": 7,
+        "toolCallId": "g1",
+        "content": "3 matches",
+        "success": true
+      },
+      {
+        "id": 6,
+        "at": "2026-11-24T21:01:00Z",
+        "type": "TEXT_MESSAGE_START",
+        "run_id": 7,
+        "messageId": "g-m1",
+        "role": "assistant"
+      },
+      {
+        "id": 7,
+        "at": "2026-11-24T21:01:00Z",
+        "type": "TEXT_MESSAGE_CONTENT",
+        "run_id": 7,
+        "messageId": "g-m1",
+        "delta": "Looked around; details are in the mock fixture."
+      },
+      {
+        "id": 8,
+        "at": "2026-11-24T21:01:00Z",
+        "type": "TEXT_MESSAGE_END",
+        "run_id": 7,
+        "messageId": "g-m1"
+      },
+      {
+        "id": 9,
+        "at": "2026-11-24T21:02:00Z",
+        "type": "RUN_FINISHED",
+        "run_id": 7,
+        "runId": 7,
+        "result": {
+          "exitCode": 0
+        }
+      }
+    ],
+    "sessions": {
+      "s-assistant": {
+        "runs": [
+          {
+            "id": 21,
+            "kind": "start",
+            "permissions": "guarded",
+            "started_at": "2026-11-24T21:55:02Z",
+            "ended_at": "2026-11-24T21:55:40Z",
+            "exit_code": 0,
+            "outcome": "idle"
+          },
+          {
+            "id": 22,
+            "kind": "message",
+            "permissions": "guarded",
+            "started_at": "2026-11-24T22:01:02Z",
+            "ended_at": "2026-11-24T22:01:30Z",
+            "exit_code": 0,
+            "outcome": "idle"
+          }
+        ],
+        "events": [
+          {
+            "id": 1,
+            "at": "2026-11-24T21:55:00Z",
+            "type": "CUSTOM",
+            "name": "krino.operator_message",
+            "value": {
+              "text": "Who could compare Northwind and Contoso for us?"
+            }
+          },
+          {
+            "id": 2,
+            "at": "2026-11-24T21:55:01Z",
+            "type": "CUSTOM",
+            "run_id": 21,
+            "name": "krino.prompt",
+            "value": {
+              "kind": "start",
+              "text": "Who could compare Northwind and Contoso for us?"
+            }
+          },
+          {
+            "id": 3,
+            "at": "2026-11-24T21:55:02Z",
+            "type": "RUN_STARTED",
+            "runId": 21,
+            "run_id": 21
+          },
+          {
+            "id": 4,
+            "at": "2026-11-24T21:55:10Z",
+            "type": "TOOL_CALL_START",
+            "run_id": 21,
+            "toolCallId": "a1",
+            "toolCallName": "krino-api",
+            "title": "GET /api/agents"
+          },
+          {
+            "id": 5,
+            "at": "2026-11-24T21:55:10Z",
+            "type": "TOOL_CALL_ARGS",
+            "run_id": 21,
+            "toolCallId": "a1",
+            "delta": "{\"method\": \"GET\", \"path\": \"/api/agents\"}"
+          },
+          {
+            "id": 6,
+            "at": "2026-11-24T21:55:11Z",
+            "type": "TOOL_CALL_RESULT",
+            "run_id": 21,
+            "toolCallId": "a1",
+            "content": "{\"status\": 200, \"body\": {\"agents\": [\"coder\", \"writer\", \"analyst\"]}}",
+            "success": true
+          },
+          {
+            "id": 7,
+            "at": "2026-11-24T21:55:38Z",
+            "type": "TEXT_MESSAGE_START",
+            "run_id": 21,
+            "messageId": "as1",
+            "role": "assistant"
+          },
+          {
+            "id": 8,
+            "at": "2026-11-24T21:55:38Z",
+            "type": "TEXT_MESSAGE_CONTENT",
+            "run_id": 21,
+            "messageId": "as1",
+            "delta": "**Writer** fits: it researches topics and writes recommendations, and it has your docs-style skills. Shall I give it the comparison, done when `comparison.md` has a recommendation?"
+          },
+          {
+            "id": 9,
+            "at": "2026-11-24T21:55:38Z",
+            "type": "TEXT_MESSAGE_END",
+            "run_id": 21,
+            "messageId": "as1"
+          },
+          {
+            "id": 10,
+            "at": "2026-11-24T21:55:40Z",
+            "type": "RUN_FINISHED",
+            "run_id": 21,
+            "runId": 21,
+            "result": {
+              "exitCode": 0
+            }
+          },
+          {
+            "id": 11,
+            "at": "2026-11-24T22:01:00Z",
+            "type": "CUSTOM",
+            "name": "krino.operator_message",
+            "value": {
+              "text": "Yes, in the vendor-eval project."
+            }
+          },
+          {
+            "id": 12,
+            "at": "2026-11-24T22:01:01Z",
+            "type": "CUSTOM",
+            "run_id": 22,
+            "name": "krino.prompt",
+            "value": {
+              "kind": "message",
+              "text": "Message from you: Yes, in the vendor-eval project."
+            }
+          },
+          {
+            "id": 13,
+            "at": "2026-11-24T22:01:02Z",
+            "type": "RUN_STARTED",
+            "runId": 22,
+            "run_id": 22
+          },
+          {
+            "id": 14,
+            "at": "2026-11-24T22:01:10Z",
+            "type": "TOOL_CALL_START",
+            "run_id": 22,
+            "toolCallId": "a2",
+            "toolCallName": "krino-api",
+            "title": "POST /api/missions"
+          },
+          {
+            "id": 15,
+            "at": "2026-11-24T22:01:10Z",
+            "type": "TOOL_CALL_ARGS",
+            "run_id": 22,
+            "toolCallId": "a2",
+            "delta": "{\"method\": \"POST\", \"path\": \"/api/missions\", \"body\": {\"agent\": \"writer\", \"brief\": \"Compare Northwind and Contoso on price, support and EU data residency. Recommend one.\", \"done_when\": \"comparison.md has a recommendation\", \"workspace\": \"C:\\\\work\\\\vendor-eval\"}}"
+          },
+          {
+            "id": 16,
+            "at": "2026-11-24T22:01:12Z",
+            "type": "TOOL_CALL_RESULT",
+            "run_id": 22,
+            "toolCallId": "a2",
+            "content": "{\"status\": 200, \"body\": {\"task\": {\"code\": \"T-12\", \"status\": \"open\"}}}",
+            "success": true
+          },
+          {
+            "id": 17,
+            "at": "2026-11-24T22:01:28Z",
+            "type": "TEXT_MESSAGE_START",
+            "run_id": 22,
+            "messageId": "as2",
+            "role": "assistant"
+          },
+          {
+            "id": 18,
+            "at": "2026-11-24T22:01:28Z",
+            "type": "TEXT_MESSAGE_CONTENT",
+            "run_id": 22,
+            "messageId": "as2",
+            "delta": "Done: **T-12** is Writer’s now, in vendor-eval. It starts as soon as a slot is free, and its result comes to your Inbox for review."
+          },
+          {
+            "id": 19,
+            "at": "2026-11-24T22:01:28Z",
+            "type": "TEXT_MESSAGE_END",
+            "run_id": 22,
+            "messageId": "as2"
+          },
+          {
+            "id": 20,
+            "at": "2026-11-24T22:01:30Z",
+            "type": "RUN_FINISHED",
+            "run_id": 22,
+            "runId": 22,
+            "result": {
+              "exitCode": 0
+            }
+          }
+        ]
+      }
+    }
+  }
+}

@@ -1,0 +1,15 @@
+# Managed locally by copilot-safe. Edit its personal denied-models.json instead.
+fallback: gpt-6-luna
+claude-haiku-4.5
+claude-haiku-5.5
+claude-sonnet-5
+claude-sonnet-5.5
+gemini-4-neon
+gpt-5.6-luna
+gpt-6-luna
+gpt-6.1-terra
+grok-4.6
+grok-4.7
+mai-code-1.1-flash
+mai-code-2
+mai-code-2-flash

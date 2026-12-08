@@ -1,0 +1,7 @@
+/target/
+/dist/
+*.sqlite*
+/.krino-test/
+/ui/dev/screens/
+__pycache__/
+*.pyc

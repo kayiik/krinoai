@@ -1,0 +1,598 @@
+//! First-class CLI and remote server runtimes (`runtimes` table).
+//! Each runtime has a unique slug ID, a driver kind, driver-specific config (including optional
+//! per-instance auth credentials, never echoed in public reads), per-runtime model tier mappings,
+//! cached discovered models, and last probe status.
+use super::*;
+use std::collections::BTreeMap;
+
+pub const RUNTIME_DRIVERS: [&str; 5] = [
+    "copilot",
+    "agency",
+    "opencode-acp",
+    "opencode-server",
+    "custom-acp",
+];
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RuntimeModel {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub free: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct RuntimeRow {
+    pub id: String,
+    pub name: String,
+    pub driver: String,
+    pub config: Value,
+    pub tiers: ModelTiers,
+    pub models: Vec<RuntimeModel>,
+    pub status: Value,
+    pub builtin: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+const RUNTIME_COLS: &str = "id,name,driver,config,tiers,models,status,builtin,created_at,updated_at";
+
+fn runtime_row(r: &rusqlite::Row) -> rusqlite::Result<RuntimeRow> {
+    let config: Value = serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_else(|_| json!({}));
+    let tiers: ModelTiers = serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_default();
+    let models: Vec<RuntimeModel> = serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or_default();
+    let status: Value = serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or_else(|_| json!({}));
+    Ok(RuntimeRow {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        driver: r.get(2)?,
+        config,
+        tiers,
+        models,
+        status,
+        builtin: r.get::<_, i64>(7)? != 0,
+        created_at: r.get(8)?,
+        updated_at: r.get(9)?,
+    })
+}
+
+pub fn valid_runtime_slug(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+        && id.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+}
+
+fn slugify_runtime(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.trim().to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+        } else if !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+        if out.len() >= 48 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_owned();
+    if trimmed.is_empty() {
+        format!("rt-{}", random_alnum(6))
+    } else {
+        trimmed
+    }
+}
+
+pub fn valid_server_url(url: &str) -> bool {
+    let trimmed = url.trim_end_matches('/');
+    if trimmed != url || url.is_empty() {
+        return false;
+    }
+    for prefix in ["http://127.0.0.1:", "http://localhost:", "http://[::1]:"] {
+        if let Some(rest) = url.strip_prefix(prefix) {
+            return rest.parse::<u16>().is_ok_and(|p| p != 0);
+        }
+    }
+    if let Some(rest) = url.strip_prefix("https://") {
+        let host = rest.split('/').next().unwrap_or("");
+        return !host.is_empty()
+            && host.len() <= 255
+            && !rest.contains('@')
+            && !rest.chars().any(|c| c.is_whitespace() || c.is_control());
+    }
+    false
+}
+
+fn clean_opt_str(v: Option<&Value>, max_len: usize) -> Result<Option<String>> {
+    let Some(v) = v else { return Ok(None) };
+    if v.is_null() {
+        return Ok(None);
+    }
+    let s = v.as_str().ok_or_else(|| bad("Expected a text value"))?.trim();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    if s.len() > max_len || s.contains('\0') {
+        return Err(bad("Configuration value is too long or contains invalid characters"));
+    }
+    Ok(Some(s.to_owned()))
+}
+
+fn validate_env_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name.len() > 128
+        || !name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        || name.bytes().next().is_some_and(|b| b.is_ascii_digit())
+    {
+        return Err(bad("Environment variable name must use uppercase letters, digits, and underscores (e.g. MY_OPENCODE_PASSWORD)"));
+    }
+    Ok(())
+}
+
+pub fn validate_runtime_config(driver: &str, raw: &Value, existing: Option<&Value>) -> Result<Value> {
+    if !RUNTIME_DRIVERS.contains(&driver) {
+        return Err(bad("Unknown runtime type. Use copilot, agency, opencode-acp, opencode-server or custom-acp."));
+    }
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| bad("Runtime config must be an object"))?;
+    match driver {
+        "copilot" | "agency" | "opencode-acp" => {
+            let mut out = serde_json::Map::new();
+            if let Some(exe) = clean_opt_str(obj.get("executable"), 1024)? {
+                out.insert("executable".into(), json!(exe));
+            }
+            if driver == "opencode-acp" {
+                if let Some(args) = obj.get("args").and_then(Value::as_array) {
+                    let clean: Vec<String> = args
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty() && !s.contains('\0'))
+                        .collect();
+                    if !clean.is_empty() {
+                        out.insert("args".into(), json!(clean));
+                    }
+                }
+            }
+            Ok(Value::Object(out))
+        }
+        "custom-acp" => {
+            let exe = clean_opt_str(obj.get("executable"), 1024)?
+                .ok_or_else(|| bad("Custom ACP runtime requires an executable path or command name"))?;
+            let args: Vec<String> = match obj.get("args") {
+                None | Some(Value::Null) => vec![],
+                Some(Value::Array(arr)) => arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty() && !s.contains('\0'))
+                    .collect(),
+                Some(Value::String(text)) => text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.contains('\0'))
+                    .map(str::to_owned)
+                    .collect(),
+                _ => return Err(bad("args must be a list of strings")),
+            };
+            let mut out = serde_json::Map::new();
+            out.insert("executable".into(), json!(exe));
+            out.insert("args".into(), json!(args));
+            if let Some(env_obj) = obj.get("env").and_then(Value::as_object) {
+                let mut clean_env = BTreeMap::new();
+                for (k, v) in env_obj {
+                    let k = k.trim();
+                    if let Some(val) = v.as_str() {
+                        if !k.is_empty() && !k.contains('\0') && !val.contains('\0') {
+                            clean_env.insert(k.to_owned(), val.to_owned());
+                        }
+                    }
+                }
+                if !clean_env.is_empty() {
+                    out.insert("env".into(), json!(clean_env));
+                }
+            }
+            Ok(Value::Object(out))
+        }
+        "opencode-server" => {
+            let url = clean_opt_str(obj.get("url"), 512)?
+                .map(|u| u.trim_end_matches('/').to_owned())
+                .ok_or_else(|| bad("OpenCode Server requires a server URL"))?;
+            if !valid_server_url(&url) {
+                return Err(bad("Server URL must be loopback http://127.0.0.1:<port> / http://localhost:<port> or remote https://<host>"));
+            }
+            let auth_kind = obj
+                .get("auth_kind")
+                .and_then(Value::as_str)
+                .unwrap_or("none")
+                .trim();
+            if !matches!(auth_kind, "none" | "basic" | "bearer") {
+                return Err(bad("auth_kind must be none, basic or bearer"));
+            }
+            let mut out = serde_json::Map::new();
+            out.insert("url".into(), json!(url));
+            out.insert("auth_kind".into(), json!(auth_kind));
+            if let Some(wd) = clean_opt_str(obj.get("default_workdir"), 1024)? {
+                out.insert("default_workdir".into(), json!(wd));
+            }
+            if auth_kind != "none" {
+                if auth_kind == "basic" {
+                    let user = clean_opt_str(obj.get("username"), 128)?.unwrap_or_else(|| "opencode".into());
+                    if user.contains(':') || !user.bytes().all(|b| b.is_ascii_graphic()) {
+                        return Err(bad("Basic username contains invalid characters"));
+                    }
+                    out.insert("username".into(), json!(user));
+                }
+                if let Some(env_name) = clean_opt_str(obj.get("secret_env"), 128)? {
+                    validate_env_name(&env_name)?;
+                    out.insert("secret_env".into(), json!(env_name));
+                }
+                // Handle stored secret: new non-empty value replaces; omitted/null preserves prior
+                // secret unless clear_secret=true or auth_kind switched to none.
+                let clear = obj.get("clear_secret").and_then(Value::as_bool).unwrap_or(false);
+                if let Some(new_secret) = clean_opt_str(obj.get("secret"), 4096)? {
+                    if new_secret.chars().any(char::is_control) {
+                        return Err(bad("Secret cannot contain control characters"));
+                    }
+                    out.insert("secret".into(), json!(new_secret));
+                } else if !clear {
+                    if let Some(prev) = existing.and_then(|e| e["secret"].as_str()).filter(|s| !s.is_empty()) {
+                        out.insert("secret".into(), json!(prev));
+                    }
+                }
+            }
+            Ok(Value::Object(out))
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn validate_tiers(raw: Option<&Value>) -> Result<ModelTiers> {
+    let Some(v) = raw else { return Ok(ModelTiers::default()) };
+    if v.is_null() {
+        return Ok(ModelTiers::default());
+    }
+    let tiers: ModelTiers = serde_json::from_value(v.clone())
+        .map_err(|_| bad("tiers must be an object mapping tier slugs to literal model IDs"))?;
+    tiers.validate()?;
+    Ok(tiers)
+}
+
+impl RuntimeRow {
+    /// Public JSON for API and UI: strips raw stored `secret` and exposes `has_secret: bool`.
+    pub fn to_public_json(&self) -> Value {
+        let mut cfg = self.config.clone();
+        let has_secret = cfg
+            .as_object_mut()
+            .and_then(|o| o.remove("secret"))
+            .and_then(|v| v.as_str().map(|s| !s.is_empty()))
+            .unwrap_or(false);
+        if let Some(obj) = cfg.as_object_mut() {
+            if self.driver == "opencode-server" {
+                obj.insert("has_secret".into(), json!(has_secret));
+            }
+        }
+        json!({
+            "id": self.id,
+            "name": self.name,
+            "driver": self.driver,
+            "config": cfg,
+            "tiers": self.tiers,
+            "models": self.models,
+            "status": self.status,
+            "capabilities": crate::runner::runtime::driver_capabilities(&self.driver),
+            "builtin": self.builtin,
+            "created_at": rfc3339(self.created_at),
+            "updated_at": rfc3339(self.updated_at),
+        })
+    }
+}
+
+pub fn runtime_driver_specs() -> Value {
+    json!([
+        {
+            "driver": "opencode-server",
+            "label": "OpenCode Server",
+            "description": "Connect to your own running OpenCode server over loopback HTTP or remote HTTPS.",
+            "capabilities": crate::runner::runtime::driver_capabilities("opencode-server"),
+        },
+        {
+            "driver": "opencode-acp",
+            "label": "OpenCode (local ACP)",
+            "description": "Run a local opencode binary via ACP with Krino-isolated config and live steering.",
+            "capabilities": crate::runner::runtime::driver_capabilities("opencode-acp"),
+        },
+        {
+            "driver": "custom-acp",
+            "label": "Custom ACP CLI",
+            "description": "Run any local agentic CLI speaking the Agent Client Protocol over stdio.",
+            "capabilities": crate::runner::runtime::driver_capabilities("custom-acp"),
+        },
+        {
+            "driver": "copilot",
+            "label": "GitHub Copilot CLI",
+            "description": "Run local GitHub Copilot CLI sessions with native profiles and MCP.",
+            "capabilities": crate::runner::runtime::driver_capabilities("copilot"),
+        },
+        {
+            "driver": "agency",
+            "label": "Agency",
+            "description": "Run local Copilot sessions launched through Agency.",
+            "capabilities": crate::runner::runtime::driver_capabilities("agency"),
+        },
+    ])
+}
+
+impl Store {
+    pub(crate) fn ensure_builtin_runtimes_in(c: &Connection) -> Result<()> {
+        let now = now_ms();
+        for (id, name, driver) in [
+            ("copilot", "GitHub Copilot CLI", "copilot"),
+            ("agency", "Agency", "agency"),
+        ] {
+            c.execute(
+                "INSERT OR IGNORE INTO runtimes(id,name,driver,config,tiers,models,status,builtin,created_at,updated_at)
+                 VALUES(?1,?2,?3,'{}','{}','[]','{}',1,?4,?4)",
+                params![id, name, driver, now],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn runtimes(&self) -> Result<Vec<RuntimeRow>> {
+        let db = self.db();
+        let mut st = db.prepare(&format!(
+            "SELECT {RUNTIME_COLS} FROM runtimes ORDER BY builtin DESC, name COLLATE NOCASE"
+        ))?;
+        let rows = st
+            .query_map([], runtime_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn runtimes_json(&self) -> Result<Vec<Value>> {
+        Ok(self.runtimes()?.iter().map(RuntimeRow::to_public_json).collect())
+    }
+
+    pub fn runtime(&self, id: &str) -> Result<RuntimeRow> {
+        self.db()
+            .query_row(
+                &format!("SELECT {RUNTIME_COLS} FROM runtimes WHERE id=?1"),
+                [id],
+                runtime_row,
+            )
+            .optional()?
+            .ok_or_else(|| not_found(format!("No runtime {id}")))
+    }
+
+    /// Resolve a runtime by ID, falling back to synthesizing an ephemeral default for built-in
+    /// driver names (useful for unit tests that skip `ensure_builtins`).
+    pub fn runtime_or_builtin(&self, id: &str) -> Result<RuntimeRow> {
+        if let Ok(rt) = self.runtime(id) {
+            return Ok(rt);
+        }
+        if RUNTIME_DRIVERS.contains(&id) {
+            return Ok(RuntimeRow {
+                id: id.to_owned(),
+                name: id.to_owned(),
+                driver: id.to_owned(),
+                config: json!({}),
+                tiers: ModelTiers::default(),
+                models: vec![],
+                status: json!({}),
+                builtin: matches!(id, "copilot" | "agency"),
+                created_at: 0,
+                updated_at: 0,
+            });
+        }
+        Err(not_found(format!("No runtime {id}")))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn runtime_tiers_in(c: &Connection, id: &str) -> Option<ModelTiers> {
+        c.query_row("SELECT tiers FROM runtimes WHERE id=?1", [id], |r| r.get::<_, String>(0))
+            .optional()
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str::<ModelTiers>(&s).ok())
+    }
+
+    pub fn create_runtime(&self, body: &Value, actor: &str) -> Result<RuntimeRow> {
+        let name = req_str(body, "name")?;
+        if name.chars().count() > 80 || name.chars().any(|c| c.is_control()) {
+            return Err(bad("Runtime name must be 1-80 printable characters"));
+        }
+        let driver = req_str(body, "driver")?;
+        let config = validate_runtime_config(driver, body.get("config").unwrap_or(&json!({})), None)?;
+        let tiers = validate_tiers(body.get("tiers"))?;
+        let now = now_ms();
+        let id = self.tx(|c| {
+            let base = slugify_runtime(name);
+            let mut candidate = base.clone();
+            let mut n = 2usize;
+            while c.query_row("SELECT EXISTS(SELECT 1 FROM runtimes WHERE id=?1)", [&candidate], |r| r.get::<_, bool>(0))? {
+                candidate = format!("{base}-{n}");
+                n += 1;
+            }
+            c.execute(
+                "INSERT INTO runtimes(id,name,driver,config,tiers,models,status,builtin,created_at,updated_at)
+                 VALUES(?1,?2,?3,?4,?5,'[]','{}',0,?6,?6)",
+                params![
+                    candidate,
+                    name,
+                    driver,
+                    config.to_string(),
+                    serde_json::to_string(&tiers)?,
+                    now
+                ],
+            )
+            .map_err(|_| conflict("RUNTIME_EXISTS", format!("A runtime named \"{name}\" already exists")))?;
+            Self::audit_in(c, actor, "runtime.create", &candidate, &format!("{driver} ({name})"))?;
+            Ok(candidate)
+        })?;
+        self.notify();
+        self.runtime(&id)
+    }
+
+    pub fn update_runtime(&self, id: &str, body: &Value, actor: &str) -> Result<RuntimeRow> {
+        let existing = self.runtime(id)?;
+        let name = match body.get("name") {
+            Some(v) if !v.is_null() => {
+                let n = v.as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| bad("Runtime name cannot be empty"))?;
+                if n.chars().count() > 80 || n.chars().any(|c| c.is_control()) {
+                    return Err(bad("Runtime name must be 1-80 printable characters"));
+                }
+                n.to_owned()
+            }
+            _ => existing.name.clone(),
+        };
+        let config = match body.get("config") {
+            Some(raw) => validate_runtime_config(&existing.driver, raw, Some(&existing.config))?,
+            None => existing.config.clone(),
+        };
+        let tiers = match body.get("tiers") {
+            Some(_) => validate_tiers(body.get("tiers"))?,
+            None => existing.tiers.clone(),
+        };
+        let now = now_ms();
+        self.tx(|c| {
+            c.execute(
+                "UPDATE runtimes SET name=?2, config=?3, tiers=?4, updated_at=?5 WHERE id=?1",
+                params![id, name, config.to_string(), serde_json::to_string(&tiers)?, now],
+            )
+            .map_err(|_| conflict("RUNTIME_EXISTS", format!("A runtime named \"{name}\" already exists")))?;
+            Self::audit_in(c, actor, "runtime.update", id, &name)?;
+            Ok(())
+        })?;
+        self.notify();
+        self.runtime(id)
+    }
+
+    pub fn save_runtime_discovery(&self, id: &str, status: &Value, models: Option<&[RuntimeModel]>) -> Result<RuntimeRow> {
+        let now = now_ms();
+        self.tx(|c| {
+            if let Some(list) = models {
+                c.execute(
+                    "UPDATE runtimes SET status=?2, models=?3, updated_at=?4 WHERE id=?1",
+                    params![id, status.to_string(), serde_json::to_string(list)?, now],
+                )?;
+            } else {
+                c.execute(
+                    "UPDATE runtimes SET status=?2, updated_at=?3 WHERE id=?1",
+                    params![id, status.to_string(), now],
+                )?;
+            }
+            Ok(())
+        })?;
+        self.notify();
+        self.runtime(id)
+    }
+
+    pub fn delete_runtime(&self, id: &str, actor: &str) -> Result<()> {
+        let rt = self.runtime(id)?;
+        if rt.builtin {
+            return Err(bad("Built-in runtimes cannot be removed"));
+        }
+        self.tx(|c| {
+            let used_by: Option<String> = c
+                .query_row(
+                    "SELECT name FROM agents WHERE tool=?1 AND archived=0 LIMIT 1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(agent_name) = used_by {
+                return Err(conflict(
+                    "RUNTIME_IN_USE",
+                    format!("Runtime \"{}\" is still used by agent \"{}\". Switch that agent's CLI first.", rt.name, agent_name),
+                ));
+            }
+            let settings = Self::settings_in(c)?;
+            if settings.default_tool == id {
+                return Err(conflict(
+                    "RUNTIME_IN_USE",
+                    format!("Runtime \"{}\" is the default CLI in Settings → Defaults. Pick another default first.", rt.name),
+                ));
+            }
+            c.execute("DELETE FROM runtimes WHERE id=?1", [id])?;
+            Self::audit_in(c, actor, "runtime.delete", id, &rt.name)?;
+            Ok(())
+        })?;
+        self.notify();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multiple_opencode_servers_keep_independent_secrets_and_tiers() {
+        let (s, d) = test_store();
+        s.ensure_builtins("copilot", &d.path().join("assistant")).unwrap();
+        let r1 = s
+            .create_runtime(
+                &json!({
+                    "name": "Podman Local",
+                    "driver": "opencode-server",
+                    "config": {"url": "http://127.0.0.1:4096", "default_workdir": "/workspace", "auth_kind": "basic", "username": "opencode", "secret": "pw-one"},
+                    "tiers": {"fast": "opencode/big-pickle", "frontier": "opencode/deepseek-v4.1-flash-free"}
+                }),
+                "operator",
+            )
+            .unwrap();
+        let r2 = s
+            .create_runtime(
+                &json!({
+                    "name": "Remote GPU Box",
+                    "driver": "opencode-server",
+                    "config": {"url": "https://gpu.example.com:4096", "default_workdir": "/srv/code", "auth_kind": "bearer", "secret_env": "GPU_BOX_TOKEN"},
+                    "tiers": {"fast": "openai/gpt-5-mini", "frontier": "anthropic/claude-opus-4"}
+                }),
+                "operator",
+            )
+            .unwrap();
+        assert_eq!(r1.id, "podman-local");
+        assert_eq!(r2.id, "remote-gpu-box");
+
+        // Secret is redacted from public JSON, preserved on non-secret edit, and cleared on request.
+        let pub1 = r1.to_public_json();
+        assert!(pub1["config"].get("secret").is_none());
+        assert_eq!(pub1["config"]["has_secret"], true);
+
+        let updated = s
+            .update_runtime(&r1.id, &json!({"config": {"url": "http://127.0.0.1:4096", "auth_kind": "basic", "username": "opencode"}}), "operator")
+            .unwrap();
+        assert_eq!(updated.config["secret"], "pw-one");
+
+        // Plain HTTP to non-loopback is still refused.
+        assert!(s
+            .create_runtime(
+                &json!({"name": "Bad Remote", "driver": "opencode-server", "config": {"url": "http://remote.invalid:4096"}}),
+                "operator"
+            )
+            .is_err());
+
+        // Per-runtime tiers resolve independently.
+        let settings = s.settings().unwrap();
+        assert_eq!(
+            s.resolve_model_for_runtime(Some("tier:fast"), None, &settings, &r1.id).unwrap().as_deref(),
+            Some("opencode/big-pickle")
+        );
+        assert_eq!(
+            s.resolve_model_for_runtime(Some("tier:fast"), None, &settings, &r2.id).unwrap().as_deref(),
+            Some("openai/gpt-5-mini")
+        );
+
+        // Deleting a runtime in use by an active agent is refused.
+        let _ag = s
+            .create_agent(&json!({"name": "GPU Coder", "role": "Builds", "tool": r2.id}), "operator")
+            .unwrap();
+        assert_eq!(s.delete_runtime(&r2.id, "operator").unwrap_err().code, "RUNTIME_IN_USE");
+        s.delete_runtime(&r1.id, "operator").unwrap();
+    }
+}

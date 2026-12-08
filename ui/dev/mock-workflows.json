@@ -1,0 +1,52 @@
+{
+  "workflows": [
+    {
+      "id": "feature-review", "name": "Feature <tag>& review", "description": "Two branches, then an operator gate.",
+      "revision": 3, "archived": false, "created_at": "2026-12-03T20:00:00Z", "updated_at": "2026-12-04T01:00:00Z",
+      "definition": {"steps": [
+        {"key": "research", "kind": "parallel", "depends_on": ["code", "docs"], "steps": [
+          {"key": "code", "kind": "mission", "agent": "coder", "title": "Check {{inputs.topic}}", "brief": "Investigate and report evidence.", "done_when": "Evidence recorded", "depends_on": []},
+          {"key": "docs", "kind": "mission", "agent": "writer", "title": "Explain {{inputs.topic}}", "brief": "Summarize the contract.", "done_when": "Sources recorded", "depends_on": []}
+        ]},
+        {"key": "review", "kind": "gate", "prompt": "Review the evidence, then approve or send back.", "send_back_targets": ["code", "docs"], "depends_on": ["research"]}
+      ]}
+    }
+  ],
+  "workflow_runs": [
+    {
+      "id": "feature-run-1", "workflow_id": "feature-review", "definition_revision": 2, "run_number": 1, "status": "gate",
+      "workspace": "C:\\src\\atlas-api", "workspace_id": 2, "inputs": {"topic": "M4"}, "request_id": "demo-feature",
+      "created_at": "2026-12-03T23:00:00Z", "updated_at": "2026-12-04T01:00:00Z",
+      "definition": {"steps": [
+        {"key": "research", "kind": "parallel", "depends_on": ["code", "docs"], "steps": [
+          {"key": "code", "kind": "mission", "agent": "coder", "title": "Check M4", "depends_on": []},
+          {"key": "docs", "kind": "mission", "agent": "writer", "title": "Explain M4", "depends_on": []}
+        ]},
+        {"key": "review", "kind": "gate", "prompt": "Review evidence", "send_back_targets": ["code", "docs"], "depends_on": ["research"]}
+      ]},
+      "steps": [
+        {"id": 101, "step_key": "code", "kind": "mission", "attempt": 1, "status": "done", "task_id": 5, "mission_code": "T-5", "output_summary": "First attempt <tag>& needs more evidence.", "created_at": "2026-12-03T23:00:00Z"},
+        {"id": 102, "step_key": "code", "kind": "mission", "attempt": 2, "status": "done", "task_id": 6, "mission_code": "T-6", "output_summary": "Evidence <img src=x onerror=alert(1)> is literal text.", "created_at": "2026-12-04T00:00:00Z"},
+        {"id": 103, "step_key": "docs", "kind": "mission", "attempt": 1, "status": "done", "task_id": 7, "mission_code": "T-7", "output_summary": "Contract documented.", "created_at": "2026-12-03T23:00:00Z"},
+        {"id": 104, "step_key": "research", "kind": "parallel", "attempt": 1, "status": "done", "created_at": "2026-12-03T23:00:00Z"},
+        {"id": 105, "step_key": "review", "kind": "gate", "attempt": 2, "status": "gate", "decision_id": "d5359d35-802e-45c4-a89f-ef57ce4cc306", "created_at": "2026-12-04T01:00:00Z"}
+      ]
+    }
+  ],
+  "approvals": [
+    {"id": "extra-repo", "decision_id": "c89a40a5-115c-4308-8304-b64aa39551c7", "scope_kind": "dir_access", "target": "C:\\src\\shared <tag>&", "reason": "Need sibling repo <img src=x onerror=alert(1)> as data only.", "agent_id": "coder", "task_id": 6, "workspace_id": 2, "session_id": "s-flaky", "status": "pending", "created_at": "2026-12-04T01:00:00Z"}
+  ],
+  "watches": [
+    {"id": "watch-atlas", "task_id": 6, "triggers": ["done", "blocked", "failed", "cancelled"], "status": "active", "created_at": "2026-12-04T01:00:00Z"},
+    {"id": "watch-consumed", "task_id": 5, "triggers": ["done"], "status": "triggered", "triggered_event": "done", "created_at": "2026-12-03T23:00:00Z", "triggered_at": "2026-12-04T00:00:00Z"}
+  ],
+  "needs_you": [
+    {"kind": "approval", "approval_id": "extra-repo", "id": "extra-repo", "decision_id": "c89a40a5-115c-4308-8304-b64aa39551c7", "scope_kind": "dir_access", "target": "C:\\src\\shared <tag>&", "reason": "Need sibling repo <img src=x onerror=alert(1)> as data only.", "agent_id": "coder", "agent_name": "Coder", "task_id": 6, "code": "T-6", "workspace_id": 2, "session_id": "s-flaky"},
+    {"kind": "workflow_gate", "run_id": "feature-run-1", "workflow_id": "feature-review", "workspace_id": 2, "step_key": "review", "attempt": 2, "decision_id": "d5359d35-802e-45c4-a89f-ef57ce4cc306", "prompt": "Review evidence <tag>&", "send_back_targets": ["code", "docs"], "upstream": [
+      {"step_key": "code", "task_id": 6, "mission_code": "T-6", "output_summary": "Evidence <img src=x onerror=alert(1)> is literal text."},
+      {"step_key": "docs", "task_id": 7, "mission_code": "T-7", "output_summary": "Contract documented."}
+    ]},
+    {"kind": "blocked_mission", "task_id": 20, "code": "T-20", "title": "Repair workspace <tag>&", "reason": "Wrong workspace; needs operator recovery, not acceptance.", "session_id": "s-flaky", "suggested_actions": ["answer", "grant_dir", "reassign", "open_terminal", "cancel"]},
+    {"kind": "watch_budget", "session_id": "s-assistant", "decision_id": "b84a97b2-947e-4eab-b985-e7b4af30844a", "limit": 10, "skipped": 2, "detail": "Automatic assistant watch wake budget reached. Review activity before acknowledging."}
+  ]
+}

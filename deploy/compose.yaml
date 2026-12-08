@@ -1,0 +1,21 @@
+# Always-on Krino deployment for Docker or Podman Compose.
+# Set KRINO_ACCESS_CODE in your environment or a local .env file before running:
+#   KRINO_ACCESS_CODE="choose-a-strong-passcode" docker compose -f deploy/compose.yaml up -d
+#   # or with Podman:
+#   KRINO_ACCESS_CODE="choose-a-strong-passcode" podman compose -f deploy/compose.yaml up -d
+services:
+  krino:
+    build: ..
+    image: krino:local
+    container_name: krino
+    restart: unless-stopped
+    ports:
+      - "7878:7878"
+    environment:
+      KRINO_BIND: "0.0.0.0"
+      KRINO_ACCESS_CODE: "${KRINO_ACCESS_CODE:?Set KRINO_ACCESS_CODE (min 6 characters)}"
+    volumes:
+      - krino-data:/data
+
+volumes:
+  krino-data:

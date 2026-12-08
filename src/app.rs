@@ -1,0 +1,212 @@
+//! Shared application state and bearer tokens.
+use crate::{runner::Runner, store::Db, util::*};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Condvar, Mutex},
+};
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Bound {
+    /// A session token before its native run has been recorded.
+    Session(String),
+    /// The immutable input-receipt identity of a native process.
+    Native { session: String, run: i64 },
+    /// The token written into the agent CLI's own MCP config by `krino wire`.
+    Wire,
+    /// Operator-issued MCP steering key allowing external agents to steer Krino via MCP.
+    Operator,
+}
+
+#[derive(Default)]
+pub struct Tokens {
+    map: Mutex<HashMap<String, TokenHandle>>,
+}
+
+struct Admission {
+    state: Mutex<AdmissionState>,
+    settled: Condvar,
+}
+
+struct AdmissionState {
+    bound: Bound,
+    closed: bool,
+    active: usize,
+}
+
+#[derive(Clone)]
+pub struct TokenHandle(Arc<Admission>);
+
+pub struct CallLease {
+    admission: TokenHandle,
+    bound: Bound,
+}
+
+impl TokenHandle {
+    pub fn admit(&self) -> Option<Arc<CallLease>> {
+        let mut state = self.0.state.lock().unwrap();
+        if state.closed {
+            return None;
+        }
+        state.active += 1;
+        Some(Arc::new(CallLease { admission: self.clone(), bound: state.bound.clone() }))
+    }
+
+    pub fn close(&self) {
+        self.0.state.lock().unwrap().closed = true;
+    }
+
+    /// Supervisor-only: callers must release runner, Store and token-map locks first.
+    pub fn drain(&self) {
+        let mut state = self.0.state.lock().unwrap();
+        while state.active != 0 {
+            state = self.0.settled.wait(state).unwrap();
+        }
+    }
+}
+
+impl CallLease {
+    pub fn bound(&self) -> &Bound {
+        &self.bound
+    }
+}
+
+impl Drop for CallLease {
+    fn drop(&mut self) {
+        let mut state = self.admission.0.state.lock().unwrap();
+        state.active -= 1;
+        if state.active == 0 {
+            self.admission.0.settled.notify_all();
+        }
+    }
+}
+
+fn digest(token: &str) -> String {
+    Sha256::digest(token.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+impl Tokens {
+    pub fn mint(&self, session: &str) -> String {
+        let t = token();
+        self.map
+            .lock()
+            .unwrap()
+            .insert(digest(&t), TokenHandle(Arc::new(Admission {
+                state: Mutex::new(AdmissionState { bound: Bound::Session(session.to_owned()), closed: false, active: 0 }),
+                settled: Condvar::new(),
+            })));
+        t
+    }
+    pub fn bind_run(&self, token: &str, session: &str, run: i64) -> Result<()> {
+        let map = self.map.lock().unwrap();
+        let handle = map.get(&digest(token)).ok_or_else(|| conflict("PENDING_CHANGED", "The startup token was revoked"))?;
+        let mut state = handle.0.state.lock().unwrap();
+        if state.closed || state.active != 0 || !matches!(&state.bound, Bound::Session(id) if id.as_str() == session) {
+            return Err(conflict("PENDING_CHANGED", "The startup token no longer belongs to this session"));
+        }
+        state.bound = Bound::Native { session:session.to_owned(), run };
+        Ok(())
+    }
+    pub fn revoke(&self, token: &str) {
+        if let Some(handle) = self.map.lock().unwrap().remove(&digest(token)) {
+            handle.close();
+        }
+    }
+    pub fn lookup(&self, token: &str) -> Option<TokenHandle> {
+        self.map.lock().unwrap().get(&digest(token)).cloned()
+    }
+
+    pub fn close_session(&self, session: &str) {
+        self.map.lock().unwrap().retain(|_, handle| {
+            let mut state = handle.0.state.lock().unwrap();
+            let belongs = match &state.bound {
+                Bound::Session(id) | Bound::Native { session: id, .. } => id == session,
+                Bound::Wire | Bound::Operator => false,
+            };
+            if belongs {
+                state.closed = true;
+            }
+            !belongs
+        });
+    }
+}
+
+pub struct App {
+    pub store: Db,
+    pub runner: Arc<Runner>,
+    pub tokens: Arc<Tokens>,
+    pub port: u16,
+    pub operator_token: String,
+    /// Stream tickets: one session's live events, short-lived, so the operator token never sits in a URL.
+    pub stream_tickets: Mutex<HashMap<String, (String, i64)>>,
+    /// Becomes true when Krino is shutting down, so open streams end and the server can exit.
+    pub closing: tokio::sync::watch::Receiver<bool>,
+}
+
+pub type Shared = Arc<App>;
+
+impl App {
+    pub fn link(&self, session: &str) -> String {
+        format!("http://127.0.0.1:{}/#/session/{session}", self.port)
+    }
+
+    pub fn stream_ticket(&self, session: &str) -> String {
+        let t = token();
+        let now = now_ms();
+        let mut tickets = self.stream_tickets.lock().unwrap();
+        tickets.retain(|_, (_, exp)| *exp > now);
+        tickets.insert(digest(&t), (session.to_owned(), now + 3_600_000));
+        t
+    }
+
+    pub fn ticket_allows(&self, ticket: &str, session: &str) -> bool {
+        let tickets = self.stream_tickets.lock().unwrap();
+        tickets
+            .get(&digest(ticket))
+            .is_some_and(|(s, exp)| s == session && *exp > now_ms())
+    }
+}
+
+/// Constant-time-ish comparison for bearer secrets.
+pub fn same_secret(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::mpsc, time::Duration};
+
+    #[test]
+    fn m3_admission_revoke_closes_looked_up_handles_and_drain_counts_shared_leases() {
+        let tokens = Arc::new(Tokens::default());
+        let token = tokens.mint("old");
+        let looked_up_before_stop = tokens.lookup(&token).unwrap();
+        tokens.bind_run(&token, "old", 17).unwrap();
+        let lease = looked_up_before_stop.admit().unwrap();
+        assert_eq!(lease.bound(), &Bound::Native { session: "old".into(), run: 17 });
+        assert!(tokens.bind_run(&token, "old", 18).is_err());
+        let handler = lease.clone();
+        tokens.revoke(&token);
+        assert!(looked_up_before_stop.admit().is_none());
+        let (entered, waiting) = mpsc::channel();
+        let (finished, drain_finished) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            entered.send(()).unwrap();
+            looked_up_before_stop.drain();
+            finished.send(()).unwrap();
+        });
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(drain_finished.try_recv().is_err());
+        let another_session_token = tokens.mint("other");
+        assert!(tokens.lookup(&another_session_token).unwrap().admit().is_some());
+        drop(lease);
+        assert!(drain_finished.try_recv().is_err());
+        drop(handler);
+        drain_finished.recv_timeout(Duration::from_secs(5)).unwrap();
+        worker.join().unwrap();
+    }
+}

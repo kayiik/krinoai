@@ -1,0 +1,2529 @@
+import { $, $$, names as personal, caselessName, ApiError, DRIVER_LABEL, K, MOCK, applyAccent, PERM_LABEL, POLL_MS, TOOL_LABEL, act, activeProject, add, addonById, addonList, agentById, agentChip, agentList, api, assistantSessionId, auth, basename, busy, byName, cap, confirmBtn, count, desk, details, emptyEl, enc, expanded, firstLine, getDraft, h, icon, inline, isDefaultAgent, isSignedIn, loadingEl, ls, md, missionAgents, mock, modelPicker, normPath, permLabel, plural, pollSoon, readRun, reconcile, render, route, runtimeById, runtimeCaps, runtimeList, runtimeModels, runtimeTiers, safeDecode, safeUrl, sessionTitle, setDraft, setSig, sigOf, stateBadge, store, taskById, taskCode, technicalDetails, tierList, timeEl, toMs, toast, toolLabel, truncate, ui, wsName, wsPath } from './core.js';
+import { allowedDirsField, directoryLines, loadGateWorkflowName, needKey, projectDirsEditor, stepKeys, workflowGateCard } from './inbox.js';
+import { talkToAssistant } from './session.js';
+import { updateTitle } from './shell.js';
+import { TASK_STATUS_CLS, automationAction, callout, formValue, isQueued, knowledgeItem, modelText, newWorkBtn, openEditMission, openNewWork, openTask, paintTabs, projectRoutines, queueItem, renderAgentQueues, renderMailFeed, renderRoutineList, renderSchedules, renderWatches, routineEditor, taskStatusLabel, taskView, toolText, wireTablist, workflows } from './work.js';
+import { canPreviewRef, flattenSteps, latestAttempt, localPreviewKey, receiptView, resetStepInspector, runNumber, runTelemetry, selectStep, selectedStep, inspectorVersion, statusLabel, stepInspector, stepsTable, workflowDag } from './workflows.js';
+
+
+export const workflowStarts = new Map();
+export const workflowRunPage = { id: null, run: null, loading: false, error: null, lastLoad: 0, seq: 0 };
+let workflowEditorGeneration = 0;
+
+function runName(run) {
+  const workflow = (desk().workflows || []).find((w) => w.id === run.workflow_id);
+  const label = h('span', null, workflow?.name || 'Workflow');
+  if (!workflow) loadGateWorkflowName(label, run.workflow_id);
+  return label;
+}
+const latestRevision = (run) => (desk().workflows || []).find((w) => w.id === run.workflow_id)?.revision ?? null;
+
+export function workflowGraph(definition, run = null) {
+  const branch = (steps) => h('ol', { class: 'workflow-branches' }, (steps || []).map((s) => {
+    const attempts = (run?.steps || []).filter((a) => a.step_key === s.key).sort((a, b) => a.attempt - b.attempt);
+    return h('li', { class: 'workflow-step', 'data-step-key': s.key },
+      h('h3', null, s.key, ' ', h('span', { class: 'badge' }, s.kind)),
+      h('p', { class: 'hint' }, 'Depends on: ', (s.depends_on || []).join(', ') || 'none'),
+      s.kind === 'mission' ? h('p', null, s.title, ' · ', agentChip(s.agent, agentById(s.agent)?.name || s.agent)) : null,
+      s.kind === 'gate' ? h('p', { class: 'pre' }, s.prompt) : null,
+      attempts.map((a) => h('div', { class: `workflow-attempt status-${a.status}` },
+        h('strong', null, `Attempt ${a.attempt} · ${a.status}`),
+        a.task_id != null ? [' · ', h('button', { type: 'button', class: 'linkish', onclick: () => openTask(a.task_id) }, a.mission_code || taskCode(a.task_id))] : null,
+        h('p', { class: 'hint' }, `Attempt ${a.attempt}`, ' · ', timeEl(a.created_at)),
+        h('details', { 'data-technical': '' },
+          h('summary', null, 'Technical details'),
+          h('p', { class: 'hint' }, `Attempt ID: ${a.id}`)),
+        a.output_summary ? h('p', { class: 'pre' }, a.output_summary) : null,
+        a.script_receipt || a.kind === 'script' ? h('details', null, h('summary', null, 'Script record'), receiptView(a)) : null,
+        a.note ? h('p', { class: 'pre' }, a.note) : null)),
+      s.kind === 'parallel' ? branch(s.steps) : null);
+  }));
+  return h('div', { class: 'workflow-graph', 'aria-label': 'Workflow steps and attempts' }, branch(definition?.steps));
+}
+
+export function renderWorkflowsPage() {
+  const list = desk().workflows || [];
+  reconcile($('#workflow-blueprints'), (desk().workflow_blueprints || []).map((b) => ({
+    key: b.name, sig: sigOf(b), render: () => h('button', { type: 'button', class: 'btn',
+      onclick: (e) => automationAction(e.currentTarget, 'workflow:copy-blueprint', () => api('POST', '/api/workflows', b)) },
+    `Copy ${b.name}`),
+  })));
+  // A definition is shown as a graph with its own inspector; selection and fetched previews are part of the signature.
+  const select = (w) => (key) => {
+    selectStep(`def:${w.id}`, key);
+    renderWorkflowsPage();
+    $(`#workflows-list [data-workflow-id="${CSS.escape(w.id)}"] .dag-node[data-step-key="${CSS.escape(key)}"]`)?.focus();
+  };
+  reconcile($('#workflows-list'), list.length ? list.map((w) => ({
+    key: w.id, sig: sigOf(w, workflowStarts.has(w.id), selectedStep(`def:${w.id}`), inspectorVersion(), (desk().workflow_runs || []).filter((r) => r.workflow_id === w.id).slice(0, 5)), render: () => {
+      const view = { workflow_id: w.id, definition: w.definition, definition_revision: w.revision };
+      const chosen = selectedStep(`def:${w.id}`);
+      const focusKey = document.activeElement?.closest?.(`[data-workflow-id="${CSS.escape(w.id)}"] .dag-node`)?.dataset.stepKey;
+      const card = h('article', { class: 'card panel', 'data-workflow-id': w.id },
+        h('h2', null, w.name), h('p', { class: 'hint' }, `Revision ${w.revision}`),
+        h('p', { class: 'pre' }, w.description),
+        h('div', { class: 'run-workbench' }, workflowDag(w.definition, null, { selected: chosen, onSelect: select(w) }),
+          stepInspector(view, chosen, () => renderWorkflowsPage())),
+        h('div', { class: 'need-actions' },
+          h('button', { type: 'button', class: 'btn btn-primary btn-sm', onclick: (e) => e.currentTarget.isConnected && workflowStartForm(w) }, 'Start run'),
+          h('button', { type: 'button', class: 'btn btn-sm', onclick: (e) => e.currentTarget.isConnected && workflowEditor(w) }, 'Edit'),
+          confirmBtn({ key: `workflow-archive:${w.id}:${w.revision}`, cls: 'btn btn-sm btn-danger', label: 'Archive', armedLabel: 'Confirm archive',
+            run: (b) => automationAction(b, `workflow:${w.id}`, () => api('DELETE', `/api/workflows/${enc(w.id)}`, { revision: w.revision })) })),
+        recentRuns(w),
+        technicalDetails('Technical details', [h('p', { class: 'mono' }, `Workflow ${w.id}`)]));
+      if (focusKey) queueMicrotask(() => $(`[data-workflow-id="${CSS.escape(w.id)}"] .dag-node[data-step-key="${CSS.escape(focusKey)}"]`)?.focus());
+      return card;
+    },
+  })) : [{ key: 'empty', sig: 'empty', render: () => h('p', { class: 'empty' }, 'No workflows yet. Create one above.') }]);
+}
+
+// Only the runs the desk already holds are listed, each numbered by the server, so nothing here is counted in the browser.
+function recentRuns(w) {
+  const runs = (desk().workflow_runs || []).filter((r) => r.workflow_id === w.id).slice(0, 5);
+  return h('section', { class: 'recent-runs', 'aria-label': 'Recent runs' }, h('h3', null, 'Recent runs'),
+    runs.length ? h('ul', { class: 'stack' }, runs.map((r) => h('li', { 'data-run-id': r.id },
+      h('a', { href: `#/workflow-run/${enc(r.id)}` }, Number.isInteger(r.run_number) ? `Run ${r.run_number}` : 'Run'), ' · ', statusLabel(r.status), ' · ', timeEl(r.created_at),
+      technicalDetails('Technical details', [h('p', { class: 'mono' }, `Run ${r.id} · executed revision ${r.definition_revision}`)]))))
+      : h('p', { class: 'muted' }, 'None of this workflow’s runs are among the latest runs across all workflows. Older runs may exist.'));
+}
+
+export function m4Dialog(id, title) {
+  let dialog = $(`#${id}`);
+  if (!dialog) { dialog = h('dialog', { id, 'aria-label': title }); document.body.appendChild(dialog); }
+  if (dialog.open) { dialog.focus(); return null; }
+  dialog.replaceChildren();
+  dialog.showModal();
+  return dialog;
+}
+
+export function workflowStartForm(w) {
+  const dialog = m4Dialog('workflow-start', 'Start workflow run');
+  if (!dialog) return;
+  const connection = auth.generation;
+  const pending = workflowStarts.get(w.id);
+  const workspace = h('input', { name: 'workspace', required: true, list: 'ws-options', value: pending?.workspace || ls.get(K.workspace, '') });
+  const inputs = h('textarea', { name: 'inputs', rows: 4, value: JSON.stringify(pending?.inputs || {}, null, 2), required: true });
+  // Only a confirmed script approval is bound to its displayed payload; an ordinary draft stays editable
+  // while a retry still resubmits exactly the original request.
+  workspace.readOnly = inputs.readOnly = Boolean(pending?.script_trust);
+  const status = h('p', { class: 'hint', role: 'status' }, pending ? (pending.script_trust ? 'Pending request: retry recovers the original workspace and inputs.'
+    : 'Pending request: retry resubmits the original request; later edits to this form are not sent.') : '');
+  const scripts = (steps) => steps.flatMap((s) => s.kind === 'script' ? [s] : scripts(s.steps || []));
+  const review = pending?.script_trust || w;
+  const operations = scripts(review.definition?.steps || []);
+  const start = h('button', { type: 'submit', class: 'btn btn-primary' }, operations.length ? 'Approve scripts and start' : 'Start');
+  const form = h('form', { class: 'form-grid' }, h('h2', null, 'Start ', w.name),
+    h('label', { class: 'field' }, h('span', null, 'Workspace'), workspace),
+    operations.length ? h('div', null, h('p', null, `Revision ${review.revision}: approve these exact local operations for this run. They run as your OS user; the workspace is not a sandbox.`),
+      h('pre', null, JSON.stringify(operations, null, 2))) : null,
+    h('label', { class: 'field' }, h('span', null, 'Inputs (JSON object)'), inputs), status,
+    h('div', { class: 'form-actions' }, h('button', { type: 'button', class: 'btn', onclick: () => dialog.close() }, 'Close'), start));
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    if (connection !== auth.generation || !form.isConnected || !dialog.open) return;
+    automationAction(start, `workflow-start:${connection}:${w.id}`, async () => {
+      if (!workflowStarts.has(w.id)) {
+        let value;
+        try { value = JSON.parse(inputs.value); } catch { throw new ApiError(400, 'BAD_INPUTS', 'Inputs must be a JSON object.'); }
+        if (!value || Array.isArray(value) || typeof value !== 'object') throw new ApiError(400, 'BAD_INPUTS', 'Inputs must be a JSON object.');
+        const folder = workspace.value.trim();
+        workflowStarts.set(w.id, { workspace: folder, inputs: value, request_id: crypto.randomUUID(),
+          ...(operations.length ? { script_trust: { workspace: folder, revision: review.revision, definition: review.definition } } : {}) });
+      }
+      const body = workflowStarts.get(w.id);
+      if (body.script_trust) workspace.readOnly = inputs.readOnly = true;
+      status.textContent = body.script_trust ? `Request ${body.request_id}: retries keep the approved workspace, inputs and scripts.`
+        : `Request ${body.request_id}: a retry resubmits the original workspace and inputs, not later edits.`;
+      try {
+        const result = await api('POST', `/api/workflows/${enc(w.id)}/runs`, body);
+        if (connection !== auth.generation) return;
+        if (!result.run || typeof result.run.id !== 'string' || !result.run.id) throw new ApiError(0, 'unreachable', 'Missing run details. Retry the original request.');
+        workflowStarts.delete(w.id);
+        dialog.close();
+        location.hash = `#/workflow-run/${enc(result.run.id)}`;
+        return result;
+      } catch (err) {
+        if (connection === auth.generation && [400, 404, 409].includes(err.status)) { workflowStarts.delete(w.id); workspace.readOnly = inputs.readOnly = false; status.textContent = 'Request rejected. Review inputs before submitting again.'; }
+        throw err;
+      }
+    });
+  });
+  dialog.appendChild(form);
+}
+
+export function retireWorkflowForms() {
+  workflowEditorGeneration++;
+  workflowStarts.clear();
+  for (const dialog of $$('#workflow-start, #workflow-editor')) {
+    dialog.close();
+    dialog.replaceChildren();
+    dialog.remove();
+  }
+  for (const list of $$('#workflows-list, #workflow-blueprints')) list.replaceChildren();
+}
+
+export function leaveWorkflowRun() {
+  Object.assign(workflowRunPage, { id: null, run: null, loading: false, error: null, lastLoad: 0, seq: workflowRunPage.seq + 1 });
+  $('#workflow-run-detail').replaceChildren();
+  delete $('#workflow-run-detail').dataset.sig;
+  resetStepInspector();
+}
+
+export async function loadWorkflowRun(id) {
+  if (route.view !== 'workflow-run' || route.id !== id) return;
+  const state = workflowRunPage;
+  const project = activeProject();
+  if (state.id !== null && state.project !== project) leaveWorkflowRun();
+  state.id = id;
+  state.project = project;
+  if (state.loading || store.authFailed) return;
+  const seq = state.seq;
+  state.loading = true;
+  try {
+    const data = await readRun(id);
+    if (seq !== state.seq) return;
+    state.run = data.run;
+    state.error = null;
+  } catch (err) {
+    if (seq === state.seq) state.error = err;
+  } finally {
+    if (seq === state.seq) {
+      state.loading = false; state.lastLoad = Date.now();
+      if (route.view === 'workflow-run' && route.id === id) { renderWorkflowRun(); updateTitle(); }
+    }
+  }
+}
+
+export function renderWorkflowRun() {
+  if (route.view !== 'workflow-run') return;
+  const state = workflowRunPage;
+  const box = $('#workflow-run-detail');
+  if (state.id !== route.id || state.project !== activeProject()) { loadWorkflowRun(route.id); box.replaceChildren(loadingEl()); return; }
+  const r = state.run;
+  const key = selectedStep(state.id);
+  const sig = sigOf(r, state.error?.message, desk().needs_you, [...ui.done], [...ui.formOpen], inspectorVersion(), key);
+  // Even a text selection or a focused gate form must not defer removal of a superseded local copy;
+  // only the obsolete slots are detached then, and the rest of the detail catches up when the operator is done.
+  const step = latestAttempt(r, key);
+  const index = step?.ref_preview?.index;
+  const ref = step?.refs?.[index];
+  const current = ref && canPreviewRef(ref, step, true, index) ? localPreviewKey(r.id, step, index, ref) : null;
+  const staleSlots = [...box.querySelectorAll('[data-preview-key]')].filter((el) => el.dataset.previewKey !== current);
+  if (busy(box)) {
+    if (staleSlots.length) delete box.dataset.sig;
+    staleSlots.forEach((el) => el.remove());
+  } else if (setSig(box, sig)) {
+    const focusKey = document.activeElement?.closest?.('.dag-node')?.dataset.stepKey;
+    const gateFocus = document.activeElement?.closest?.('[data-gate-key]') ? [document.activeElement.closest('[data-gate-key]').dataset.gateKey, document.activeElement.textContent] : null;
+    const scroll = $('.dag-scroll', box)?.scrollLeft || 0;
+    const rerender = () => { if (route.view === 'workflow-run' && route.id === r?.id) { delete box.dataset.sig; renderWorkflowRun(); } };
+    const select = (key) => { selectStep(r.id, key); rerender(); $(`.dag-node[data-step-key="${CSS.escape(key)}"]`, box)?.focus(); };
+    if (r && selectedStep(r.id) && !flattenSteps(r.definition?.steps).some((s) => s.key === selectedStep(r.id))) selectStep(r.id, null);
+    box.replaceChildren(...[
+      state.error ? h('p', { class: 'hint hint-warn', role: 'alert' }, state.error.message, r ? ' The run shown below is the last one loaded and may be out of date.' : null,
+        h('button', { type: 'button', class: 'btn btn-sm', onclick: () => loadWorkflowRun(route.id) }, 'Try again')) : null,
+      r ? h('article', { class: 'card panel' },
+        h('h1', null, runName(r), runNumber(r) != null ? ` · Run ${runNumber(r)} ` : ' · Workflow run ', h('span', { class: 'badge' }, statusLabel(r.status))),
+        h('p', null, 'Started ', timeEl(r.created_at), r.workspace ? ` in ${wsName(r.workspace)}` : ''),
+        technicalDetails('Technical details', [h('p', { class: 'mono' }, `Run ${r.id} · workflow ${r.workflow_id}`),
+          h('p', null, `Executed revision ${r.definition_revision}`, latestRevision(r) != null ? ` (the latest is ${latestRevision(r)})` : ''),
+          r.workspace ? h('p', { class: 'mono' }, r.workspace) : null,
+          runTelemetry(r) ? h('p', null, 'Recorded telemetry: ', runTelemetry(r)) : null]),
+        r.error ? h('p', { class: 'hint hint-warn' }, r.error) : null) : state.error ? null : loadingEl(),
+      r ? h('div', { class: 'run-workbench' },
+        workflowDag(r.definition, r, { selected: selectedStep(r.id), onSelect: select }), stepInspector(r, selectedStep(r.id), rerender)) : null,
+      r ? h('article', { class: 'card panel' }, h('h2', null, 'Steps'), h('div', { class: 'table-scroll' }, stepsTable(r)),
+        h('details', null, h('summary', null, 'Attempt history'), workflowGraph(r.definition, r))) : null,
+      ...(desk().needs_you || []).filter((n) => n.kind === 'workflow_gate' && n.run_id === route.id).map((n) => workflowGateCard(n, needKey(n)))].filter(Boolean));
+    const scroller = $('.dag-scroll', box);
+    if (scroller) scroller.scrollLeft = scroll;
+    if (focusKey) $(`.dag-node[data-step-key="${CSS.escape(focusKey)}"]`, box)?.focus();
+    if (gateFocus) [...box.querySelectorAll(`[data-gate-key="${CSS.escape(gateFocus[0])}"] button`)].find((b) => b.textContent === gateFocus[1])?.focus();
+  }
+  if (!state.loading && Date.now() - state.lastLoad > POLL_MS) loadWorkflowRun(route.id);
+}
+
+export async function workflowEditor(workflow = null) {
+  const dialog = m4Dialog('workflow-editor', 'Workflow editor');
+  if (!dialog) return;
+  const generation = ++workflowEditorGeneration;
+  let w = workflow;
+  if (w) {
+    dialog.appendChild(loadingEl('Loading current definition...'));
+    try { w = (await api('GET', `/api/workflows/${enc(w.id)}`)).workflow; }
+    catch (err) {
+      if (generation === workflowEditorGeneration && dialog.open) { dialog.close(); toast(err.message, 'error', err.code); }
+      return;
+    }
+    if (!dialog.open || generation !== workflowEditorGeneration) return;
+  }
+  const field = (label, value = '', textarea = false) => h('label', { class: 'field' }, h('span', null, label),
+    h(textarea ? 'textarea' : 'input', { value, rows: textarea ? 3 : null }));
+  const name = field('Name', w?.name);
+  const description = field('Description', w?.description, true);
+  const maxAttempts = field('Maximum attempts (1–50)', String(w?.definition?.max_attempts ?? 10));
+  const val = (node) => $('input, textarea, select', node).value;
+  // Step keys are global across the whole editor, nested steps included; every pick-list offers the keys as typed now.
+  const keyInputs = new Set();
+  const pickers = new Set();
+  const liveKeys = () => [...new Set([...keyInputs].map((i) => i.value.trim()).filter(Boolean))];
+  const repaintPickers = () => pickers.forEach((p) => p.paint());
+  // Pick-list values are authored keys: ticking never rewrites them, and a reference no step matches stays listed
+  // (marked) so it can be repaired rather than silently dropped.
+  const keyPicker = (label, initial, own) => {
+    const chosen = [...initial];
+    const options = h('div', { class: 'key-options' });
+    const root = h('div', { role: 'group', 'aria-label': label, class: 'field key-picker' }, h('span', null, label), options);
+    const picker = {
+      root,
+      get value() { return [...chosen]; },
+      rename(from, to) {
+        const at = chosen.indexOf(from);
+        if (at < 0) return;
+        if (!chosen.includes(to)) chosen[at] = to;
+      },
+      paint() {
+        const known = liveKeys();
+        const mine = own?.value.trim();
+        const group = label === 'Depends on' ? own.closest('[data-step-kind="parallel"]') : null;
+        const children = group && group.querySelector('[data-key-input]') === own
+          ? [...group.querySelectorAll('[data-key-input]')].filter(k => k !== own).map(k => k.value.trim()) : [];
+        const listed = [...new Set([...known.filter((k) => k !== mine && !children.includes(k)), ...chosen])];
+        options.replaceChildren(...(listed.length ? listed.map((k) => {
+          const problem = !known.includes(k) ? 'no step has this key'
+            : [...keyInputs].filter(i => i.value.trim() === k).length > 1 ? 'more than one step has this key'
+            : children.includes(k) || k === mine ? 'not a valid dependency' : '';
+          const box = h('input', { type: 'checkbox', checked: chosen.includes(k) });
+          box.addEventListener('change', () => {
+            const at = chosen.indexOf(k);
+            if (box.checked && at < 0) chosen.push(k);
+            else if (!box.checked && at >= 0) chosen.splice(at, 1);
+          });
+          return h('label', { class: `key-option${problem ? ' invalid' : ''}` }, box, h('span', null, problem ? `${k} (${problem})` : k));
+        }) : [h('p', { class: 'hint key-none' }, 'No other steps yet.')]));
+      },
+    };
+    pickers.add(picker);
+    picker.paint();
+    return picker;
+  };
+  const trackKey = (input) => {
+    // The key the step's references currently use; it moves only when a rename is committed.
+    let committed = input.value.trim();
+    input.dataset.keyInput = '';
+    keyInputs.add(input);
+    input.addEventListener('input', repaintPickers);
+    input.addEventListener('change', () => {
+      const next = input.value.trim();
+      const others = [...keyInputs].filter((i) => i !== input).map((i) => i.value.trim());
+      // Only references to this step's own key move, once per committed edit, and never onto another step's key;
+      // a collision leaves them untouched until the key is repaired.
+      if (next && committed && next !== committed && !others.includes(next) && !others.includes(committed)) {
+        pickers.forEach((p) => p.rename(committed, next));
+        committed = next;
+      } else if (next && !others.includes(next) && !committed) committed = next;
+      repaintPickers();
+    });
+  };
+  // Each route is its own label input and a pick-list of target steps; the label is sent exactly as typed.
+  const routeFields = (s, own) => {
+    const rows = [];
+    const list = h('div', { class: 'stack' });
+    const addRoute = (label = '', targets = []) => {
+      const labelInput = h('input', { 'aria-label': 'Route label', value: label });
+      const picker = keyPicker('Steps to run', targets, own);
+      const entry = { labelInput, picker };
+      const row = h('div', { class: 'stack route-row' }, labelInput, picker.root,
+        h('button', { type: 'button', class: 'btn btn-xs', onclick: () => { rows.splice(rows.indexOf(entry), 1); pickers.delete(picker); row.remove(); } }, 'Remove route'));
+      rows.push(entry);
+      list.appendChild(row);
+    };
+    for (const [label, targets] of Object.entries(s.routes || {})) addRoute(label, targets);
+    const routes = h('div', { role: 'group', 'aria-label': 'Routes', class: 'field' }, h('span', null, 'Routes (exact label, then the steps to run)'), list,
+      h('button', { type: 'button', class: 'btn btn-xs', onclick: () => addRoute() }, 'Add route'));
+    const fallback = keyPicker('Default route', s.default_route || [], own);
+    return {
+      nodes: [routes, fallback.root],
+      read: () => {
+        // A Map keeps labels such as __proto__ or constructor as ordinary data until they are serialized.
+        const parsed = new Map();
+        for (const { labelInput, picker } of rows) {
+          const label = labelInput.value;
+          if (/^\p{White_Space}*$/u.test(label)) throw new Error('Every route needs a label that is not blank.');
+          if (parsed.has(label)) throw new Error(`Route label "${label}" appears more than once; merge its step keys onto one route.`);
+          parsed.set(label, picker.value);
+        }
+        return { ...(parsed.size ? { routes: Object.fromEntries(parsed) } : {}), ...(fallback.value.length ? { default_route: fallback.value } : {}) };
+      },
+    };
+  };
+  const errors = h('p', { class: 'hint hint-warn', role: 'alert' });
+  let serial = 1;
+  const listEditor = (initial, inherited = []) => {
+    const rows = [];
+    const list = h('div', { class: 'stack' });
+    const insert = (step) => {
+      const s = step;
+      const key = field('Key', s.key);
+      const keyInput = $('input', key);
+      trackKey(keyInput);
+      const childKeys = new Set(s.kind === 'parallel' ? (s.steps || []).map((child) => child.key) : []);
+      const entryDeps = (s.depends_on || []).filter((dep) => !childKeys.has(dep));
+      // Persisted graphs include join and inherited edges; edit only local prerequisites.
+      const deps = keyPicker('Depends on', entryDeps.filter((dep) => !inherited.includes(dep)), keyInput);
+      const row = h('fieldset', { class: 'workflow-builder-step', 'data-step-kind': s.kind },
+        h('legend', null, s.kind), key, deps.root);
+      const entry = { row, read: null };
+      const base = () => ({ key: keyInput.value.trim(), kind: s.kind, depends_on: deps.value });
+      if (s.kind === 'parallel') {
+        const children = listEditor(s.steps || [], entryDeps);
+        row.appendChild(children.box);
+        entry.read = () => ({ ...base(), steps: children.read() });
+      } else if (s.kind === 'script') {
+        const command = field('Command', s.command || '');
+        const args = field('Arguments (JSON array of strings)', JSON.stringify(s.args || []), true);
+        const timeout = field('Timeout seconds', String(s.timeout_seconds ?? 30));
+        const cwd = field('Working subfolder', s.cwd_subdir || '');
+        const routing = routeFields(s, keyInput);
+        row.append(command, args, timeout, cwd, ...routing.nodes);
+        entry.read = () => {
+          const { cwd_subdir: _cwd, routes: _routes, default_route: _default, ...rest } = s;
+          let argv;
+          try { argv = JSON.parse(val(args)); } catch { throw new Error('Arguments must be a JSON array of strings.'); }
+          if (!Array.isArray(argv) || !argv.every((a) => typeof a === 'string')) throw new Error('Arguments must be a JSON array of strings.');
+          if (argv.some((a) => a.includes('\0'))) throw new Error('Arguments cannot contain NUL characters.');
+          return { ...rest, ...base(), command: val(command), args: argv,
+            timeout_seconds: Number(val(timeout)), ...(val(cwd).trim() ? { cwd_subdir: val(cwd).trim() } : {}), ...routing.read() };
+        };
+      } else if (s.kind === 'gate') {
+        const prompt = field('Prompt', s.prompt || '', true);
+        const targets = keyPicker('Send back to', s.send_back_targets || [], keyInput);
+        row.append(prompt, targets.root);
+        entry.read = () => ({ ...base(), prompt: val(prompt), send_back_targets: targets.value });
+      } else {
+        const agents = missionAgents();
+        if (s.agent && !agents.some((a) => a.id === s.agent)) agents.push({ id: s.agent, name: `${s.agent} (unavailable)` });
+        const agent = h('select', { 'aria-label': 'Agent' }, agents.map((a) => h('option', { value: a.id, selected: s.agent === a.id }, a.name)));
+        const title = field('Title', s.title || '');
+        const brief = field('Brief', s.brief || '', true);
+        const done = field('Done when', s.done_when || '');
+        const permissions = h('select', { 'aria-label': 'Permissions' },
+          ['', 'guarded', 'read-only', 'autopilot'].map((p) => h('option', { value: p, selected: p === (s.permissions || '') }, p || 'Agent default')));
+        const isolation = h('input', { type: 'checkbox', checked: s.isolation === 'worktree' });
+        const stance = field('Stance', s.stance || '', true);
+        const addons = field('Extra add-ons (comma-separated ids)', (s.extra_addons || []).join(', '));
+        const model = modelPicker({ value: s.model || '', agentModel: agentById(agent.value)?.model || '', runtimeId: agentById(agent.value)?.tool || '' });
+        agent.addEventListener('change', () => {
+          const picked = agentById(agent.value);
+          model.refresh({ agentModel: picked?.model || '', runtimeId: picked?.tool || '' });
+        });
+        const routing = routeFields(s, keyInput);
+        row.append(h('label', { class: 'field' }, h('span', null, 'Agent'), agent), title, brief, done,
+          h('label', { class: 'field' }, h('span', null, 'Permissions'), permissions),
+          h('label', { class: 'check' }, isolation, 'Own worktree'), stance, addons,
+          h('div', { class: 'field' }, h('span', null, 'Model'), model), ...routing.nodes);
+        entry.read = () => {
+          if (model.incomplete) throw new Error(`Enter a model ID for step "${keyInput.value.trim()}", or choose another model.`);
+          const { stance: _stance, extra_addons: _addons, model: _model, routes: _routes, default_route: _default, permissions: _permissions, isolation: _isolation, ...rest } = s;
+          return { ...rest, ...base(), agent: agent.value, title: val(title), brief: val(brief), done_when: val(done),
+            ...(permissions.value ? { permissions: permissions.value } : {}), ...(isolation.checked ? { isolation: 'worktree' } : {}),
+            ...(val(stance).trim() ? { stance: val(stance).trim() } : {}), ...(stepKeys(val(addons)).length ? { extra_addons: stepKeys(val(addons)) } : {}),
+            ...(model.value ? { model: model.value } : {}), ...routing.read() };
+        };
+      }
+      row.appendChild(h('button', { type: 'button', class: 'btn btn-xs', onclick: () => {
+        rows.splice(rows.indexOf(entry), 1);
+        row.querySelectorAll('input[data-key-input]').forEach((i) => keyInputs.delete(i));
+        for (const p of [...pickers]) if (row.contains(p.root)) pickers.delete(p);
+        row.remove();
+        repaintPickers();
+      } }, 'Remove step'));
+      rows.push(entry);
+      list.appendChild(row);
+      repaintPickers();
+    };
+    const controls = h('div', { class: 'need-actions' }, ['mission', 'script', 'parallel', 'gate'].map((kind) =>
+      h('button', { type: 'button', class: 'btn btn-sm', onclick: () => insert(kind === 'script'
+        ? { key: `script${serial++}`, kind, command: '', args: [], timeout_seconds: 30, depends_on: [] }
+        : { key: `${kind}${serial++}`, kind, depends_on: [] }) }, `Add ${kind}`)));
+    for (const step of initial) insert(step);
+    return { box: h('div', { class: 'stack' }, list, controls), read: () => rows.map((r) => r.read()) };
+  };
+  const steps = listEditor(w?.definition?.steps || []);
+  const save = h('button', { type: 'submit', class: 'btn btn-primary' }, 'Save workflow');
+  const form = h('form', { class: 'form-grid' }, h('h2', null, w ? `Edit workflow · revision ${w.revision}` : 'New workflow'),
+    name, description, maxAttempts, h('p', { class: 'hint' }, 'Keys and dependencies are global. Depends on and Send back to list the steps that exist; a reference to a missing step stays listed so you can fix it. Parallel child joins and inherited group prerequisites are automatic, not editable edges. Templates: {{inputs.name}}, {{steps.key.summary}}, {{steps.key.mission_code}}.'),
+    steps.box, errors,
+    h('div', { class: 'form-actions' }, h('button', { type: 'button', class: 'btn', onclick: () => dialog.close() }, 'Close'), save));
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (generation !== workflowEditorGeneration || !form.isConnected || !dialog.open) return;
+    errors.textContent = '';
+    let body;
+    try {
+      const limit = Number(val(maxAttempts));
+      if (!Number.isInteger(limit) || limit < 1 || limit > 50) throw new Error('Maximum attempts must be an integer from 1 to 50.');
+      const budget = limit === 10 && w?.definition?.max_attempts == null ? {} : { max_attempts: limit };
+      body = { name: val(name).trim(), description: val(description), definition: { ...budget, steps: steps.read() }, ...(w ? { revision: w.revision } : {}) };
+    }
+    catch (err) { errors.textContent = err.message; return; }
+    const result = await act(save, () => api('POST', w ? `/api/workflows/${enc(w.id)}` : '/api/workflows', body), 'Workflow saved', (err) => {
+      errors.textContent = `${err.code}: ${err.message}${err.code === 'REVISION_CHANGED' ? ' Close and reopen to review the latest revision. This draft was not replayed.' : ''}`;
+    });
+    if (result && generation === workflowEditorGeneration) dialog.close();
+  });
+  dialog.replaceChildren(form);
+}
+
+export function mockM4(method, path, body) {
+  const d = mock.desk;
+  const segments = path.split('/').slice(2).map(safeDecode);
+  const [resource, id, action] = segments;
+  const list = d[resource === 'workflow-runs' ? 'workflow_runs' : resource];
+  if (method === 'GET') {
+    if (!id) return structuredClone({ [resource === 'workflow-runs' ? 'workflow_runs' : resource]: list });
+    const row = list.find((r) => r.id === id) || (resource === 'workflows' ? mock.archivedWorkflows.find((r) => r.id === id) : null);
+    if (!row) throw new ApiError(404, 'NOT_FOUND', 'No mock resource');
+    return structuredClone(resource === 'workflows' ? { workflow: row, runs: d.workflow_runs.filter((r) => r.workflow_id === id) } : { run: row });
+  }
+  if (resource === 'watches') {
+    if (id === 'budget' && action === 'acknowledge') {
+      const card = d.needs_you.find((n) => n.kind === 'watch_budget');
+      if (!card || card.decision_id !== body.decision_id) throw new ApiError(409, 'WATCH_BUDGET_DECISION_CHANGED', 'Budget card changed'); // copy-lint: technical
+      d.needs_you = d.needs_you.filter((n) => n !== card);
+      return { ok: true };
+    }
+    d.watches = list.filter((w) => w.id !== id);
+    return { deleted: true };
+  }
+  if (resource === 'approvals') {
+    const approval = list.find((n) => n.id === id);
+    if (!approval || approval.status !== 'pending' || approval.decision_id !== body.decision_id) throw new ApiError(409, 'APPROVAL_DECISION_CHANGED', 'Approval changed');
+    approval.status = body.action === 'approve' ? 'approved' : 'denied';
+    d.needs_you = d.needs_you.filter((n) => !(n.kind === 'approval' && (n.approval_id || n.id) === id));
+    return structuredClone({ approval });
+  }
+  if (resource === 'workflow-runs') {
+    const run = list.find((r) => r.id === id);
+    const card = d.needs_you.find((n) => n.run_id === id && n.step_key === segments[3]);
+    if (!run || !card || card.decision_id !== body.decision_id) throw new ApiError(409, 'GATE_DECISION_CHANGED', 'Gate changed');
+    run.status = body.action === 'stop' ? 'cancelled' : 'running';
+    d.needs_you = d.needs_you.filter((n) => n !== card);
+    return structuredClone({ run });
+  }
+  if (action === 'runs') {
+    const receipt = `workflow:${id}:${body.request_id}`;
+    if (!mock.receipts.has(receipt)) {
+      const workflow = list.find((w) => w.id === id);
+      if (!workflow) throw new ApiError(404, 'NOT_FOUND', 'No mock workflow');
+      const run = { id: crypto.randomUUID(), workflow_id: id, definition_revision: workflow.revision,
+        definition: structuredClone(workflow.definition), workspace: body.workspace, inputs: body.inputs, status: 'running', steps: [], created_at: new Date().toISOString() };
+      d.workflow_runs.unshift(run);
+      mock.receipts.set(receipt, { run });
+    }
+    return structuredClone(mock.receipts.get(receipt));
+  }
+  let workflow = list.find((w) => w.id === id);
+  if (!id) { workflow = { id: crypto.randomUUID(), revision: 1, ...body }; list.push(workflow); }
+  else {
+    if (!workflow || workflow.revision !== body.revision) throw new ApiError(409, 'REVISION_CHANGED', 'Mock workflow changed');
+    if (method === 'DELETE') {
+      workflow.archived = true;
+      workflow.revision++;
+      mock.archivedWorkflows.push(workflow);
+      d.workflows = list.filter((w) => w !== workflow);
+      return structuredClone({ archived: true, workflow });
+    }
+    else Object.assign(workflow, body, { revision: workflow.revision + 1 });
+  }
+  return structuredClone({ workflow });
+}
+
+
+// ---------- projects ----------
+
+export const projectsPage = { items: null, loading: false, error: null, lastLoad: 0 };
+export const projectPage = {
+  id: null, detail: null, loading: false, error: null, lastLoad: 0, seq: 0, title: '', tab: 'missions',
+  query: '', memory: null, memoryQuery: null, memoryError: null, memoryLoading: false, memorySeq: 0, memoryTimer: 0, memoryLast: 0,
+};
+export const projectDraftKey = (id, kind) => `project:${id}:${kind}`;
+export const projectFormValues = (form) => Object.fromEntries(new FormData(form));
+
+export async function loadProjects() {
+  if (projectsPage.loading || store.authFailed) return;
+  projectsPage.loading = true;
+  try {
+    const data = await api('GET', '/api/projects');
+    projectsPage.items = data.projects || [];
+    projectsPage.error = null;
+  } catch (err) {
+    projectsPage.error = err;
+  } finally {
+    projectsPage.loading = false;
+    projectsPage.lastLoad = Date.now();
+    if (route.view === 'projects') renderProjectsPage();
+  }
+}
+
+export function projectCard(project) {
+  const name = project.name || basename(project.path) || 'Untitled project';
+  return h('article', { class: 'card project-card' },
+    h('h2', null, h('a', { href: `#/projects/${enc(project.id)}` }, icon('folder'), name)),
+    h('p', { class: 'project-folder mono' }, project.path),
+    h('p', { class: 'project-about' }, project.about ? truncate(firstLine(project.about), 240) : 'No description yet.'),
+    h('div', { class: 'project-counts' }, h('span', null, plural(count(project.missions_open), 'open mission')), h('span', null, `${count(project.working)} working`)));
+}
+
+export function renderProjectsPage() {
+  const box = $('#projects-list');
+  if (projectsPage.items == null) {
+    if (projectsPage.error) {
+      if (setSig(box, sigOf('error', projectsPage.error.message))) {
+        box.replaceChildren(emptyEl('alert', 'Couldn’t load projects.', projectsPage.error.message,
+          h('button', { type: 'button', class: 'btn btn-sm', onclick: loadProjects }, 'Try again')));
+      }
+    } else if (setSig(box, 'loading')) box.replaceChildren(loadingEl('Loading projects…'));
+  } else {
+    const home = normPath(agentById(desk().assistant?.agent_id)?.project || '');
+    const list = projectsPage.items.filter((p) => !home || normPath(p.path) !== home).slice().sort(byName);
+    const items = list.map((p) => ({ key: `p:${p.id}`, sig: sigOf(p), render: () => projectCard(p) }));
+    if (projectsPage.error) items.unshift({ key: 'error', sig: projectsPage.error.message,
+      render: () => h('p', { class: 'hint hint-warn', role: 'status' }, `Couldn’t refresh projects: ${projectsPage.error.message}`) });
+    if (!list.length) items.push({ key: 'empty', sig: 'empty', render: () => emptyEl('folder', 'No projects yet.', 'Give an agent work in a folder to start one.', newWorkBtn()) });
+    reconcile(box, items);
+  }
+  if (!projectsPage.loading && Date.now() - projectsPage.lastLoad > 15000) loadProjects();
+}
+
+export function enterProject(id) {
+  if (projectPage.id === id) { applyRequestedTab(); return; }
+  leaveProject();
+  projectPage.id = id;
+  projectPage.title = 'Project';
+  applyRequestedTab();
+  for (const selector of ['#project-head', '#project-missions', '#project-channel', '#project-messages', '#project-memory']) {
+    const box = $(selector);
+    box.replaceChildren();
+    box.dataset.sig = '';
+  }
+  $('#project-spaces').hidden = true;
+  $('#project-error').hidden = true;
+  $('#project-memory-error').hidden = true;
+  $('#project-head').appendChild(loadingEl('Loading project…'));
+  for (const form of $$('[data-project-form]')) {
+    form.reset();
+    const draft = getDraft(projectDraftKey(id, form.dataset.projectForm)) || {};
+    for (const [name, value] of Object.entries(draft)) {
+      const field = form.elements.namedItem(name);
+      if (field) field.value = value;
+    }
+    form.closest('details').open = Object.values(draft).some(Boolean);
+  }
+  $('#project-q').value = getDraft(projectDraftKey(id, 'query')) || '';
+  projectPage.query = $('#project-q').value.trim();
+  loadProject();
+}
+
+export const PROJECT_TABS = ['missions', 'channel', 'routines', 'memory'];
+let requestedProjectTab = null;
+
+export function selectProjectTab(tab, focus) {
+  if (!PROJECT_TABS.includes(tab)) tab = 'missions';
+  projectPage.tab = tab;
+  paintTabs($('#project-tabs'), 'ppanel', PROJECT_TABS, tab, focus);
+}
+
+// Lets Quick jump open a project directly on a tab; consumed by the next enterProject.
+export function requestProjectTab(tab) { requestedProjectTab = tab; }
+
+function applyRequestedTab() {
+  if (!requestedProjectTab) return;
+  selectProjectTab(requestedProjectTab, false);
+  requestedProjectTab = null;
+}
+
+export function leaveProject() {
+  clearTimeout(projectPage.memoryTimer);
+  projectPage.seq++;
+  projectPage.memorySeq++;
+  Object.assign(projectPage, {
+    id: null, detail: null, loading: false, error: null, lastLoad: 0, title: '',
+    query: '', memory: null, memoryQuery: null, memoryError: null, memoryLoading: false, memoryTimer: 0, memoryLast: 0,
+  });
+  selectProjectTab('missions', false);
+}
+
+export async function loadProject() {
+  const { id, seq } = projectPage;
+  if (!id || projectPage.loading || store.authFailed) return;
+  projectPage.loading = true;
+  try {
+    const data = await api('GET', `/api/projects/${enc(id)}`);
+    if (seq !== projectPage.seq) return;
+    projectPage.detail = data;
+    projectPage.error = null;
+    for (const t of data.missions || []) ui.taskCache.set(String(t.id), t);
+    if ((projectPage.query || projectPage.memoryQuery != null) && !projectPage.memoryLoading && Date.now() - projectPage.memoryLast > 15000) loadProjectMemory();
+  } catch (err) {
+    if (seq !== projectPage.seq) return;
+    projectPage.error = err;
+  } finally {
+    if (seq === projectPage.seq) {
+      projectPage.loading = false;
+      projectPage.lastLoad = Date.now();
+      renderProject();
+    }
+  }
+}
+
+export function renderProject() {
+  if (!projectPage.id) return;
+  const data = projectPage.detail;
+  const head = $('#project-head');
+  const error = $('#project-error');
+  error.hidden = !projectPage.error || !data;
+  error.textContent = projectPage.error && data ? `Couldn’t refresh this project: ${projectPage.error.message}` : '';
+  if (!data) {
+    if (projectPage.error && setSig(head, sigOf('error', projectPage.error.message))) {
+      head.replaceChildren(emptyEl('alert', projectPage.error.status === 404 ? 'There’s no project here.' : 'Couldn’t load this project.',
+        projectPage.error.message, h('button', { type: 'button', class: 'btn btn-sm', onclick: loadProject }, 'Try again')));
+    }
+  } else {
+    const project = data.project;
+    projectPage.title = project.name || basename(project.path) || 'Project';
+    updateTitle();
+    if (head.dataset.sig !== sigOf(project) && !busy(head)) {
+      head.dataset.sig = sigOf(project);
+      head.replaceChildren(h('div', { class: 'card project-head' },
+        h('div', { class: 'page-head' },
+          h('div', { class: 'grow' }, h('h1', null, projectPage.title), h('p', { class: 'project-folder mono' }, project.path)),
+          h('button', { type: 'button', class: 'btn btn-sm', onclick: () => openNewWork(project.path) }, icon('plus'), 'New mission')),
+        project.about ? md(project.about) : h('p', { class: 'muted' }, 'No description yet.'),
+        projectDirsEditor(project),
+        h('div', { class: 'project-counts' }, h('span', null, plural(count(project.missions_open), 'open mission')), h('span', null, `${count(project.working)} working`))));
+    }
+    $('#project-spaces').hidden = false;
+    renderRoutineList($('#project-routines'), projectRoutines(project));
+    reconcile($('#project-queues'), (desk().standing_queues || []).filter((l) => l.project_id === project.id && l.paused).map((l) => ({
+      key: `lane:${l.agent_id}`, sig: sigOf(l), render: () => queueItem(l), // copy-lint: technical
+    })));
+    const missions = data.missions || [];
+    $('#project-missions-count').textContent = String(missions.length);
+    reconcile($('#project-missions'), missions.length
+      ? [{ key: 'missions', sig: sigOf(missions), render: () => h('ul', { class: 'mini-rows' }, missions.map(missionRow)) }]
+      : [{ key: 'empty', sig: 'empty', render: () => h('p', { class: 'muted' }, 'No missions in this project yet.') }]);
+    renderMailFeed($('#project-channel'), data.channel || [], 'No channel posts yet. Share a note above.');
+    renderMailFeed($('#project-messages'), data.messages || [], 'No direct messages yet.', true);
+    renderProjectMemory();
+  }
+  if (!projectPage.loading && Date.now() - projectPage.lastLoad > 5000) loadProject();
+}
+
+export async function loadProjectMemory() {
+  const { id, detail } = projectPage;
+  if (!id || !detail || store.authFailed) return;
+  const query = $('#project-q').value.trim();
+  const seq = ++projectPage.memorySeq;
+  projectPage.memoryLoading = true;
+  projectPage.memoryError = null;
+  renderProjectMemory();
+  try {
+    const data = await api('GET', `/api/knowledge?q=${enc(query)}&workspace=${enc(detail.project.path)}`);
+    if (seq !== projectPage.memorySeq) return;
+    projectPage.memory = data.items || [];
+    projectPage.memoryQuery = query;
+  } catch (err) {
+    if (seq !== projectPage.memorySeq) return;
+    projectPage.memoryError = err;
+  } finally {
+    if (seq === projectPage.memorySeq) {
+      projectPage.memoryLoading = false;
+      projectPage.memoryLast = Date.now();
+      renderProjectMemory();
+    }
+  }
+}
+
+export function renderProjectMemory() {
+  const box = $('#project-memory');
+  const query = projectPage.query;
+  const error = $('#project-memory-error');
+  error.hidden = !projectPage.memoryError;
+  error.textContent = projectPage.memoryError ? `Couldn’t search this project’s memory: ${projectPage.memoryError.message}` : '';
+  if (projectPage.memoryError) {
+    reconcile(box, [{ key: 'error', sig: projectPage.memoryError.message, render: () => h('button', {
+      type: 'button', class: 'btn btn-sm', onclick: loadProjectMemory,
+    }, 'Try search again') }]);
+    return;
+  }
+  if (query && projectPage.memoryQuery !== query) {
+    reconcile(box, [{ key: 'loading', sig: 'loading', render: () => loadingEl('Searching memory…') }]);
+    return;
+  }
+  const found = projectPage.memoryQuery === query && projectPage.memory != null ? projectPage.memory : projectPage.detail?.memory || [];
+  const items = found.map((k) => ({ key: `k:${k.id}`, sig: sigOf(k), render: () => knowledgeItem(k) }));
+  if (!items.length) items.push({ key: 'empty', sig: query, render: () => h('p', { class: 'empty empty-sm' },
+    query ? `Nothing in this project’s memory matches “${query}”.` : 'No memory for this project yet. Add a reusable finding above.') });
+  reconcile(box, items);
+}
+
+export function setupProjects() {
+  wireTablist($('#project-tabs'), PROJECT_TABS, () => projectPage.tab, selectProjectTab);
+  selectProjectTab('missions', false);
+  $('#project-routine-add').addEventListener('click', () => { if (projectPage.detail) routineEditor(null, projectPage.detail.project.path); });
+  const search = $('#project-q');
+  const searchNow = () => { clearTimeout(projectPage.memoryTimer); loadProjectMemory(); };
+  search.addEventListener('input', () => {
+    projectPage.query = search.value.trim();
+    projectPage.memorySeq++;
+    projectPage.memoryLoading = false;
+    projectPage.memory = null;
+    projectPage.memoryQuery = null;
+    projectPage.memoryError = null;
+    setDraft(projectDraftKey(projectPage.id, 'query'), search.value);
+    clearTimeout(projectPage.memoryTimer);
+    projectPage.memoryTimer = setTimeout(loadProjectMemory, 250);
+    renderProjectMemory();
+  });
+  $('#project-search').addEventListener('submit', (e) => { e.preventDefault(); searchNow(); });
+  for (const form of $$('[data-project-form]')) {
+    const kind = form.dataset.projectForm;
+    form.addEventListener('input', () => {
+      if (!projectPage.id) return;
+      const values = projectFormValues(form);
+      setDraft(projectDraftKey(projectPage.id, kind), Object.values(values).some(Boolean) ? values : null);
+    });
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const { id, detail } = projectPage;
+      if (!id || !detail || !form.reportValidity()) return;
+      const values = projectFormValues(form);
+      const payload = { workspace: detail.project.path };
+      for (const [name, raw] of Object.entries(values)) if (String(raw).trim()) payload[name] = String(raw).trim();
+      const memory = kind === 'memory';
+      if (memory ? !payload.title || !payload.body : !payload.subject || !payload.body || (kind === 'direct' && !payload.to)) {
+        toast(memory ? 'Add a title and a body.' : 'Add a subject, message and recipient when sending directly.', 'error');
+        return;
+      }
+      const key = projectDraftKey(id, kind);
+      setDraft(key, values);
+      const res = await act(form.querySelector('[type="submit"]'),
+        () => api('POST', memory ? '/api/knowledge' : '/api/mail', payload),
+        memory ? 'Added to this project’s memory' : kind === 'channel' ? 'Posted to the project channel' : 'Direct message sent');
+      if (!res) return;
+      if (sigOf(getDraft(key)) === sigOf(values)) setDraft(key, null);
+      if (projectPage.id === id) {
+        if (sigOf(projectFormValues(form)) === sigOf(values)) { form.reset(); form.closest('details').open = false; }
+        loadProject();
+        if (memory) loadProjectMemory();
+      }
+    });
+  }
+}
+
+
+// ---------- settings (#/settings/<tab>) ----------
+
+export const SETTINGS_TABS = ['personalization', 'models', 'clis', 'defaults', 'advanced'];
+const ACCENT_SWATCHES = [['#5b5bd6', 'Indigo'], ['#7c3aed', 'Violet'], ['#2563eb', 'Blue'], ['#0ea5e9', 'Sky'], ['#0f9d8a', 'Teal'],
+  ['#16a34a', 'Green'], ['#d97706', 'Amber'], ['#ef5b2f', 'Orange'], ['#e11d48', 'Rose']];
+const NAME_ERROR = 'Names must be 1–40 characters on one line';
+const trimPersonalName = (value) => String(value ?? '').replace(/^[\s\uFEFF]+|[\s\uFEFF]+$/gu, '');
+// `extra` holds what only GET /api/settings returns; leaving the page or the connection drops it with the seq fence.
+export const st = { tab: null, seq: 0, extra: {}, version: '', focus: false };
+
+const settingsForm = (tab) => $(`#form-${tab}`);
+const settingsHash = (tab) => (tab === 'personalization' ? '#/settings' : `#/settings/${tab}`);
+const optValue = (f, n) => f.elements.namedItem(n).value.trim() || null;
+
+// Names count Unicode scalars, like the server, and may not hold lone surrogates, controls or line breaks.
+export function nameProblem(raw, allowBlank = false) {
+  if (/\p{Cs}|\p{Cc}|[\u2028\u2029]/u.test(raw)) return true;
+  const n = [...trimPersonalName(raw)].length;
+  return n > 40 || (!allowBlank && n < 1);
+}
+
+function renderTold() {
+  const f = settingsForm('personalization');
+  const text = (n, fallback) => JSON.stringify(f.elements.namedItem(n).value.trim() || fallback);
+  const operator = text('operator', 'the operator');
+  $('[data-agents-told]').textContent = `You are an agent working for ${operator}. ${text('product_name', 'Krino')}, the command center for ${operator}, gives you missions: each has an outcome and a "done when". Their assistant is called ${text('assistant_name', 'Assistant')}.`;
+}
+
+// A form being edited, or holding focus, keeps what you typed; the rest follows the server.
+function fillClean(tab, fill) {
+  const f = settingsForm(tab);
+  if (f.dataset.dirty === '1' || f.contains(document.activeElement)) return;
+  fill(f, (n) => f.elements.namedItem(n));
+}
+
+export function fillSettings(s) {
+  fillClean('personalization', (f, el) => {
+    const pick = (v, d) => (typeof v === 'string' && v.trim() ? v.trim() : d);
+    f.base = {
+      product_name: pick(s.product_name, 'Krino'), home_name: pick(s.home_name, 'Home'), assistant_name: pick(s.assistant_name, 'Assistant'),
+      operator: typeof s.operator === 'string' ? s.operator : '',
+      accent: ACCENT_SWATCHES.some(([hex]) => hex === s.accent) ? s.accent : '#5b5bd6',
+    };
+    for (const n of ['product_name', 'home_name', 'assistant_name', 'operator']) el(n).value = f.base[n];
+    for (const r of $$('input[name="accent"]', f)) r.checked = r.value === f.base.accent;
+    renderTold();
+  });
+  fillClean('models', () => {
+    renderModelsPanel();
+  });
+  fillClean('clis', (f, el) => {
+    el('generic_executable').value = s.generic_harness?.executable || '';
+    el('generic_model').value = s.generic_harness?.model || '';
+    el('generic_auth').checked = Boolean(s.generic_harness?.secret_env);
+  });
+  fillClean('defaults', (f, el) => {
+    el('max_agents').value = s.max_agents ?? '';
+    const agentSel = el('default_agent');
+    const agents = missionAgents().slice().sort(byName);
+    const cur = s.default_agent || '';
+    const opts = agents.map((a) => h('option', { value: a.id }, a.name));
+    if (cur && !agents.some((a) => a.id === cur)) opts.unshift(h('option', { value: cur }, agentById(cur) ? `${agentById(cur).name} (archived)` : cur));
+    if (!opts.length) opts.push(h('option', { value: '' }, 'No agents yet'));
+    agentSel.replaceChildren(...opts);
+    agentSel.value = cur || agents[0]?.id || '';
+    agentSel.disabled = !agents.length && !cur;
+    const toolSel = el('default_tool');
+    const rts = Array.isArray(s.runtimes) && s.runtimes.length ? s.runtimes : runtimeList();
+    const curTool = s.default_tool || 'copilot';
+    const toolOpts = rts.map((r) => h('option', { value: r.id }, r.name));
+    if (curTool && !rts.some((r) => r.id === curTool)) toolOpts.unshift(h('option', { value: curTool }, toolLabel(curTool)));
+    toolSel.replaceChildren(...toolOpts);
+    toolSel.value = curTool;
+    el('default_model').value = s.default_model || '';
+    el('default_permissions').value = s.default_permissions || 'guarded';
+  });
+  fillClean('advanced', (f, el) => {
+    el('automatic_check_ins').defaultChecked = el('automatic_check_ins').checked = s.automatic_check_ins !== false;
+    const deny = Array.isArray(s.extra_deny) ? s.extra_deny : String(s.extra_deny || '').split(/\r?\n/);
+    el('extra_deny').value = deny.map((x) => String(x).trim()).filter(Boolean).join('\n');
+  });
+  $('#settings-port').textContent = `Serving on ${location.host}.`;
+}
+
+const TIER_NAMES = ['fast', 'workhorse', 'frontier'];
+
+// Each tab saves only its own fields, and the personalization tab only the names it changed, so an
+// untouched historical value is never revalidated and no save resets another tab's settings.
+const SETTINGS_BODY = {
+  personalization(f) {
+    const error = $('#personalization-error');
+    error.textContent = '';
+    const fail = (message, name) => { error.textContent = message; f.elements.namedItem(name).focus(); return null; };
+    const body = {};
+    for (const [name, blankOk] of [['product_name', false], ['home_name', false], ['assistant_name', false], ['operator', true]]) {
+      const raw = f.elements.namedItem(name).value;
+      if (raw === f.base?.[name]) continue;
+      if (nameProblem(raw, blankOk)) {
+        const label = f.elements.namedItem(name).closest('label')?.querySelector('span')?.textContent;
+        return fail(label && /\p{Cc}|[\u2028\u2029]/u.test(raw) ? `${label} can't contain control characters or line breaks. ${NAME_ERROR}.` : NAME_ERROR, name);
+      }
+      body[name] = trimPersonalName(raw);
+    }
+    const same = (a, b) => caselessName(a) === caselessName(b);
+    if (body.assistant_name !== undefined && !same(body.assistant_name, f.base?.assistant_name)) {
+      const clash = agentList().find((a) => !a.builtin && caselessName(a.name) === caselessName(body.assistant_name));
+      if (clash) return fail(`The assistant can't share a name with agent ${clash.name}`, 'assistant_name');
+    }
+    const accent = f.querySelector('input[name="accent"]:checked')?.value;
+    if (accent && accent !== f.base?.accent) body.accent = accent;
+    return body;
+  },
+  models: () => ({}),
+  clis(f) {
+    const el = (n) => f.elements.namedItem(n);
+    return {
+      generic_harness: optValue(f, 'generic_executable') ? {
+        protocol: 'claude-print-v1', executable: optValue(f, 'generic_executable'), model: optValue(f, 'generic_model'),
+        secret_env: el('generic_auth').checked ? 'KRINO_CLAUDE_API_KEY' : null,
+      } : null,
+    };
+  },
+  defaults(f) {
+    const el = (n) => f.elements.namedItem(n);
+    const max = Math.round(Number(el('max_agents').value));
+    if (!Number.isFinite(max) || max < 1 || max > 16) { el('max_agents').focus(); toast('Max agents must be between 1 and 16.', 'error'); return null; }
+    const body = {
+      max_agents: max,
+      default_tool: el('default_tool').value,
+      default_model: optValue(f, 'default_model'),
+      default_permissions: el('default_permissions').value,
+    };
+    if (el('default_agent').value) body.default_agent = el('default_agent').value;
+    return body;
+  },
+  advanced(f) {
+    const check = f.elements.namedItem('automatic_check_ins');
+    return { extra_deny: f.elements.namedItem('extra_deny').value.split(/\r?\n/).map((x) => x.trim()).filter(Boolean),
+      ...(check.checked !== check.defaultChecked ? { automatic_check_ins: check.checked } : {}) };
+  },
+};
+
+const legacyShown = () => ls.get(K.legacySchedules, false) === true;
+
+function paintAdvanced() {
+  $('#technical-default').checked = String(ls.get(K.technicalOpen, '')) === '1';
+  for (const fold of [$('#clis-technical'),$('#watches-technical')]) {
+    if (fold.dataset.preference !== String($('#technical-default').checked)) {
+      fold.open = $('#technical-default').checked;
+      fold.dataset.preference = String(fold.open);
+    }
+  }
+  $('#legacy-toggle').checked = legacyShown();
+  $('#legacy-schedules').hidden = !legacyShown();
+}
+
+async function loadSettingsExtras() {
+  const seq = st.seq;
+  const [settings, health, mcpKey] = await Promise.allSettled([api('GET', '/api/settings'), api('GET', '/api/health'), api('GET', '/api/mcp/key')]);
+  if (seq !== st.seq) return;
+  if (settings.status === 'fulfilled') st.extra = settings.value.settings || settings.value;
+  else if (settings.reason?.code !== 'connection_changed') toast(`Couldn’t load settings: ${settings.reason?.message}`, 'error');
+  if (health.status === 'fulfilled') st.version = String(health.value?.version || '');
+  if (mcpKey.status === 'fulfilled') st.mcpKey = mcpKey.value;
+  renderSettings();
+}
+
+function renderMcpKeyStatus() {
+  const statusEl = $('#mcp-key-status');
+  const genBtn = $('#btn-mcp-key-gen');
+  const revBtn = $('#btn-mcp-key-revoke');
+  if (!statusEl) return;
+  const info = st.mcpKey || { configured: false, endpoint: `${location.origin}/mcp` };
+  statusEl.textContent = info.configured
+    ? `Endpoint: ${info.endpoint} · Key active (rotate to issue a new key)`
+    : `Endpoint: ${info.endpoint} · Not enabled yet`;
+  if (genBtn) genBtn.textContent = info.configured ? 'Rotate MCP key' : 'Generate MCP key';
+  if (revBtn) revBtn.hidden = !info.configured;
+}
+
+export function enterSettings(tab) {
+  const first = st.tab === null;
+  st.tab = tab;
+  paintTabs($('#settings-tabs'), 'sp', SETTINGS_TABS, tab, st.focus);
+  st.focus = false;
+  if (first) {
+    st.seq++;
+    paintAdvanced();
+    loadSettingsExtras();
+  }
+  renderSettings();
+}
+
+// Leaving the page, or the connection, drops what was typed and every in-flight read.
+export function leaveSettings() {
+  if (st.tab === null) return;
+  st.seq++;
+  Object.assign(st, { tab: null, extra: {}, version: '', focus: false });
+  for (const tab of SETTINGS_TABS) {
+    const f = settingsForm(tab);
+    f.reset();
+    f.dataset.dirty = '';
+    f.base = null;
+  }
+  $('#personalization-error').textContent = '';
+  $('#harness-status').textContent = '';
+  $('[data-agents-told]').textContent = '';
+  $('[data-powered-by]').textContent = '';
+}
+
+const DRIVER_HINTS = {
+  'opencode-server': 'Connects outbound to your running OpenCode server (local container, LAN, or HTTPS). Automatically fetches its live model list on save/test.',
+  'opencode-acp': 'Runs a local OpenCode CLI process over ACP stdio with isolated configuration under Krino’s state directory.',
+  'custom-acp': 'Runs any ACP-compatible local CLI command over stdio. Provide the command, arguments, and optional environment variables.',
+  copilot: 'Runs GitHub Copilot CLI locally. Leave executable blank to detect automatically from PATH.',
+  agency: 'Runs Agency CLI locally. Leave executable blank to detect automatically from PATH.',
+};
+
+function runtimeSummary(rt) {
+  const cfg = rt.config || {};
+  const bits = [];
+  if (rt.driver === 'opencode-server') {
+    if (cfg.url) bits.push(cfg.url);
+    if (cfg.default_workdir) bits.push(`dir: ${cfg.default_workdir}`);
+    const ak = cfg.auth_kind || 'none';
+    if (ak === 'none') bits.push('auth: none');
+    else if (cfg.secret_env) bits.push(`auth: ${ak} ($${cfg.secret_env})`);
+    else if (cfg.has_secret) bits.push(`auth: ${ak} (saved)`);
+    else bits.push(`auth: ${ak} (missing credential)`);
+  } else if (rt.driver === 'custom-acp') {
+    const args = Array.isArray(cfg.args) ? cfg.args.join(' ') : '';
+    bits.push([cfg.executable || '(command)', args].filter(Boolean).join(' '));
+  } else {
+    bits.push(cfg.executable || 'auto-detected from PATH');
+  }
+  return bits.join(' · ');
+}
+
+function runtimeStatusText(rt) {
+  const stObj = rt.status || {};
+  const models = Array.isArray(rt.models) ? rt.models : [];
+  if (stObj.note) return stObj.note;
+  if (stObj.error) return `Error: ${stObj.error}`;
+  if (models.length) return `${plural(models.length, 'model')} available`;
+  return rt.driver === 'opencode-server' ? 'Not tested yet — click Test to fetch models' : 'Ready (click Test to verify)';
+}
+
+function syncRuntimesInState(updated) {
+  if (!updated) return;
+  const upsert = (arr) => {
+    const list = Array.isArray(arr) ? arr.slice() : [];
+    const idx = list.findIndex((r) => r.id === updated.id);
+    if (idx >= 0) list[idx] = updated; else list.push(updated);
+    return list;
+  };
+  if (store.desk) store.desk.runtimes = upsert(store.desk.runtimes);
+  if (st.extra) st.extra.runtimes = upsert(st.extra.runtimes);
+}
+
+function removeRuntimeFromState(id) {
+  if (store.desk && Array.isArray(store.desk.runtimes)) {
+    store.desk.runtimes = store.desk.runtimes.filter((r) => r.id !== id);
+  }
+  if (st.extra && Array.isArray(st.extra.runtimes)) {
+    st.extra.runtimes = st.extra.runtimes.filter((r) => r.id !== id);
+  }
+}
+
+async function testRuntimeById(rt, btn) {
+  const statusEl = $('#harness-status');
+  if (statusEl) statusEl.textContent = '';
+  const res = await act(btn, () => api('POST', `/api/runtimes/${enc(rt.id)}/test`, {}),
+    (r) => {
+      const n = (r.runtime?.models || []).length;
+      const note = r.probe?.note || (n ? `${plural(n, 'model')} fetched` : 'Verified');
+      return `${rt.name}: ${note}`;
+    });
+  if (res?.runtime) {
+    syncRuntimesInState(res.runtime);
+    if (statusEl) statusEl.textContent = `${rt.name}: ${res.probe?.note || 'Connected'}`;
+    renderSettings();
+    pollSoon();
+  }
+}
+
+function renderRuntimes() {
+  const box = $('#runtimes-list');
+  if (!box) return;
+  const list = Array.isArray(st.extra?.runtimes) && st.extra.runtimes.length ? st.extra.runtimes : runtimeList();
+  const sig = sigOf(list);
+  if (box.dataset.sig === sig || busy(box)) return;
+  box.dataset.sig = sig;
+  const cards = list.map((rt) => {
+    const models = Array.isArray(rt.models) ? rt.models : [];
+    const stObj = rt.status || {};
+    const okBadge = stObj.ok === true
+      ? h('span', { class: 'badge badge-running' }, stObj.version ? `v${stObj.version}` : 'Ready')
+      : stObj.ok === false
+        ? h('span', { class: 'badge badge-needs' }, 'Check')
+        : h('span', { class: 'badge' }, rt.builtin ? 'Built-in' : 'Added');
+    const testBtn = h('button', { type: 'button', class: 'btn btn-sm', onclick: () => testRuntimeById(rt, testBtn) },
+      rt.capabilities?.discovers_models ? 'Test & fetch models' : 'Test');
+    const editBtn = h('button', { type: 'button', class: 'btn btn-sm', onclick: () => openRuntimeDialog(rt) }, 'Configure');
+    const delBtn = rt.builtin ? null : confirmBtn('Remove', 'Confirm remove', async () => {
+      const res = await act(delBtn, () => api('DELETE', `/api/runtimes/${enc(rt.id)}`), `${rt.name} removed`);
+      if (res) {
+        removeRuntimeFromState(rt.id);
+        box.dataset.sig = '';
+        renderSettings();
+        pollSoon();
+      }
+    }, { cls: 'btn btn-sm btn-ghost' });
+    return h('article', { class: 'card', style: 'padding:12px 14px' },
+      h('div', { class: 'page-head', style: 'margin-bottom:6px;gap:8px;align-items:center' },
+        h('div', { class: 'grow' },
+          h('div', { style: 'display:flex;gap:8px;align-items:center;flex-wrap:wrap' },
+            h('strong', null, rt.name),
+            h('span', { class: 'chip' }, DRIVER_LABEL[rt.driver] || rt.driver),
+            okBadge,
+            models.length ? h('span', { class: 'chip' }, plural(models.length, 'model')) : null),
+          h('p', { class: 'hint mono', style: 'margin:4px 0 0' }, runtimeSummary(rt)),
+          h('p', { class: 'hint', style: 'margin:2px 0 0' }, runtimeStatusText(rt))),
+        h('div', { class: 'page-actions', style: 'gap:6px;flex-wrap:wrap' }, testBtn, editBtn, delBtn)));
+  });
+  box.replaceChildren(...cards);
+}
+
+let modelTierScope = 'global';
+
+function tierControlForScope(rt, tierName, currentVal) {
+  const models = rt && Array.isArray(rt.models) ? rt.models : [];
+  if (!models.length) {
+    return h('input', {
+      name: `tier_val_${tierName}`,
+      value: currentVal || '',
+      autocomplete: 'off',
+      spellcheck: 'false',
+      placeholder: rt ? 'Use global fallback' : 'Optional global fallback model ID',
+    });
+  }
+  const CUSTOM = '__custom';
+  const ids = new Set(models.map((m) => m.id));
+  const isCustom = Boolean(currentVal && !ids.has(currentVal));
+  const sel = h('select', { name: `tier_sel_${tierName}` },
+    h('option', { value: '' }, 'Use global fallback'),
+    ...models.map((m) => h('option', { value: m.id, selected: m.id === currentVal }, `${m.name || m.id}${m.free ? ' (free)' : ''} · ${m.id}`)),
+    h('option', { value: CUSTOM, selected: isCustom }, 'Custom model ID…'));
+  const customInput = h('input', {
+    name: `tier_custom_${tierName}`,
+    value: isCustom ? currentVal : '',
+    autocomplete: 'off',
+    spellcheck: 'false',
+    placeholder: 'Model ID',
+    hidden: !isCustom,
+  });
+  sel.addEventListener('change', () => {
+    customInput.hidden = sel.value !== CUSTOM;
+    if (!customInput.hidden) customInput.focus();
+  });
+  return h('div', { class: 'stack', style: 'gap:6px' }, sel, customInput);
+}
+
+function readTierControlForScope(form, rt, tierName) {
+  const models = rt && Array.isArray(rt.models) ? rt.models : [];
+  if (!models.length) return optValue(form, `tier_val_${tierName}`);
+  const sel = form.elements.namedItem(`tier_sel_${tierName}`);
+  if (!sel || !sel.value) return null;
+  if (sel.value === '__custom') return optValue(form, `tier_custom_${tierName}`);
+  return sel.value;
+}
+
+function renderTierCatalog() {
+  const box = $('#tier-catalog-list');
+  if (!box) return;
+  const tiers = tierList();
+  const sig = sigOf(tiers);
+  if (box.dataset.sig === sig) return;
+  box.dataset.sig = sig;
+  box.replaceChildren(...tiers.map((slug) => {
+    const rmBtn = tiers.length > 1
+      ? h('button', {
+        type: 'button',
+        class: 'linkish',
+        style: 'margin-left:6px',
+        'aria-label': `Remove tier ${slug}`,
+        onclick: async () => {
+          const next = tiers.filter((t) => t !== slug);
+          const res = await act(rmBtn, () => api('POST', '/api/settings', { tier_names: next }), `Removed tier ${slug}`);
+          if (res) {
+            const saved = res.settings || res;
+            st.extra = { ...st.extra, ...saved };
+            if (store.desk) store.desk.settings = { ...store.desk.settings, ...saved };
+            box.dataset.sig = '';
+            const fields = $('#model-tier-fields');
+            if (fields) fields.dataset.sig = '';
+            renderSettings();
+            pollSoon();
+          }
+        },
+      }, '×')
+      : null;
+    return h('span', { class: 'chip' }, h('strong', null, cap(slug)), ' ', h('span', { class: 'faint mono' }, `tier:${slug}`), rmBtn);
+  }));
+}
+
+function renderModelsPanel() {
+  renderTierCatalog();
+  const scopeSel = $('#model-tier-scope');
+  const fieldsBox = $('#model-tier-fields');
+  const hintEl = $('#model-tier-scope-hint');
+  const refreshBtn = $('#btn-refresh-scope-models');
+  if (!scopeSel || !fieldsBox) return;
+  const list = Array.isArray(st.extra?.runtimes) && st.extra.runtimes.length ? st.extra.runtimes : runtimeList();
+  const tiers = tierList();
+  if (modelTierScope !== 'global' && !list.some((r) => r.id === modelTierScope)) modelTierScope = 'global';
+  const scopeOpts = [
+    ['global', 'Global fallback (all CLIs)'],
+    ...list.map((r) => [r.id, `${r.name}${(r.models || []).length ? ` (${r.models.length} models)` : ''}`]),
+  ];
+  if (setSig(scopeSel, sigOf(scopeOpts))) {
+    scopeSel.replaceChildren(...scopeOpts.map(([v, label]) => h('option', { value: v }, label)));
+  }
+  scopeSel.value = modelTierScope;
+  const rt = modelTierScope === 'global' ? null : list.find((r) => r.id === modelTierScope) || null;
+  if (refreshBtn) refreshBtn.hidden = !(rt && rt.capabilities?.discovers_models);
+  if (hintEl) {
+    if (!rt) {
+      hintEl.textContent = 'Default mappings used whenever a CLI or server does not override a tier.';
+    } else if ((rt.models || []).length) {
+      hintEl.textContent = `Pick directly from ${rt.name}’s ${plural(rt.models.length, 'live model')}, or leave blank to inherit the global fallback.`;
+    } else {
+      hintEl.textContent = `${rt.name} does not publish a live model list; type literal model IDs or leave blank to inherit the global fallback.`;
+    }
+  }
+  const currentMap = rt ? (rt.tiers || {}) : (desk().settings?.model_tiers || {});
+  const sig = sigOf(modelTierScope, tiers, currentMap, rt ? (rt.models || []).map((m) => m.id) : []);
+  if (fieldsBox.dataset.sig === sig || busy(fieldsBox)) return;
+  fieldsBox.dataset.sig = sig;
+  fieldsBox.replaceChildren(...tiers.map((slug) => h('label', { class: 'field' },
+    h('span', null, cap(slug), ' ', h('small', { class: 'mono' }, `tier:${slug}`)),
+    tierControlForScope(rt, slug, currentMap?.[slug] || ''))));
+}
+
+function renderRuntimeTiers() {
+  renderModelsPanel();
+}
+
+function renderRuntimeFields(driver, cfg = {}, isEdit = false) {
+  const mount = $('#rt-fields');
+  const hint = $('#rt-driver-hint');
+  if (hint) hint.textContent = DRIVER_HINTS[driver] || '';
+  if (!mount) return;
+  if (driver === 'opencode-server') {
+    const authKind = cfg.auth_kind || (cfg.secret_env || cfg.has_secret ? 'basic' : 'none');
+    const secretSource = cfg.secret_env ? 'env' : 'stored';
+    const authSel = h('select', { name: 'auth_kind' },
+      h('option', { value: 'none', selected: authKind === 'none' }, 'No authentication'),
+      h('option', { value: 'basic', selected: authKind === 'basic' }, 'HTTP Basic (username + password)'),
+      h('option', { value: 'bearer', selected: authKind === 'bearer' }, 'Bearer token'));
+    const sourceSel = h('select', { name: 'secret_source' },
+      h('option', { value: 'stored', selected: secretSource === 'stored' }, 'Save password / token in Krino'),
+      h('option', { value: 'env', selected: secretSource === 'env' }, 'Read from environment variable'));
+    const userRow = h('label', { class: 'field' },
+      h('span', null, 'Basic username'),
+      h('input', { name: 'username', value: cfg.username || 'opencode', autocomplete: 'off', placeholder: 'opencode' }));
+    const secretRow = h('label', { class: 'field' },
+      h('span', null, 'Password or token', isEdit && cfg.has_secret ? h('small', null, 'leave blank to keep saved value') : null),
+      h('input', { name: 'secret', type: 'password', autocomplete: 'new-password', placeholder: isEdit && cfg.has_secret ? '•••••••• (saved)' : 'Enter password or token' }));
+    const envRow = h('label', { class: 'field' },
+      h('span', null, 'Environment variable name', h('small', null, 'read from Krino’s process environment')),
+      h('input', { name: 'secret_env', value: cfg.secret_env || '', autocomplete: 'off', spellcheck: 'false', placeholder: 'For example OPENCODE_PODMAN_PW' }));
+    const authBox = h('div', { class: 'form-grid' }, userRow, h('label', { class: 'field' }, h('span', null, 'Credential source'), sourceSel), secretRow, envRow);
+    const syncAuth = () => {
+      const ak = authSel.value;
+      authBox.hidden = ak === 'none';
+      userRow.hidden = ak !== 'basic';
+      const useEnv = sourceSel.value === 'env';
+      secretRow.hidden = useEnv;
+      envRow.hidden = !useEnv;
+    };
+    authSel.addEventListener('change', syncAuth);
+    sourceSel.addEventListener('change', syncAuth);
+    syncAuth();
+    mount.replaceChildren(
+      h('label', { class: 'field' },
+        h('span', null, 'Server URL'),
+        h('input', { name: 'url', value: cfg.url || '', required: true, autocomplete: 'off', spellcheck: 'false', placeholder: 'http://127.0.0.1:4096 or https://opencode.example.com' })),
+      h('label', { class: 'field' },
+        h('span', null, 'Default remote folder', h('small', null, 'optional')),
+        h('input', { name: 'default_workdir', value: cfg.default_workdir || '', autocomplete: 'off', spellcheck: 'false', placeholder: '/workspace' })),
+      h('label', { class: 'field' }, h('span', null, 'Authentication'), authSel),
+      authBox);
+  } else if (driver === 'custom-acp') {
+    const argsStr = Array.isArray(cfg.args) ? cfg.args.join('\n') : '';
+    const envStr = cfg.env && typeof cfg.env === 'object' ? Object.entries(cfg.env).map(([k, v]) => `${k}=${v}`).join('\n') : '';
+    mount.replaceChildren(
+      h('label', { class: 'field' },
+        h('span', null, 'Executable command or path'),
+        h('input', { name: 'executable', value: cfg.executable || '', required: true, autocomplete: 'off', spellcheck: 'false', placeholder: 'For example pi or /usr/local/bin/my-agent' })),
+      h('label', { class: 'field' },
+        h('span', null, 'Arguments', h('small', null, 'one argument per line')),
+        h('textarea', { name: 'args', rows: 3, value: argsStr, spellcheck: 'false', placeholder: 'acp' })),
+      h('label', { class: 'field' },
+        h('span', null, 'Extra environment variables', h('small', null, 'KEY=VALUE per line, optional')),
+        h('textarea', { name: 'env', rows: 3, value: envStr, spellcheck: 'false', placeholder: 'MY_API_KEY=...' })));
+  } else {
+    mount.replaceChildren(
+      h('label', { class: 'field' },
+        h('span', null, 'Executable path', h('small', null, 'optional — leave blank to auto-detect on PATH')),
+        h('input', { name: 'executable', value: cfg.executable || '', autocomplete: 'off', spellcheck: 'false', placeholder: driver === 'opencode-acp' ? 'opencode (from PATH)' : `${driver} (from PATH)` })));
+  }
+}
+
+function openRuntimeDialog(rt = null) {
+  const dlg = $('#dlg-runtime');
+  const form = $('#runtime-form');
+  if (!dlg || !form) return;
+  const isEdit = Boolean(rt);
+  $('#runtime-dlg-title').textContent = isEdit ? `Configure ${rt.name}` : 'Add CLI or Server';
+  $('#rt-error').textContent = '';
+  form.elements.namedItem('id').value = rt?.id || '';
+  const drv = $('#rt-driver');
+  drv.value = rt?.driver || 'opencode-server';
+  drv.disabled = isEdit;
+  $('#rt-name').value = rt?.name || '';
+  renderRuntimeFields(drv.value, rt?.config || {}, isEdit);
+  $('#rt-save').textContent = isEdit ? 'Save & test' : 'Add & test';
+  if (!dlg.open) dlg.showModal();
+  $('#rt-name').focus();
+}
+
+function collectRuntimeForm(form) {
+  const id = form.elements.namedItem('id').value.trim();
+  const driver = $('#rt-driver').value;
+  const name = $('#rt-name').value.trim();
+  if (!name) return { error: 'Give this CLI or server a name.' };
+  const config = {};
+  if (driver === 'opencode-server') {
+    const url = String(form.elements.namedItem('url')?.value || '').trim();
+    if (!url) return { error: 'Enter the server URL (for example http://127.0.0.1:4096).' };
+    config.url = url;
+    const wd = String(form.elements.namedItem('default_workdir')?.value || '').trim();
+    if (wd) config.default_workdir = wd;
+    const authKind = form.elements.namedItem('auth_kind')?.value || 'none';
+    config.auth_kind = authKind;
+    if (authKind !== 'none') {
+      if (authKind === 'basic') {
+        config.username = String(form.elements.namedItem('username')?.value || '').trim() || 'opencode';
+      }
+      const source = form.elements.namedItem('secret_source')?.value || 'stored';
+      if (source === 'env') {
+        const envName = String(form.elements.namedItem('secret_env')?.value || '').trim();
+        if (!envName) return { error: 'Enter the environment variable name.' };
+        config.secret_env = envName;
+        config.secret = '';
+      } else {
+        const secret = String(form.elements.namedItem('secret')?.value || '');
+        if (!id && !secret) return { error: 'Enter the password or token, or switch to an environment variable.' };
+        if (secret) config.secret = secret;
+        config.secret_env = '';
+      }
+    }
+  } else if (driver === 'custom-acp') {
+    const exe = String(form.elements.namedItem('executable')?.value || '').trim();
+    if (!exe) return { error: 'Enter the executable command or path.' };
+    config.executable = exe;
+    const argsRaw = String(form.elements.namedItem('args')?.value || '');
+    config.args = argsRaw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    const envRaw = String(form.elements.namedItem('env')?.value || '');
+    const env = {};
+    for (const line of envRaw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      const eq = trimmed.indexOf('=');
+      if (eq <= 0) return { error: `Invalid environment line "${trimmed}". Use KEY=VALUE.` };
+      env[trimmed.slice(0, eq).trim()] = trimmed.slice(eq + 1);
+    }
+    config.env = env;
+  } else {
+    const exe = String(form.elements.namedItem('executable')?.value || '').trim();
+    if (exe) config.executable = exe;
+  }
+  return { id, driver, name, config };
+}
+
+export function renderSettings() {
+  if (st.tab === null || !store.desk) return;
+  fillSettings({ ...st.extra, ...desk().settings, runtimes: st.extra?.runtimes || desk().runtimes });
+  $('[data-powered-by]').textContent = st.version ? `Powered by Krino ${st.version}` : 'Powered by Krino';
+  renderRuntimes();
+  renderRuntimeTiers();
+  renderMcpKeyStatus();
+  renderWatches();
+  renderSchedules();
+}
+
+export function setupSettings() {
+  const tabs = $('#settings-tabs');
+  $('#accent-swatches').replaceChildren(...ACCENT_SWATCHES.map(([hex, name]) => h('label', { class: 'swatch', style: `--swatch:${hex}`, title: `${name} ${hex}` },
+    h('input', { type: 'radio', name: 'accent', value: hex, 'aria-label': `${name} ${hex}` }), h('span', { 'aria-hidden': 'true' }))));
+  wireTablist(tabs, SETTINGS_TABS, () => st.tab, (tab, focus) => { st.focus = focus; location.hash = settingsHash(tab); });
+  $('#btn-settings').addEventListener('click', () => { location.hash = '#/settings'; });
+  const personalization = settingsForm('personalization');
+  personalization.addEventListener('input', renderTold);
+  for (const tab of SETTINGS_TABS) {
+    const f = settingsForm(tab);
+    f.addEventListener('input', () => { f.dataset.dirty = '1'; });
+    f.addEventListener('change', () => { f.dataset.dirty = '1'; });
+    f.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (tab === 'models') {
+        const list = Array.isArray(st.extra?.runtimes) && st.extra.runtimes.length ? st.extra.runtimes : runtimeList();
+        const rt = modelTierScope === 'global' ? null : list.find((r) => r.id === modelTierScope) || null;
+        const tiers = Object.fromEntries(tierList().map((slug) => [slug, readTierControlForScope(f, rt, slug)]));
+        const btn = f.querySelector('[type="submit"]');
+        f.dataset.dirty = '';
+        if (!rt) {
+          const res = await act(btn, () => api('POST', '/api/settings', { model_tiers: tiers }), 'Global tier mappings saved');
+          if (!res) { f.dataset.dirty = '1'; return; }
+          const saved = res.settings || res;
+          st.extra = { ...st.extra, ...saved };
+          if (store.desk) store.desk.settings = { ...store.desk.settings, ...saved };
+        } else {
+          const res = await act(btn, () => api('POST', `/api/runtimes/${enc(rt.id)}`, { tiers }), `${rt.name} tier mappings saved`);
+          if (!res?.runtime) { f.dataset.dirty = '1'; return; }
+          syncRuntimesInState(res.runtime);
+        }
+        const fields = $('#model-tier-fields');
+        if (fields) fields.dataset.sig = '';
+        renderSettings();
+        pollSoon();
+        return;
+      }
+      const body = SETTINGS_BODY[tab](f);
+      if (!body) return;
+      if (!Object.keys(body).length) { toast('Nothing to save.'); return; }
+      const seq = st.seq;
+      // Cleared before the request so what is typed while saving is kept, then restored if the save fails.
+      f.dataset.dirty = '';
+      const res = await act(f.querySelector('[type="submit"]'), () => api('POST', '/api/settings', body), 'Settings saved');
+      if (seq !== st.seq) return;
+      if (!res) { f.dataset.dirty = '1'; return; }
+      const saved = res.settings || res;
+      st.extra = { ...st.extra, ...saved };
+      if (store.desk) store.desk.settings = { ...store.desk.settings, ...saved };
+      if (tab === 'personalization') {
+        f.base = { ...f.base, ...body };
+        applyAccent(body.accent || f.base.accent);
+      }
+      renderSettings();
+    });
+  }
+  $('#model-tier-scope')?.addEventListener('change', (e) => {
+    modelTierScope = e.target.value || 'global';
+    const fields = $('#model-tier-fields');
+    if (fields) fields.dataset.sig = '';
+    const f = settingsForm('models');
+    if (f) f.dataset.dirty = '';
+    renderModelsPanel();
+  });
+  $('#btn-refresh-scope-models')?.addEventListener('click', async (e) => {
+    const list = Array.isArray(st.extra?.runtimes) && st.extra.runtimes.length ? st.extra.runtimes : runtimeList();
+    const rt = list.find((r) => r.id === modelTierScope);
+    if (rt) {
+      await testRuntimeById(rt, e.currentTarget);
+      const fields = $('#model-tier-fields');
+      if (fields) fields.dataset.sig = '';
+      renderModelsPanel();
+    }
+  });
+  $('#tier-add-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const form = e.currentTarget;
+    const input = form.elements.namedItem('tier_slug');
+    const slug = String(input?.value || '').trim().toLowerCase();
+    if (!/^[a-z][a-z0-9_-]{0,31}$/.test(slug)) {
+      toast('Tier slug must start with a letter and use lowercase letters, digits, hyphens, or underscores.', 'error');
+      input?.focus();
+      return;
+    }
+    const cur = tierList();
+    if (cur.includes(slug)) { toast(`Tier "${slug}" already exists.`, 'info'); return; }
+    const res = await act(form.querySelector('[type="submit"]'), () => api('POST', '/api/settings', { tier_names: [...cur, slug] }), `Added tier ${slug}`);
+    if (res) {
+      const saved = res.settings || res;
+      st.extra = { ...st.extra, ...saved };
+      if (store.desk) store.desk.settings = { ...store.desk.settings, ...saved };
+      input.value = '';
+      $('#tier-catalog-list').dataset.sig = '';
+      $('#model-tier-fields').dataset.sig = '';
+      renderSettings();
+      pollSoon();
+    }
+  });
+  $('#technical-default').addEventListener('change', (e) => {
+    if (e.target.checked) ls.set(K.technicalOpen, 1); else ls.del(K.technicalOpen);
+    paintAdvanced();
+  });
+  $('#legacy-toggle').addEventListener('change', (e) => {
+    if (e.target.checked) ls.set(K.legacySchedules, true); else ls.del(K.legacySchedules);
+    paintAdvanced();
+  });
+  $('#btn-sign-out')?.addEventListener('click', async (e) => {
+    await act(e.currentTarget, () => api('POST', '/api/auth/logout', {}), 'Signed out');
+    location.reload();
+  });
+  $('#form-access-code')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const form = e.currentTarget;
+    const current_code = String(form.elements.namedItem('current_code')?.value || '').trim();
+    const new_code = String(form.elements.namedItem('new_code')?.value || '').trim();
+    if (new_code.length < 6) { toast('New access code must be at least 6 characters.', 'error'); return; }
+    const res = await act(form.querySelector('[type="submit"]'), () => api('POST', '/api/auth/change', { current_code, new_code }), 'Access code updated');
+    if (res) { auth.cookie = true; form.reset(); }
+  });
+  $('#btn-mcp-key-gen')?.addEventListener('click', async (e) => {
+    const res = await act(e.currentTarget, () => api('POST', '/api/mcp/key', {}), 'MCP steering key generated (copy it now)');
+    if (res?.snippet) {
+      st.mcpKey = { configured: true, endpoint: res.endpoint };
+      const pre = $('#mcp-key-snippet');
+      if (pre) { pre.textContent = JSON.stringify(res.snippet, null, 2); pre.hidden = false; }
+      renderMcpKeyStatus();
+    }
+  });
+  $('#btn-mcp-key-revoke')?.addEventListener('click', async (e) => {
+    const res = await act(e.currentTarget, () => api('DELETE', '/api/mcp/key'), 'MCP steering key revoked');
+    if (res) {
+      st.mcpKey = { configured: false, endpoint: st.mcpKey?.endpoint || `${location.origin}/mcp` };
+      const pre = $('#mcp-key-snippet');
+      if (pre) { pre.textContent = ''; pre.hidden = true; }
+      renderMcpKeyStatus();
+    }
+  });
+  $('#btn-add-runtime')?.addEventListener('click', () => openRuntimeDialog(null));
+  $('#rt-driver')?.addEventListener('change', (e) => renderRuntimeFields(e.target.value, {}, false));
+  $('#runtime-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const form = e.currentTarget;
+    const errEl = $('#rt-error');
+    errEl.textContent = '';
+    const parsed = collectRuntimeForm(form);
+    if (parsed.error) { errEl.textContent = parsed.error; return; }
+    const btn = $('#rt-save');
+    if (!parsed.id) {
+      const res = await act(btn, () => api('POST', '/api/runtimes', {
+        name: parsed.name, driver: parsed.driver, config: parsed.config, auto_test: true,
+      }), (r) => {
+        const n = (r.runtime?.models || []).length;
+        return n ? `${parsed.name} added · ${plural(n, 'model')} fetched` : `${parsed.name} added`;
+      });
+      if (!res?.runtime) return;
+      syncRuntimesInState(res.runtime);
+      $('#dlg-runtime').close();
+      $('#runtimes-list').dataset.sig = '';
+      const mtf = $('#model-tier-fields'); if (mtf) mtf.dataset.sig = '';
+      renderSettings();
+      pollSoon();
+    } else {
+      const res = await act(btn, () => api('POST', `/api/runtimes/${enc(parsed.id)}`, {
+        name: parsed.name, config: parsed.config,
+      }));
+      if (!res?.runtime) return;
+      syncRuntimesInState(res.runtime);
+      const tested = await act(btn, () => api('POST', `/api/runtimes/${enc(parsed.id)}/test`, {}),
+        (r) => {
+          const n = (r.runtime?.models || []).length;
+          return n ? `${parsed.name} saved · ${plural(n, 'model')} fetched` : `${parsed.name} saved & verified`;
+        });
+      if (tested?.runtime) syncRuntimesInState(tested.runtime);
+      $('#dlg-runtime').close();
+      $('#runtimes-list').dataset.sig = '';
+      const mtf = $('#model-tier-fields'); if (mtf) mtf.dataset.sig = '';
+      renderSettings();
+      pollSoon();
+    }
+  });
+  let selection;
+  $('#claude-task').addEventListener('toggle', (e) => {
+    selection = e.currentTarget.open ? desk().settings?.generic_harness : null;
+    if (!selection) return;
+    $('#claude-disclosure').textContent = `Only the text below goes to Claude via ${selection.executable} using ${selection.model}. ${selection.secret_env ? 'The configured provider key is supplied to the CLI. ' : ''}No project files, conversation history, tools or MCP are provided. Provider charges and data policies may apply.`;
+  });
+  $('#generic-text').addEventListener('click', async (e) => {
+    if (!selection) return;
+    $('#generic-result').textContent = '';
+    const text = $('#claude-prompt').value;
+    const result = await act(e.currentTarget, () => api('POST', '/api/harnesses/generic/text', { text, selection }));
+    if (result) $('#generic-result').textContent = result.exit_code === 0 && typeof result.text === 'string'
+      ? result.text : 'No verified text result.';
+  });
+}
+
+export function setupDialogs() {
+  for (const dlg of $$('dialog')) {
+    dlg.addEventListener('click', (e) => { if (e.target === dlg) dlg.close(); });
+    for (const b of $$('[data-close]', dlg)) b.addEventListener('click', () => dlg.close());
+  }
+  $('#dlg-task').addEventListener('close', () => {
+    ui.taskOpen = null;
+    taskView.seq++;
+    Object.assign(taskView, { id: null, detail: null, loading: false, error: null, lastLoad: 0 });
+    $('#task-body').dataset.sig = '';
+  });
+}
+
+// ---------- agents (#/agents) ----------
+
+export const MODE_LABEL = { fresh: 'Fresh per mission', standing: 'Standing' };
+export const MODE_HINT = {
+  fresh: 'A fresh conversation for each mission, so missions can run side by side.',
+  standing: 'One conversation per agent and project, reused after work settles. Routines and other separate runs do not share it.',
+};
+export const modeHint = (a) => (a.builtin === 'assistant' ? 'One conversation that keeps its context.' : MODE_HINT[a.mode] || '');
+export const PERM_SHORT = {
+  guarded: 'Full tools, but it asks before publishing or contacting anyone.',
+  autopilot: 'May publish without a separate publishing prompt. Folder grants and tool restrictions still apply.',
+  'read-only': 'It investigates and reports without changing files.',
+};
+export const KIND_LABEL = { plugin: 'Plugin', skills: 'Skills', mcp: 'MCP', pack: 'Pack' };
+export const KIND_ICON = { plugin: 'plug', skills: 'book', mcp: 'server', pack: 'pack' };
+// Release numbers read "v1.2.0"; anything else (a content hash) is shown as it is.
+export const ver = (v) => (v == null || v === '' ? '' : /^\d+(\.\d+)*([-+][\w.-]+)?$/.test(String(v)) ? `v${v}` : String(v));
+
+export function initials(name) {
+  const words = String(name || '?').trim().split(/\s+/).filter(Boolean);
+  return ((words[0]?.[0] || '?') + (words.length > 1 ? words[1][0] : '')).toUpperCase();
+}
+
+export function avatar(a, cls = '') {
+  return h('span', { class: `avatar${a?.builtin ? ' builtin' : ''}${cls ? ` ${cls}` : ''}`, 'aria-hidden': 'true' },
+    a?.builtin ? icon('sparkle') : a ? initials(a.name) : icon('plus'));
+}
+
+export function agentBadges(a) {
+  return [
+    isDefaultAgent(a) ? h('span', { class: 'badge badge-plain badge-accent', title: 'Missions that name no agent go to this one' }, 'Default') : null,
+    a.builtin ? h('span', { class: 'badge badge-plain badge-info' }, 'Built in') : null,
+    a.archived ? h('span', { class: 'badge badge-plain badge-stopped' }, 'Archived') : null,
+  ];
+}
+
+export function kindBadge(kind) {
+  return h('span', { class: `kind-badge kind-${kind || 'plugin'}` }, KIND_LABEL[kind] || cap(kind || 'add-on'));
+}
+
+export function addonChip(id) {
+  const ad = addonById(id);
+  const kind = ad?.kind || 'plugin';
+  return h('span', { class: `chip chip-addon kind-${kind}`, title: ad ? `${KIND_LABEL[kind] || kind}: ${ad.name}` : `${id} (not in the library)` },
+    icon(KIND_ICON[kind] || 'plug', 'ico-xs'), h('span', { class: 'chip-text' }, ad?.name || id));
+}
+
+export function agentFacts(a) {
+  return [
+    h('span', { class: 'chip', title: 'CLI and model' }, icon('cpu', 'ico-xs'), h('span', { class: 'chip-text' }, `${toolText(a.tool)} · ${modelText(a.model, a.tool)}`)),
+    h('span', { class: `chip${a.permissions === 'autopilot' ? ' chip-warn' : ''}`, title: PERM_SHORT[a.permissions] || '' }, icon('shield', 'ico-xs'), permLabel(a.permissions || 'guarded')),
+    h('span', { class: 'chip', title: modeHint(a) }, icon(a.mode === 'standing' ? 'resume' : 'layers', 'ico-xs'), MODE_LABEL[a.mode] || cap(a.mode || 'fresh')),
+    a.project ? h('span', { class: 'chip', title: `Home project: ${wsPath(a.project)}` }, icon('folder', 'ico-xs'), h('span', { class: 'chip-text' }, wsName(a.project))) : null,
+  ];
+}
+
+export function agentCounts(a) {
+  const working = count(a.working);
+  const open = count(a.missions_open);
+  return [
+    h('span', { class: `ac-count${working ? ' run' : ''}` }, h('span', { class: 'dot' }), `${working} working`),
+    h('span', { class: 'ac-count' }, `${plural(open, 'mission')} open`),
+  ];
+}
+
+export function rosterCard(a) {
+  const ids = Array.isArray(a.addons) ? a.addons : [];
+  return h('a', { class: `card agent-card${a.archived ? ' archived' : ''}${a.builtin ? ' builtin' : ''}`, href: `#/agents/${enc(a.id)}` },
+    h('div', { class: 'ac-head' },
+      avatar(a),
+      h('div', { class: 'grow' },
+        h('div', { class: 'ac-name' }, h('span', { class: 'n' }, a.name || a.id), agentBadges(a)),
+        h('div', { class: 'ac-role' }, a.role || 'No role yet.'))),
+    h('div', { class: 'ac-facts' }, agentFacts(a)),
+    h('div', { class: 'ac-addons' }, ids.length ? ids.map(addonChip) : h('span', { class: 'muted' }, 'No add-ons')),
+    h('div', { class: 'ac-foot' }, agentCounts(a)));
+}
+
+export function renderAgentsPage() {
+  const all = agentList();
+  const archived = all.filter((a) => a.archived).length;
+  $('#ag-archived-row').hidden = !archived && !ui.showArchived;
+  $('#ag-archived').checked = ui.showArchived;
+  $('#ag-archived-label').textContent = archived ? `Show archived (${archived})` : 'Show archived';
+  const rank = (a) => (a.archived ? 3 : a.builtin ? 2 : isDefaultAgent(a) ? 0 : 1);
+  const shown = all.filter((a) => ui.showArchived || !a.archived).sort((x, y) => (rank(x) - rank(y)) || byName(x, y));
+  const s = desk().settings || {};
+  const items = shown.map((a) => ({
+    key: `a:${a.id}`,
+    sig: sigOf(a, isDefaultAgent(a), (a.addons || []).map((id) => [addonById(id)?.name, addonById(id)?.kind]), s.default_tool, s.default_model, wsName(a.project)),
+    render: () => rosterCard(a),
+  }));
+  if (!items.length) {
+    items.push({ key: 'empty', sig: 'e', render: () => emptyEl('bot', 'No agents yet.', `Create one, or ask ${personal().assistant} to set one up.`, h('a', { class: 'btn btn-sm', href: '#/agents/new' }, icon('plus'), 'New agent')) });
+
+  }
+  reconcile($('#agents-roster'), items);
+}
+
+// ---------- agent page (#/agents/<id>, #/agents/new) ----------
+
+export const ap = { id: null, detail: null, loading: false, error: null, dirty: false, testTask: null, seq: 0, timer: 0, lastLoad: 0, title: '' };
+
+export function enterAgentPage(id) {
+  if (ap.id === id) return;
+  leaveAgentPage();
+  ap.id = id;
+  ap.title = id === 'new' ? 'New agent' : agentById(id)?.name || 'Agent';
+  $('#agent-page').replaceChildren(
+    h('div', { id: 'ae-head' }),
+    h('div', { class: 'ae-grid' }, h('div', { id: 'ae-form' }), h('div', { class: 'ae-side' }, h('div', { id: 'ae-preview' }), h('div', { id: 'ae-activity' }))));
+  if (id !== 'new') {
+    loadAgent(true);
+    ap.timer = setInterval(() => { if (!document.hidden && !ap.dirty) loadAgent(false); }, 10000);
+  }
+  renderAgentPage();
+}
+
+export function leaveAgentPage() {
+  clearInterval(ap.timer);
+  ap.seq++;
+  Object.assign(ap, { id: null, detail: null, loading: false, error: null, dirty: false, testTask: null, timer: 0, lastLoad: 0, title: '' });
+}
+
+export async function loadAgent(initial) {
+  const id = ap.id;
+  if (!id || id === 'new' || ap.loading) return;
+  ap.loading = true;
+  const seq = ++ap.seq;
+  try {
+    const d = await api('GET', `/api/agents/${enc(id)}`);
+    if (seq !== ap.seq) return;
+    ap.detail = d;
+    ap.error = null;
+    for (const t of d.missions || []) ui.taskCache.set(String(t.id), t);
+  } catch (err) {
+    if (seq !== ap.seq) return;
+    ap.error = err;
+    if (initial && err.status !== 404) toast(err.message, 'error', err.code && !/^http_/.test(err.code) ? err.code : '');
+  } finally {
+    if (seq === ap.seq) {
+      ap.loading = false;
+      ap.lastLoad = Date.now();
+      renderAgentPage();
+    }
+  }
+}
+
+export function renderAgentPage() {
+  const id = ap.id;
+  const head = $('#ae-head');
+  if (!id || !head) return;
+  const isNew = id === 'new';
+  if (!isNew && !ap.detail) {
+    if (ap.error) {
+      const nf = ap.error.status === 404;
+      if (setSig(head, sigOf('error', ap.error.message))) {
+        head.replaceChildren(emptyEl('alert', nf ? 'There’s no agent here.' : 'Couldn’t load this agent.', nf ? 'It may have been renamed or removed.' : ap.error.message,
+          h('a', { class: 'btn btn-sm', href: '#/agents' }, 'All agents')));
+      }
+    } else if (setSig(head, 'loading')) head.replaceChildren(loadingEl('Loading agent…'));
+    return;
+  }
+  const live = isNew ? null : agentById(id) || ap.detail.agent;
+  // Someone else (the assistant, another tab) changed it: catch up unless you're editing.
+  if (!isNew && live?.updated_at !== ap.detail.agent?.updated_at && !ap.dirty && !ap.loading && Date.now() - ap.lastLoad > 3000) loadAgent(false);
+  ap.title = isNew ? 'New agent' : live.name || id;
+  updateTitle();
+  renderAgentHead(live, isNew);
+  renderAgentForm(isNew ? null : ap.detail.agent, isNew);
+  renderAgentPreview(isNew);
+  renderAgentActivity(isNew);
+}
+
+export async function agentAction(btn, a, action, ok) {
+  const res = await act(btn, () => api('POST', `/api/agents/${enc(a.id)}/action`, { action }), ok);
+  if (res && ap.id === a.id) loadAgent(false);
+  return res;
+}
+
+export function testNote(t) {
+  const code = t.code || `T-${t.id}`;
+  return h('div', { class: 'ae-test', role: 'status' }, icon('check'),
+    h('div', { class: 'grow' }, h('b', null, `Test mission ${code} created.`), ' It lists its skills, sub-agents and tools, and changes nothing.'),
+    h('div', { class: 'ae-test-actions' },
+      h('button', { type: 'button', class: 'btn btn-sm', onclick: () => openTask(t.id) }, 'Open mission'),
+      t.owner_session ? h('a', { class: 'btn btn-sm', href: `#/session/${enc(t.owner_session)}` }, 'Open conversation') : null));
+}
+
+export function renderAgentHead(a, isNew) {
+  const box = $('#ae-head');
+  const test = ap.testTask ? taskById(ap.testTask.id) || ap.testTask : null;
+  if (!setSig(box, sigOf(isNew, a, isDefaultAgent(a), test && [test.id, test.code, test.status, test.owner_session]))) return;
+  if (isNew) {
+    box.replaceChildren(h('div', { class: 'card ae-head' }, avatar(null, 'lg'),
+      h('div', { class: 'grow' }, h('div', { class: 'ae-title' }, h('h1', null, 'New agent')),
+        h('p', { class: 'ae-role' }, 'A reusable teammate: give it a role, a CLI and model, add-ons and permissions. You can test it once it’s saved.'))));
+    return;
+  }
+  const actions = [];
+  if (a.builtin) {
+    actions.push(h('button', { type: 'button', class: 'btn btn-primary btn-sm', onclick: talkToAssistant }, icon('message'), 'Talk to it'));
+  } else if (a.archived) {
+    const restore = h('button', { type: 'button', class: 'btn btn-sm' }, icon('resume'), 'Restore');
+    restore.addEventListener('click', () => agentAction(restore, a, 'restore', `${a.name} is back on the roster`));
+    actions.push(restore);
+  } else {
+    const testBtn = h('button', { type: 'button', class: 'btn btn-sm', title: 'Give it a short mission: list its skills, sub-agents and tools, and change nothing' }, icon('play'), 'Test');
+    testBtn.addEventListener('click', async () => {
+      const res = await agentAction(testBtn, a, 'test', (r) => (r.task ? `Test mission ${r.task.code || ''} created` : 'Test started'));
+      if (res?.task) { ui.taskCache.set(String(res.task.id), res.task); ap.testTask = res.task; renderAgentPage(); }
+    });
+    actions.push(testBtn);
+    if (!isDefaultAgent(a)) {
+      const def = h('button', { type: 'button', class: 'btn btn-sm', title: 'Missions that name no agent go to the default agent' }, icon('star'), 'Make default');
+      def.addEventListener('click', () => act(def, () => api('POST', '/api/settings', { default_agent: a.id }), `${a.name} is now the default agent`));
+      actions.push(def);
+    }
+    const archive = confirmBtn({
+      key: `archive:${a.id}`, cls: 'btn btn-sm btn-danger', label: 'Archive', armedLabel: 'Confirm archive', iconName: 'archive',
+      title: 'Take it off the roster. Its missions and conversations stay.',
+      run: (b) => agentAction(b, a, 'archive', `${a.name} archived`),
+    });
+    // The default agent can't be archived: another agent has to become the default first.
+    if (isDefaultAgent(a)) {
+      archive.disabled = true;
+      archive.title = 'The default agent can’t be archived. Make another agent the default first.';
+    }
+    actions.push(archive);
+  }
+  const card = h('div', { class: 'card ae-head' },
+    avatar(a, 'lg'),
+    h('div', { class: 'grow' },
+      h('div', { class: 'ae-title' }, h('h1', null, a.name || a.id), agentBadges(a)),
+      a.role ? h('p', { class: 'ae-role' }, a.role) : null,
+      h('div', { class: 'ae-counts' }, agentCounts(a))),
+    h('div', { class: 'ae-actions' }, actions));
+  if (test) card.appendChild(testNote(test));
+  box.replaceChildren(card);
+}
+
+export function renderAgentForm(base, isNew) {
+  const box = $('#ae-form');
+  const sig = sigOf(isNew ? 'new' : [base.id, base.updated_at], addonList().map((x) => [x.id, x.name, x.kind, x.version]), !!store.desk);
+  if (box.dataset.sig === sig) return;
+  if (ap.dirty && box.firstElementChild) return; // never throw away the operator's edits
+  box.dataset.sig = sig;
+  box.replaceChildren(agentForm(base, isNew));
+}
+
+export function optCard(name, value, title, hint, checked, disabled) {
+  return h('label', { class: `opt${disabled ? ' disabled' : ''}` },
+    h('input', { type: 'radio', name, value, checked, disabled }),
+    h('span', { class: 'opt-main' }, h('span', { class: 'opt-title' }, title), h('span', { class: 'opt-hint' }, hint)));
+}
+
+export function contentCounts(c) {
+  const n = (x) => (Array.isArray(x) ? x.length : 0);
+  const bits = [];
+  if (n(c.skills)) bits.push(plural(n(c.skills), 'skill'));
+  if (n(c.agents)) bits.push(plural(n(c.agents), 'sub-agent'));
+  if (n(c.mcp_servers)) bits.push(plural(n(c.mcp_servers), 'MCP server'));
+  if (c.hooks) bits.push('hooks');
+  if (n(c.policies)) bits.push(plural(n(c.policies), 'policy', 'policies'));
+  return bits.join(' · ');
+}
+
+export function addonSummary(ad) {
+  const c = ad.contents && typeof ad.contents === 'object' ? ad.contents : {};
+  return [c.description, contentCounts(c)].filter(Boolean).join(' · ') || 'Nothing listed yet';
+}
+
+export function agentForm(base, isNew) {
+  const s = desk().settings || {};
+  const v = isNew
+    ? { name: '', role: '', instructions: '', tool: s.default_tool || 'copilot', model: '', permissions: s.default_permissions || 'guarded', mode: 'fresh', project: '', mcp_off: [], addons: [] }
+    : base;
+  const builtin = !!v.builtin;
+  const tool = v.tool || s.default_tool || 'copilot';
+  const rts = runtimeList();
+  const picked = new Set(Array.isArray(v.addons) ? v.addons : []);
+  const lib = addonList().slice().sort((a, b) => (Number(!!b.builtin) - Number(!!a.builtin)) || byName(a, b));
+  const lbl = (text, small) => h('span', null, text, small ? h('small', null, small) : null);
+  const sec = (title, ...kids) => h('fieldset', { class: 'ae-sec' }, h('legend', null, title), kids);
+  const f = h('form', { class: 'card ae-form', novalidate: true, 'aria-label': isNew ? 'New agent' : `Edit ${v.name}` });
+  f.modelPicker = modelPicker({ value: v.model || '', runtimeId: tool, defaultLabel: 'Use the model in Settings → Defaults' });
+  const toolOpts = rts.map((r) => h('option', { value: r.id, selected: tool === r.id }, `${r.name} · ${DRIVER_LABEL[r.driver] || r.driver}`));
+  if (tool && !rts.some((r) => r.id === tool)) toolOpts.unshift(h('option', { value: tool, selected: true }, toolLabel(tool)));
+  const toolSel = h('select', { name: 'tool' }, toolOpts);
+  const permsField = h('fieldset', { class: 'field' }, h('legend', null, 'Permissions'),
+    h('div', { class: 'opts' }, ['guarded', 'autopilot', 'read-only'].map((p) => optCard('permissions', p, PERM_LABEL[p], PERM_SHORT[p], (v.permissions || 'guarded') === p))));
+  const autoNote = h('p', { class: 'hint', hidden: true });
+  const dirsWrap = allowedDirsField(v.allowed_dirs, `agent:${v.id || 'new'}`);
+  const addonsField = h('fieldset', { class: 'field' }, h('legend', null, 'Add-ons'),
+    lib.length
+      ? h('div', { class: 'addon-picks' }, lib.map((ad) => h('label', { class: 'addon-pick' },
+        h('input', { type: 'checkbox', name: 'addons', value: ad.id, checked: picked.has(ad.id) }),
+        h('span', { class: `ad-ico sm kind-${ad.kind}`, 'aria-hidden': 'true' }, icon(KIND_ICON[ad.kind] || 'plug')),
+        h('span', { class: 'ap-main' },
+          h('span', { class: 'ap-name' }, h('b', null, ad.name || ad.id), kindBadge(ad.kind), ad.version ? h('span', { class: 'faint mono' }, ver(ad.version)) : null),
+          h('span', { class: 'ap-desc' }, addonSummary(ad))))))
+      : h('p', { class: 'hint' }, 'The library is empty. ', h('a', { href: '#/addons' }, 'Add an add-on'), ' first.'));
+  const mcpOffField = h('label', { class: 'field' }, lbl('Your MCP servers this agent shouldn’t get', 'comma-separated'),
+    h('input', { name: 'mcp_off', value: (v.mcp_off || []).join(', '), autocomplete: 'off', spellcheck: 'false', placeholder: 'For example: github, playwright' }));
+  const remoteCapNote = h('p', { class: 'hint', hidden: true },
+    'Remote OpenCode servers run with their own tools and remote folders. Set per-project remote folders on each Project page; deliverables transfer through Krino automatically.');
+  const syncRuntimeUi = () => {
+    const rtId = toolSel.value || s.default_tool || 'copilot';
+    const caps = runtimeCaps(rtId);
+    f.modelPicker.refresh({ runtimeId: rtId });
+    const autonomous = Boolean(caps.autonomous_cli);
+    const remote = Boolean(caps.remote_capable);
+    permsField.hidden = autonomous;
+    autoNote.hidden = !autonomous;
+    autoNote.textContent = remote
+      ? 'This remote server runs autonomously in its remote working folder using outbound HTTP/SSE.'
+      : 'This local ACP CLI runs autonomously in the project workspace with full tool access.';
+    dirsWrap.hidden = remote;
+    addonsField.hidden = caps.supports_skills === false && caps.supports_mcp === false;
+    mcpOffField.hidden = caps.supports_mcp === false;
+    remoteCapNote.hidden = !remote;
+  };
+  toolSel.addEventListener('change', syncRuntimeUi);
+  f.append(
+    sec('Who it is',
+      h('div', { class: 'field-row' },
+        h('label', { class: 'field' }, lbl('Name'), h('input', { name: 'name', value: v.name || '', maxlength: 60, autocomplete: 'off', spellcheck: 'false', disabled: builtin, placeholder: 'Researcher' })),
+        h('label', { class: 'field' }, lbl('Role', 'one line'), h('input', { name: 'role', value: v.role || '', maxlength: 200, autocomplete: 'off', placeholder: 'Finds sources and sums up what they say' }))),
+      h('label', { class: 'field' }, lbl('Instructions', 'rules, tone, and what to ask you about'),
+        h('textarea', { name: 'instructions', rows: 5, value: v.instructions || '', placeholder: 'For example: cite your sources, keep summaries under a page, and ask before contacting anyone.' }))),
+    sec('How it runs',
+      h('div', { class: 'field-row' },
+        h('label', { class: 'field' }, lbl('CLI / Server'), toolSel),
+        h('div', { class: 'field' }, lbl('Model'), f.modelPicker)),
+      permsField,
+      autoNote,
+      h('fieldset', { class: 'field' }, h('legend', null, 'Mode'),
+        h('div', { class: 'opts opts-2' }, ['fresh', 'standing'].map((m) => optCard('mode', m,
+          MODE_LABEL[m],
+          builtin && m === 'standing' ? modeHint(v) : MODE_HINT[m],
+          (v.mode || 'fresh') === m, builtin)))),
+      h('label', { class: 'field' }, lbl('Home project', 'optional'),
+        h('input', { name: 'project', value: wsPath(v.project), list: 'ws-options', autocomplete: 'off', spellcheck: 'false', disabled: builtin, placeholder: 'None: you pick a folder for each mission' }))),
+    sec('What it can use',
+      remoteCapNote,
+      dirsWrap,
+      addonsField,
+      mcpOffField),
+  );
+  syncRuntimeUi();
+  const status = h('span', { class: 'ae-dirty', 'aria-live': 'polite' });
+  const save = h('button', { type: 'submit', class: 'btn btn-primary' }, isNew ? 'Create agent' : 'Save');
+  const discard = isNew
+    ? h('a', { class: 'btn btn-ghost', href: '#/agents' }, 'Cancel')
+    : h('button', { type: 'button', class: 'btn btn-ghost', hidden: true }, 'Discard changes');
+  if (!isNew) discard.addEventListener('click', () => { ap.dirty = false; $('#ae-form').dataset.sig = ''; renderAgentPage(); });
+  f.append(h('div', { class: 'ae-foot' }, status, h('span', { class: 'topbar-spacer' }), discard, save));
+  const changed = () => {
+    if (!ap.dirty) {
+      ap.dirty = true;
+      if (!isNew) { status.textContent = 'Unsaved changes'; discard.hidden = false; }
+    }
+    renderAgentPreview(isNew);
+  };
+  f.addEventListener('input', changed);
+  f.addEventListener('change', changed);
+  f.addEventListener('submit', (e) => { e.preventDefault(); saveAgent(f, base, isNew, save); });
+  return f;
+}
+
+export function collectAgent(f, base) {
+  const val = (n) => String(f.elements.namedItem(n)?.value ?? '').trim();
+  const radio = (n) => f.querySelector(`input[name="${n}"]:checked`)?.value || null;
+  const known = new Set(addonList().map((x) => x.id));
+  return {
+    name: val('name'),
+    role: val('role'),
+    instructions: val('instructions'),
+    tool: val('tool') || radio('tool'),
+    model: f.modelPicker.value || null,
+    permissions: radio('permissions'),
+    mode: radio('mode'),
+    project: val('project') || null,
+    mcp_off: val('mcp_off').split(/[,;\n]/).map((x) => x.trim()).filter(Boolean),
+    allowed_dirs: directoryLines(val('allowed_dirs')),
+    // Add-ons missing from the library stay attached; this form can't show them.
+    addons: [...$$('input[name="addons"]:checked', f).map((i) => i.value), ...(base?.addons || []).filter((id) => !known.has(id))],
+  };
+}
+
+export const sameList = (a, b) => JSON.stringify([...(a || [])].map(String).sort()) === JSON.stringify([...(b || [])].map(String).sort());
+
+// Only what you changed is sent, so a save never undoes changes made elsewhere meanwhile.
+export function agentChanges(base, v) {
+  const s = desk().settings || {};
+  const was = {
+    name: base.name || '', role: base.role || '', instructions: base.instructions || '', tool: base.tool || s.default_tool || 'copilot',
+    model: base.model || null, permissions: base.permissions || 'guarded', mode: base.mode || 'fresh', project: wsPath(base.project) || null,
+  };
+  const out = {};
+  for (const k of Object.keys(was)) if ((v[k] ?? null) !== (was[k] ?? null)) out[k] = v[k];
+  if (!sameList(v.mcp_off, base.mcp_off)) out.mcp_off = v.mcp_off;
+  if (!sameList(v.addons, base.addons)) out.addons = v.addons;
+  if (!sameList(v.allowed_dirs, base.allowed_dirs)) out.allowed_dirs = v.allowed_dirs;
+  return out;
+}
+
+export async function saveAgent(f, base, isNew, btn) {
+  const v = collectAgent(f, base);
+  if (f.modelPicker.incomplete) { f.modelPicker.querySelector('input')?.focus(); toast('Enter a model ID, or pick another model.', 'error'); return; }
+  if (!v.name) { f.elements.namedItem('name').focus(); toast('Give the agent a name.', 'error'); return; }
+  if (isNew && !v.role) { f.elements.namedItem('role').focus(); toast('Say what the agent does, in one line.', 'error'); return; }
+  let body;
+  if (isNew) {
+    body = { name: v.name, role: v.role, tool: v.tool, permissions: v.permissions, mode: v.mode };
+    if (v.instructions) body.instructions = v.instructions;
+    if (v.model) body.model = v.model;
+    if (v.project) body.project = v.project;
+    if (v.mcp_off.length) body.mcp_off = v.mcp_off;
+    if (v.addons.length) body.addons = v.addons;
+    if (v.allowed_dirs.length) body.allowed_dirs = v.allowed_dirs;
+  } else {
+    body = agentChanges(base, v);
+    if (!Object.keys(body).length) {
+      ap.dirty = false;
+      $('#ae-form').dataset.sig = '';
+      renderAgentPage();
+      toast('Nothing changed.', 'info');
+      return;
+    }
+  }
+  const res = await act(btn, () => api('POST', isNew ? '/api/agents' : `/api/agents/${enc(base.id)}`, body),
+    (r) => (isNew ? `${r.agent?.name || v.name} is on your roster` : `${r.agent?.name || v.name} saved`));
+  if (!res) return;
+  ap.dirty = false;
+  if (isNew) {
+    if (res.agent?.id) location.hash = `#/agents/${enc(res.agent.id)}`;
+    return;
+  }
+  if (res.agent && ap.detail) ap.detail.agent = res.agent;
+  $('#ae-form').dataset.sig = '';
+  renderAgentPage();
+  loadAgent(false);
+}
+
+export function listRow(label, items, { key, mono = false, limit = 12, hideEmpty = false } = {}) {
+  const list = Array.isArray(items) ? items.map(String).filter(Boolean) : [];
+  if (!list.length && hideEmpty) return null;
+  const long = list.length > limit + 2;
+  const open = !!key && ui.listOpen.has(key);
+  const shown = long && !open ? list.slice(0, limit) : list;
+  const toggle = key && long ? h('button', {
+    type: 'button', class: 'linkish pv-more', 'aria-expanded': String(open),
+    onclick: () => { if (open) ui.listOpen.delete(key); else ui.listOpen.add(key); render(); },
+  }, open ? 'Show fewer' : `Show all ${list.length}`) : null;
+  return h('div', { class: 'pv-row' },
+    h('div', { class: 'pv-lbl' }, label, list.length ? h('span', { class: 'n' }, String(list.length)) : null),
+    list.length
+      ? h('div', { class: 'pv-chips' }, shown.map((x) => h('span', { class: `chip${mono ? ' chip-mono' : ''}`, title: x }, h('span', { class: 'chip-text' }, x))), toggle)
+      : h('span', { class: 'muted' }, 'None'));
+}
+
+export function policyRow(policies, hideEmpty = false) {
+  const list = Array.isArray(policies) ? policies.map(String).filter(Boolean) : [];
+  if (!list.length && hideEmpty) return null;
+  return h('div', { class: 'pv-row' }, h('div', { class: 'pv-lbl' }, 'Policies', list.length ? h('span', { class: 'n' }, String(list.length)) : null),
+    list.length ? h('ul', { class: 'pv-policies' }, list.map((p) => h('li', null, p))) : h('span', { class: 'muted' }, 'None'));
+}
+
+// The CLI flags as one flag (with its value) per line.
+export function flagText(flags) {
+  if (typeof flags === 'string') return flags.trim();
+  if (!Array.isArray(flags)) return '';
+  const quote = (x) => (/[\s"]/.test(x) ? `"${x.replace(/"/g, '\\"')}"` : x);
+  const lines = [];
+  for (const raw of flags) {
+    const f = String(raw);
+    if (!lines.length || f.startsWith('-') || /^[A-Z][A-Z0-9_]*=/.test(f)) lines.push(f);
+    else lines[lines.length - 1] += ` ${quote(f)}`;
+  }
+  return lines.join('\n');
+}
+
+export function previewFrom(addons) {
+  const pv = { skills: [], agents: [], mcp_servers: [], host_tools: [], policies: [] };
+  for (const ad of addons) {
+    const c = ad.contents && typeof ad.contents === 'object' ? ad.contents : {};
+    for (const k of Object.keys(pv)) if (Array.isArray(c[k])) pv[k].push(...c[k].map(String));
+  }
+  for (const k of Object.keys(pv)) pv[k] = [...new Set(pv[k])];
+  return pv;
+}
+
+export function previewCard(pv, computed) {
+  const note = computed ? 'From the add-ons you picked. Create the agent to see the exact CLI flags.'
+    : ap.dirty ? 'You have unsaved changes. Save to update this.'
+      : `${personal().product} turns the profile into these at every run. Nothing goes into your CLI’s own settings.`;
+
+  const card = h('section', { class: 'card panel ae-preview', 'aria-label': 'What each run gets' },
+    h('div', { class: 'panel-head' }, icon('layers'), h('h2', null, 'What each run gets')),
+    h('p', { class: `hint${ap.dirty && !computed ? ' hint-warn' : ''}` }, note));
+  if (pv.error) card.appendChild(callout('danger', 'alert', `${personal().product} couldn’t build the preview: ${pv.error}`));
+  const conflicts = (Array.isArray(pv.conflicts) ? pv.conflicts : []).filter(Boolean).map(String);
+  if (conflicts.length) {
+    card.appendChild(h('div', { class: 'pv-conflicts', role: 'note' },
+      icon('alert', 'ico-sm'),
+      h('div', null, h('strong', null, 'Heads-up'), h('ul', null, conflicts.map((c) => h('li', null, c))))));
+  }
+
+  const rows = [
+    listRow('Skills', pv.skills, { key: 'pv:skills', limit: 14 }),
+    listRow('Sub-agents', pv.agents, { key: 'pv:agents', limit: 10 }),
+    listRow('MCP servers', pv.mcp_servers, { key: 'pv:mcp', mono: true }),
+    listRow('Disabled MCP servers', pv.disabled_mcp_servers, { key: 'pv:mcp-off', mono: true, hideEmpty: true }),
+    listRow('Compatibility tools', pv.host_tools, { key: 'pv:host-tools', mono: true, hideEmpty: true }),
+    listRow('Allowed extra directories (--add-dir)', pv.allowed_dirs, { key: 'pv:dirs', mono: true }), // copy-lint: technical
+    policyRow(pv.policies)].filter((child) => child !== null);
+  const agency = pv.loaded_by_agency;
+  if (Array.isArray(agency) && agency.length) rows.push(listRow('Loaded by Agency itself', agency, { key: 'pv:agency', hideEmpty: true }));
+  const notes = (Array.isArray(pv.notes) ? pv.notes : []).filter(Boolean).map(String);
+  if (notes.length) {
+    rows.push(h('div', { class: 'pv-row' }, h('div', { class: 'pv-lbl' }, 'When a conversation resumes'),
+      h('ul', { class: 'muted' }, notes.map((n) => h('li', null, n)))));
+  }
+  if (!computed) {
+    const text = flagText(pv.flags);
+    rows.push(h('div', { class: 'pv-row' }, h('div', { class: 'pv-lbl' }, 'CLI flags'),
+      text ? h('div', { class: 'pre pv-flags' }, text.split('\n').map((line) => h('div', { class: 'fl' }, line))) : h('span', { class: 'muted' }, 'None')));
+    const profile = typeof pv.profile === 'string' ? pv.profile : pv.profile?.path;
+    if (profile) rows.push(h('p', { class: 'hint pv-profile', title: profile }, 'Profile folder: ', h('span', { class: 'mono' }, profile)));
+  }
+  card.appendChild(technicalDetails('Technical details', rows));
+  return card;
+}
+
+export function renderAgentPreview(isNew) {
+  const box = $('#ae-preview');
+  if (!box) return;
+  let pv;
+  if (isNew) {
+    const f = $('#ae-form form');
+    pv = previewFrom((f ? $$('input[name="addons"]:checked', f).map((i) => i.value) : []).map(addonById).filter(Boolean));
+    pv.allowed_dirs = directoryLines(f?.elements.namedItem('allowed_dirs')?.value || '');
+  } else pv = ap.detail?.preview || {};
+  if (!setSig(box, sigOf(isNew, pv, ap.dirty, [...ui.listOpen].filter((k) => k.startsWith('pv:'))))) return;
+  box.replaceChildren(previewCard(pv, isNew));
+}
+
+export function missionRow(t) {
+  const code = t.code || `T-${t.id}`;
+  return h('li', { class: 'mini-item' },
+    h('button', { type: 'button', class: 'mini-row', onclick: () => openTask(t.id), title: t.title || code },
+      h('span', { class: 'tchip-code' }, code),
+      h('span', { class: 'mr-title' }, t.title || firstLine(t.brief) || 'Untitled mission'),
+      h('span', { class: `badge ${TASK_STATUS_CLS[t.status] || 'badge-info'}` }, taskStatusLabel(t))),
+    isQueued(t) ? h('button', { type: 'button', class: 'btn btn-xs btn-ghost mini-edit', title: `Edit ${code} before an agent takes it`, 'aria-label': `Edit ${code}`, onclick: () => openEditMission(t.id) }, icon('edit', 'ico-xs'), 'Edit') : null);
+}
+
+export function convoRow(s) {
+  return h('li', null, h('a', { class: 'mini-row', href: `#/session/${enc(s.id)}`, title: sessionTitle(s) },
+    h('span', { class: 'mr-title' }, sessionTitle(s) || 'Conversation'),
+    timeEl(s.activity_at || s.updated_at, 'mr-time'),
+    stateBadge(s)));
+}
+
+export function renderAgentActivity(isNew) {
+  const box = $('#ae-activity');
+  if (!box) return;
+  if (isNew) { if (setSig(box, 'new')) box.replaceChildren(); return; }
+  const when = (x) => toMs(x.activity_at || x.updated_at) || 0;
+  const missions = (ap.detail?.missions || []).slice().sort((a, b) => when(b) - when(a));
+  const sessions = (ap.detail?.sessions || []).slice().sort((a, b) => when(b) - when(a));
+  const mOpen = ui.listOpen.has('ae:missions');
+  const cOpen = ui.listOpen.has('ae:convos');
+  const sig = sigOf(missions.map((t) => [t.id, t.code, t.title, t.status, t.ready, t.owner_session]), sessions.map((s) => [s.id, s.name, s.state, s.activity_at, s.draining, s.quarantine_reason]), (desk().sessions || []).map((s) => [s.id, s.draining, s.quarantine_reason]), mOpen, cOpen, assistantSessionId(), desk().standing_queues);
+  if (!setSig(box, sig)) return;
+  const LIMIT = 6;
+  const more = (key, list, open) => (list.length > LIMIT ? h('button', {
+    type: 'button', class: 'linkish pv-more', onclick: () => { if (open) ui.listOpen.delete(key); else ui.listOpen.add(key); render(); },
+  }, open ? 'Show fewer' : `Show all ${list.length}`) : null);
+  box.replaceChildren(...[renderAgentQueues(ap.detail.agent)].filter(Boolean), h('section', { class: 'card panel ae-activity', 'aria-label': 'Missions and conversations' },
+    h('div', { class: 'panel-head' }, icon('task'), h('h2', null, 'Missions'), h('span', { class: 'count-pill' }, missions.length ? String(missions.length) : null)),
+    missions.length ? h('ul', { class: 'mini-rows' }, (mOpen ? missions : missions.slice(0, LIMIT)).map(missionRow)) : h('p', { class: 'muted' }, 'No missions yet.'),
+    more('ae:missions', missions, mOpen),
+    h('div', { class: 'panel-head sub' }, icon('message'), h('h2', null, 'Conversations'), h('span', { class: 'count-pill' }, sessions.length ? String(sessions.length) : null)),
+    sessions.length ? h('ul', { class: 'mini-rows' }, (cOpen ? sessions : sessions.slice(0, LIMIT)).map(convoRow)) : h('p', { class: 'muted' }, 'No conversations yet.'),
+    more('ae:convos', sessions, cOpen)));
+}
+
+export function setupAgentsPage() {
+  $('#ag-archived').addEventListener('change', (e) => { ui.showArchived = e.currentTarget.checked; render(); });
+}
+
+// ---------- add-ons (#/addons) ----------
+
+export const adState = { addons: null, available: null, error: null, loading: false, seq: 0, tab: 'folder' };
+export const AD_TABS = ['folder', 'git', 'mcp', 'agency'];
+
+export async function loadAddons() {
+  if (store.authFailed || !isSignedIn()) return;
+  const seq = ++adState.seq;
+  adState.loading = true;
+  renderAvailable();
+  try {
+    const res = await api('GET', '/api/addons');
+    if (seq !== adState.seq) return;
+    adState.addons = Array.isArray(res.addons) ? res.addons : null;
+    adState.available = Array.isArray(res.available) ? res.available : [];
+    adState.error = null;
+  } catch (err) {
+    if (seq !== adState.seq) return;
+    adState.error = err;
+  } finally {
+    if (seq === adState.seq) {
+      adState.loading = false;
+      renderAvailable();
+      if (route.view === 'addons' && store.desk) renderAddonsPage();
+    }
+  }
+}
+
+export function sourceText(ad) {
+  const src = ad.source && typeof ad.source === 'object' ? ad.source : {};
+  const mono = (x) => h('span', { class: 'mono' }, x);
+  switch (src.from) {
+    case 'agency': return ['Imported from Agency', src.name && src.name !== ad.name ? [' (', mono(src.name), ')'] : null];
+    case 'folder': return ['From the folder ', mono(src.path || '')];
+    case 'git': return ['From git ', mono(src.url || '')];
+    case 'mcp': return 'An MCP server you described';
+    case 'builtin': return `Comes with ${personal().product}`;
+
+    default: return src.from ? `From ${src.from}` : '';
+  }
+}
+
+export function serverRow(c) {
+  const definitions = c.servers && typeof c.servers === 'object' && !Array.isArray(c.servers) ? c.servers : {};
+  const names = [...new Set([...(c.mcp_servers || []), ...Object.keys(definitions)])];
+  if (!Object.keys(definitions).length) return listRow('MCP servers', names, { mono: true, hideEmpty: true });
+  const servers = names.map((name) => [name, definitions[name]]);
+  return h('div', { class: 'pv-row' },
+    h('div', { class: 'pv-lbl' }, servers.length === 1 ? 'MCP server' : 'MCP servers', servers.length > 1 ? h('span', { class: 'n' }, String(servers.length)) : null),
+    h('div', { class: 'ad-servers' }, servers.map(([name, def]) => {
+      const d = def && typeof def === 'object' ? def : {};
+      const target = d.url || [d.command, ...(Array.isArray(d.args) ? d.args : [])].filter(Boolean).join(' ');
+      // Values of env vars and headers can be secrets: only their names are shown.
+      const keys = Object.keys((d.url ? d.headers : d.env) || {});
+      return h('div', { class: 'ad-server' },
+        h('span', { class: 'chip chip-mono' }, name),
+        target ? h('code', { class: 'ad-cmd', title: target }, target)
+          : h('span', { class: 'muted' }, (c.native_mcp_servers || []).includes(name) ? 'Native plugin server' : '(not set)'),
+        keys.length ? h('span', { class: 'muted' }, `${d.url ? 'headers' : 'env'}: ${keys.join(', ')}`) : null);
+    })));
+}
+
+export function addonAction(btn, ad, body, ok) {
+  return act(btn, () => api('POST', `/api/addons/${enc(ad.id)}/action`, body), ok).then((res) => {
+    if (res && !Array.isArray(desk().addons)) loadAddons();
+    return res;
+  });
+}
+
+export function usedBy(ad) {
+  const ids = Array.isArray(ad.agents) ? ad.agents : [];
+  const chips = ids.map((id) => {
+    const agent = agentById(id);
+    const name = agent?.name || id;
+    const detach = h('button', { type: 'button', class: 'chip-x', 'aria-label': `Detach from ${name}`, title: `Detach from ${name}` }, icon('x'));
+    detach.addEventListener('click', () => addonAction(detach, ad, { action: 'detach', agent: id }, `${ad.name} detached from ${name}`));
+    return h('span', { class: `chip chip-agent chip-removable${agent?.archived ? ' archived' : ''}`, title: agent?.archived ? `${name} (archived)` : null },
+      icon('bot', 'ico-xs'), h('a', { class: 'chip-text', href: `#/agents/${enc(id)}` }, name), detach);
+  });
+  const options = agentList().filter((a) => !a.archived && !ids.includes(a.id)).sort(byName);
+  let attach = null;
+  if (options.length) {
+    const sel = h('select', { class: 'sel-sm', 'aria-label': `Attach ${ad.name} to an agent` },
+      h('option', { value: '' }, 'Attach to…'), options.map((a) => h('option', { value: a.id }, a.name)));
+    const btn = h('button', { type: 'button', class: 'btn btn-sm' }, 'Attach');
+    btn.addEventListener('click', () => {
+      const id = sel.value;
+      if (!id) { sel.focus(); toast('Pick the agent to attach it to.', 'error'); return; }
+      const name = options.find((a) => a.id === id)?.name || id;
+      addonAction(btn, ad, { action: 'attach', agent: id }, `${ad.name} attached to ${name}`);
+    });
+    attach = h('div', { class: 'ad-attach' }, sel, btn);
+  }
+  return h('div', { class: 'ad-used' },
+    h('div', { class: 'pv-lbl' }, 'Used by'),
+    h('div', { class: 'ad-used-row' }, chips.length ? chips : h('span', { class: 'muted' }, 'No agents yet'), attach));
+}
+
+export function addonCard(ad) {
+  const c = ad.contents && typeof ad.contents === 'object' ? ad.contents : {};
+  const kind = ad.kind || 'plugin';
+  const from = ad.source?.from;
+  const key = (k) => `ad:${ad.id}:${k}`;
+  const actions = [];
+  if (!ad.builtin && ['agency', 'folder', 'git'].includes(from)) {
+    const upd = h('button', { type: 'button', class: 'btn btn-sm', title: 'Copy the newest version from where it came from' }, icon('resume'), 'Update');
+    upd.addEventListener('click', () => addonAction(upd, ad, { action: 'update' }, (r) => (r.addon?.version ? `${ad.name} is at ${ver(r.addon.version)}` : `${ad.name} updated`)));
+    actions.push(upd);
+  }
+  if (!ad.builtin) {
+    actions.push(confirmBtn({
+      key: `rm:${ad.id}`, cls: 'btn btn-sm btn-danger', label: 'Remove', armedLabel: 'Confirm remove', iconName: 'trash',
+      title: 'Remove it from the library. It’s detached from its agents; runs already going keep it.',
+      run: (b) => addonAction(b, ad, { action: 'remove' }, `${ad.name} removed`),
+    }));
+  }
+  return h('article', { class: `card addon kind-${kind}`, 'aria-label': `${ad.name || ad.id} add-on` },
+    h('div', { class: 'ad-head' },
+      h('span', { class: `ad-ico kind-${kind}`, 'aria-hidden': 'true' }, icon(KIND_ICON[kind] || 'plug')),
+      h('div', { class: 'grow' },
+        h('div', { class: 'ad-title' }, h('h3', null, ad.name || ad.id), kindBadge(kind),
+          ad.version ? h('span', { class: 'chip chip-outline chip-mono', title: 'Version' }, ver(ad.version)) : null,
+          ad.builtin ? h('span', { class: 'badge badge-plain badge-info' }, 'Built in') : null),
+        h('div', { class: 'ad-source', title: ad.path ? `In the library at ${ad.path}` : null }, sourceText(ad))),
+      actions.length ? h('div', { class: 'ad-actions' }, actions) : null),
+    c.description ? h('p', { class: 'ad-desc' }, c.description) : null,
+    h('div', { class: 'ad-contents' },
+      listRow('Skills', c.skills, { key: key('skills'), limit: 10, hideEmpty: true }),
+      listRow('Sub-agents', c.agents, { key: key('agents'), limit: 10, hideEmpty: true }),
+      listRow('Compatibility tools', c.host_tools, { key: key('host-tools'), mono: true, hideEmpty: true }),
+      serverRow(c),
+      c.hooks ? h('div', { class: 'pv-row pv-inline' }, h('div', { class: 'pv-lbl' }, 'Hooks'), h('span', null, 'Included')) : null,
+      policyRow(c.policies, kind !== 'pack')),
+    usedBy(ad));
+}
+
+export function renderAddonsPage() {
+  const list = addonList().slice().sort((a, b) => (Number(!!b.builtin) - Number(!!a.builtin)) || byName(a, b));
+  const agentsSig = agentList().map((a) => [a.id, a.name, a.archived]);
+  const items = list.map((ad) => ({
+    key: `ad:${ad.id}`,
+    sig: sigOf(ad, agentsSig, [...ui.listOpen].filter((k) => k.startsWith(`ad:${ad.id}:`))),
+    render: () => addonCard(ad),
+  }));
+  if (!items.length) {
+    items.push({ key: 'empty', sig: 'e', render: () => emptyEl('plug', 'No add-ons yet.', 'Import from a folder or git, describe an MCP server, or import from Agency.',
+      h('button', { type: 'button', class: 'btn btn-sm', onclick: () => openAddonDialog() }, icon('plus'), 'Add an add-on')) });
+  }
+  reconcile($('#addons-list'), items);
+}
+
+// The "Add an add-on" dialog: Folder, Git, MCP server, From Agency.
+
+export function selectAddonTab(tab, focus) {
+  if (!AD_TABS.includes(tab)) tab = 'folder';
+  adState.tab = tab;
+  for (const b of $$('#addon-tabs [role="tab"]')) {
+    const on = b.dataset.tab === tab;
+    b.setAttribute('aria-selected', String(on));
+    b.tabIndex = on ? 0 : -1;
+    if (on && focus) b.focus();
+  }
+  for (const t of AD_TABS) $(`#adp-${t}`).hidden = t !== tab;
+}
+
+export function openAddonDialog(tab = adState.tab) {
+  if (store.authFailed || !isSignedIn()) return;
+  selectAddonTab(tab);
+  const dlg = $('#dlg-addon');
+  if (!dlg.open) dlg.showModal();
+  selectAddonTab(adState.tab, true);
+  loadAddons();
+}
+
+export function availRow(p) {
+  const newer = p.imported && p.imported_version && p.version && String(p.imported_version) !== String(p.version);
+  let action;
+  if (p.imported && !newer) {
+    action = h('span', { class: 'av-done' }, icon('check', 'ico-sm'), 'Imported');
+  } else {
+    action = h('button', { type: 'button', class: newer ? 'btn btn-sm' : 'btn btn-primary btn-sm' }, icon('download'), newer ? `Update to ${ver(p.version)}` : 'Import');
+    action.addEventListener('click', async () => {
+      const res = await act(action, () => api('POST', '/api/addons', { from: 'agency', name: p.name }), (r) => `${r.addon?.name || p.name} imported`);
+      if (res) loadAddons();
+    });
+  }
+  return h('div', { class: 'av-row' },
+    h('span', { class: `ad-ico sm kind-${p.kind || 'plugin'}`, 'aria-hidden': 'true' }, icon(KIND_ICON[p.kind] || 'plug')),
+    h('div', { class: 'grow' },
+      h('div', { class: 'av-name' }, h('b', null, p.name), p.version ? h('span', { class: 'chip chip-outline chip-mono' }, ver(p.version)) : null,
+        p.installed_in_agency ? h('span', { class: 'badge badge-plain badge-done', title: 'Agency loads it in its own sessions' }, 'Installed in Agency') : null,
+        newer ? h('span', { class: 'muted' }, `You have ${ver(p.imported_version)}`) : null),
+      p.description ? h('div', { class: 'av-desc' }, p.description) : null,
+      p.path ? h('div', { class: 'av-path', title: p.path }, p.path) : null),
+    action);
+}
+
+export function renderAvailable() {
+  const box = $('#avail-list');
+  if (!box) return;
+  if (!adState.available) {
+    if (adState.error) box.replaceChildren(emptyEl('alert', 'Couldn’t list Agency’s plugins.', adState.error.message));
+    else box.replaceChildren(loadingEl('Looking in Agency’s cache…'));
+    return;
+  }
+  const list = adState.available.slice().sort((a, b) => (Number(!!a.imported) - Number(!!b.imported)) || byName(a, b));
+  const items = list.map((p) => ({ key: `av:${p.name}`, sig: sigOf(p), render: () => availRow(p) }));
+  if (!items.length) {
+    items.push({ key: 'empty', sig: 'e', render: () => emptyEl('plug', 'No plugins in Agency’s cache.', 'Install some in Agency, or add a folder or a git repository instead.') });
+  }
+  reconcile(box, items);
+}
+
+export function parsePairs(text, sep) {
+  const pairs = {};
+  for (const raw of String(text || '').split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    const i = line.indexOf(sep);
+    if (i <= 0) return { pairs, bad: line };
+    pairs[line.slice(0, i).trim()] = line.slice(i + 1).trim();
+  }
+  return { pairs, bad: null };
+}
+
+export function syncMcpTransport() {
+  const http = $('#adp-mcp input[name="transport"]:checked')?.value === 'http';
+  $('#mcp-command').hidden = http;
+  $('#mcp-http').hidden = !http;
+}
+
+export async function importAddon(f, body, label) {
+  const res = await act(f.querySelector('[type="submit"]'), () => api('POST', '/api/addons', body), (r) => `${r.addon?.name || label} added to the library`);
+  if (!res) return;
+  f.reset();
+  syncMcpTransport();
+  $('#dlg-addon').close();
+}
+
+export function setupAddonDialog() {
+  $('#btn-add-addon').addEventListener('click', () => openAddonDialog('folder'));
+  const tabs = $('#addon-tabs');
+  tabs.addEventListener('click', (e) => {
+    const b = e.target.closest('[role="tab"]');
+    if (b) selectAddonTab(b.dataset.tab, false);
+  });
+  tabs.addEventListener('keydown', (e) => {
+    const i = AD_TABS.indexOf(adState.tab);
+    let next = null;
+    if (e.key === 'ArrowRight') next = AD_TABS[(i + 1) % AD_TABS.length];
+    else if (e.key === 'ArrowLeft') next = AD_TABS[(i + AD_TABS.length - 1) % AD_TABS.length];
+    else if (e.key === 'Home') next = AD_TABS[0];
+    else if (e.key === 'End') next = AD_TABS[AD_TABS.length - 1];
+    if (next) { e.preventDefault(); selectAddonTab(next, true); }
+  });
+  selectAddonTab('folder');
+
+  $('#adp-folder').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const f = e.currentTarget;
+    const path = formValue(f, 'path');
+    const name = formValue(f, 'name');
+    if (!path) { f.elements.namedItem('path').focus(); toast('Enter the folder’s path.', 'error'); return; }
+    importAddon(f, name ? { from: 'folder', path, name } : { from: 'folder', path }, name || basename(path));
+  });
+
+  $('#adp-git').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const f = e.currentTarget;
+    const url = formValue(f, 'url');
+    const name = formValue(f, 'name');
+    if (!url) { f.elements.namedItem('url').focus(); toast('Enter the repository’s URL.', 'error'); return; }
+    importAddon(f, name ? { from: 'git', url, name } : { from: 'git', url }, name || basename(url).replace(/\.git$/, ''));
+  });
+
+  const mcp = $('#adp-mcp');
+  mcp.addEventListener('change', (e) => { if (e.target.name === 'transport') syncMcpTransport(); });
+  mcp.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const f = e.currentTarget;
+    const el = (n) => f.elements.namedItem(n);
+    const name = formValue(f, 'name');
+    if (!name) { el('name').focus(); toast('Give the MCP server a name.', 'error'); return; }
+    let server;
+    if (f.querySelector('input[name="transport"]:checked')?.value === 'http') {
+      const url = formValue(f, 'url');
+      if (!safeUrl(url)) { el('url').focus(); toast('Enter the server’s http or https URL.', 'error'); return; }
+      const { pairs, bad } = parsePairs(el('headers').value, ':');
+      if (bad) { el('headers').focus(); toast('Write each header as KEY: VALUE.', 'error', bad); return; }
+      server = { type: 'http', url };
+      if (Object.keys(pairs).length) server.headers = pairs;
+    } else {
+      const command = formValue(f, 'command');
+      if (!command) { el('command').focus(); toast('Enter the command that starts the server.', 'error'); return; }
+      const args = el('args').value.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+      const { pairs, bad } = parsePairs(el('env').value, '=');
+      if (bad) { el('env').focus(); toast('Write each environment variable as KEY=VALUE.', 'error', bad); return; }
+      server = { command };
+      if (args.length) server.args = args;
+      if (Object.keys(pairs).length) server.env = pairs;
+    }
+    importAddon(f, { from: 'mcp', name, server }, name);
+  });
+  syncMcpTransport();
+}
+

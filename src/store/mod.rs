@@ -1,0 +1,1665 @@
+//! SQLite persistence for every coordination fact. One connection behind a mutex.
+mod agents;
+mod approvals;
+mod artifacts;
+mod desk;
+mod knowledge;
+mod mail;
+mod questions;
+mod queues;
+mod routine_runs;
+mod routines;
+mod routing;
+mod runtimes;
+mod schedules;
+mod sessions;
+mod tasks;
+mod watches;
+mod workflow;
+mod workflow_runs;
+mod workflows;
+
+pub use agents::*;
+#[allow(unused_imports)]
+pub use approvals::*;
+pub use artifacts::*;
+pub use questions::*;
+pub use queues::*;
+#[allow(unused_imports)]
+pub use routine_runs::*;
+// The remaining M3 tasks consume these public definition interfaces.
+#[allow(unused_imports)]
+pub use routines::*;
+pub use runtimes::*;
+pub use schedules::*;
+pub use sessions::*;
+pub use tasks::*;
+#[allow(unused_imports)]
+pub use workflow_runs::*;
+#[allow(unused_imports)]
+pub use watches::*;
+#[allow(unused_imports)]
+pub use workflows::*;
+
+use crate::util::*;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+mod recovery;
+mod deferred_inputs;
+pub(crate) use deferred_inputs::NativeLaunchInputs;
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard},
+};
+use tokio::sync::{broadcast, Notify};
+use unicode_normalization::UnicodeNormalization;
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS workspaces(
+  id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE COLLATE NOCASE, name TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS sessions(
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, workspace_id INTEGER NOT NULL REFERENCES workspaces(id),
+  origin TEXT NOT NULL, tool TEXT NOT NULL, model TEXT, permissions TEXT NOT NULL,
+  parent_id TEXT, task_id INTEGER, schedule_id TEXT,
+  state TEXT NOT NULL, waiting TEXT, activity TEXT, activity_at INTEGER,
+  attention_message TEXT, attention_url TEXT,
+  workflow TEXT, workflow_revision INTEGER NOT NULL DEFAULT 0, workflow_mutation TEXT,
+  nudges INTEGER NOT NULL DEFAULT 0, pending_prompt TEXT, pending_kind TEXT,
+  pending_publish INTEGER NOT NULL DEFAULT 0, env TEXT, message_wake_scope TEXT,
+  message_wake_decision TEXT, pending_parts TEXT,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, last_seen_at INTEGER);
+CREATE INDEX IF NOT EXISTS sessions_parent ON sessions(parent_id);
+CREATE TABLE IF NOT EXISTS runs(
+  id INTEGER PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id), kind TEXT NOT NULL,
+  prompt TEXT NOT NULL, pid INTEGER, permissions TEXT, started_at INTEGER NOT NULL,
+  ended_at INTEGER, exit_code INTEGER, outcome TEXT, log_path TEXT, consumed_pending TEXT);
+CREATE INDEX IF NOT EXISTS runs_session ON runs(session_id);
+CREATE TABLE IF NOT EXISTS tasks(
+  id INTEGER PRIMARY KEY, workspace_id INTEGER NOT NULL REFERENCES workspaces(id),
+  title TEXT NOT NULL, brief TEXT NOT NULL DEFAULT '', priority TEXT NOT NULL DEFAULT 'p2',
+  status TEXT NOT NULL DEFAULT 'open', parent_id INTEGER, auto INTEGER NOT NULL DEFAULT 0,
+  tool TEXT, model TEXT, permissions TEXT, owner_session TEXT, note TEXT, result TEXT,
+  handoff TEXT, created_by TEXT NOT NULL, reviewed INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, completed_at INTEGER, isolation TEXT);
+CREATE TABLE IF NOT EXISTS task_deps(
+  task_id INTEGER NOT NULL, depends_on INTEGER NOT NULL, PRIMARY KEY(task_id, depends_on));
+CREATE TABLE IF NOT EXISTS claims(
+  id INTEGER PRIMARY KEY, workspace_id INTEGER NOT NULL, scope TEXT NOT NULL, session_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, released_at INTEGER);
+CREATE TABLE IF NOT EXISTS question_sets(
+  id TEXT PRIMARY KEY, session_id TEXT NOT NULL, title TEXT NOT NULL, intro TEXT, file TEXT,
+  round INTEGER NOT NULL, state TEXT NOT NULL, summary TEXT, brief TEXT,
+  mutations TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS questions(
+  set_id TEXT NOT NULL, id TEXT NOT NULL, round INTEGER NOT NULL, seq INTEGER NOT NULL,
+  body TEXT NOT NULL, answer TEXT, withdrawn TEXT, PRIMARY KEY(set_id, id));
+CREATE TABLE IF NOT EXISTS mail(
+  id INTEGER PRIMARY KEY, workspace_id INTEGER, from_session TEXT, to_session TEXT,
+  subject TEXT NOT NULL, body TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS mail_reads(
+  mail_id INTEGER NOT NULL, session_id TEXT NOT NULL, read_at INTEGER NOT NULL, PRIMARY KEY(mail_id, session_id));
+CREATE TABLE IF NOT EXISTS message_budgets(
+  scope TEXT PRIMARY KEY, used INTEGER NOT NULL DEFAULT 0, allowance INTEGER NOT NULL DEFAULT 10);
+CREATE TABLE IF NOT EXISTS knowledge(
+  id INTEGER PRIMARY KEY, workspace_id INTEGER, kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL,
+  tags TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_fts USING fts5(title, body, tags, content='knowledge', content_rowid='id');
+CREATE TRIGGER IF NOT EXISTS knowledge_ai AFTER INSERT ON knowledge BEGIN
+  INSERT INTO knowledge_fts(rowid, title, body, tags) VALUES (new.id, new.title, new.body, new.tags);
+END;
+CREATE TABLE IF NOT EXISTS operator_messages(
+  id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, text TEXT NOT NULL, created_at INTEGER NOT NULL,
+  delivered_at INTEGER, delivered_via TEXT, accepted_holds TEXT, operator_order INTEGER);
+CREATE TABLE IF NOT EXISTS message_intents(
+    request_id TEXT PRIMARY KEY, owner TEXT NOT NULL, request TEXT NOT NULL, session_id TEXT NOT NULL,
+    context TEXT NOT NULL, binding TEXT NOT NULL, deadline INTEGER NOT NULL, status TEXT NOT NULL,
+    delivery TEXT, error TEXT);
+CREATE INDEX IF NOT EXISTS pending_send_deadlines ON message_intents(deadline) WHERE status='pending';
+CREATE TABLE IF NOT EXISTS message_receipts(
+  request_id TEXT PRIMARY KEY, intent TEXT NOT NULL, session_id TEXT NOT NULL,
+  delivery TEXT NOT NULL, assignment TEXT NOT NULL, authority TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS schedules(
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, prompt TEXT NOT NULL, workspace_id INTEGER NOT NULL,
+  spec TEXT NOT NULL, every_minutes INTEGER NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+  revision INTEGER NOT NULL DEFAULT 1, tool TEXT, model TEXT, permissions TEXT, made_by TEXT,
+  creator_session TEXT, session_id TEXT, next_run_at INTEGER, last_run_at INTEGER,
+  failures INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS events(
+  id INTEGER PRIMARY KEY, at INTEGER NOT NULL, session_id TEXT, run_id INTEGER, type TEXT NOT NULL,
+  data TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS events_session ON events(session_id, id);
+CREATE TABLE IF NOT EXISTS audit(
+  id INTEGER PRIMARY KEY, at INTEGER NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL,
+  subject TEXT NOT NULL, detail TEXT NOT NULL, prev_hash TEXT NOT NULL, hash TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS agents(
+  id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, role TEXT NOT NULL DEFAULT '',
+  instructions TEXT NOT NULL DEFAULT '', tool TEXT NOT NULL, model TEXT, permissions TEXT NOT NULL,
+  mode TEXT NOT NULL DEFAULT 'fresh', workspace_id INTEGER, mcp_off TEXT NOT NULL DEFAULT '[]',
+  builtin TEXT, archived INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS addons(
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, version TEXT NOT NULL,
+  source TEXT NOT NULL, path TEXT, contents TEXT NOT NULL DEFAULT '{}', builtin INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS agent_addons(
+  agent_id TEXT NOT NULL, addon_id TEXT NOT NULL, PRIMARY KEY(agent_id, addon_id));
+CREATE TABLE IF NOT EXISTS routines(
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, workspace_id INTEGER NOT NULL REFERENCES workspaces(id),
+  agent_id TEXT NOT NULL REFERENCES agents(id), mission TEXT NOT NULL, repeat TEXT NOT NULL,
+  conversation TEXT NOT NULL CHECK(conversation IN ('fresh','continue')),
+  enabled INTEGER NOT NULL DEFAULT 1, archived INTEGER NOT NULL DEFAULT 0,
+  revision INTEGER NOT NULL DEFAULT 1, next_run_at INTEGER, next_slot TEXT,
+  retired_slots TEXT NOT NULL, session_id TEXT REFERENCES sessions(id),
+  failures INTEGER NOT NULL DEFAULT 0, paused_reason TEXT,
+  pause_after_failures INTEGER NOT NULL DEFAULT 3 CHECK(pause_after_failures > 0),
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS routine_runs(
+  id INTEGER PRIMARY KEY, routine_id TEXT NOT NULL REFERENCES routines(id),
+  definition_revision INTEGER NOT NULL, definition TEXT NOT NULL, occurrence_key TEXT,
+  request_id TEXT, scheduled_for INTEGER, created_at INTEGER NOT NULL,
+  task_id INTEGER NOT NULL UNIQUE REFERENCES tasks(id),
+  status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','succeeded','failed','cancelled')),
+  result TEXT, reason TEXT, completed_at INTEGER,
+  UNIQUE(routine_id,occurrence_key), UNIQUE(routine_id,request_id));
+CREATE UNIQUE INDEX IF NOT EXISTS routine_runs_one_open ON routine_runs(routine_id) WHERE status='open';
+CREATE TABLE IF NOT EXISTS standing_lanes(
+  agent_id TEXT NOT NULL REFERENCES agents(id), workspace_id INTEGER NOT NULL REFERENCES workspaces(id),
+  session_id TEXT UNIQUE REFERENCES sessions(id), paused INTEGER NOT NULL DEFAULT 0, reason TEXT,
+  revision INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL,
+  PRIMARY KEY(agent_id,workspace_id));
+CREATE TABLE IF NOT EXISTS workflows(
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
+  definition TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1, archived INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS workflow_runs(
+  id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, definition_revision INTEGER NOT NULL,
+  definition TEXT NOT NULL, workspace_id INTEGER NOT NULL, request_id TEXT,
+  inputs TEXT NOT NULL DEFAULT '{}', status TEXT NOT NULL, error TEXT,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, completed_at INTEGER);
+CREATE UNIQUE INDEX IF NOT EXISTS workflow_runs_request ON workflow_runs(workflow_id,request_id)
+  WHERE request_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS workflow_step_runs(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, step_key TEXT NOT NULL, kind TEXT NOT NULL,
+  attempt INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL, task_id INTEGER, decision_id TEXT,
+  note TEXT, output_summary TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+  completed_at INTEGER, UNIQUE(run_id,step_key,attempt));
+CREATE TABLE IF NOT EXISTS approvals(
+  id TEXT PRIMARY KEY, decision_id TEXT NOT NULL, scope_kind TEXT NOT NULL, target TEXT NOT NULL,
+  session_id TEXT, task_id INTEGER, workspace_id INTEGER, agent_id TEXT, reason TEXT NOT NULL,
+  status TEXT NOT NULL, max_uses INTEGER, uses INTEGER NOT NULL DEFAULT 0, expires_at INTEGER,
+  decided_at INTEGER, decision_note TEXT, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS assistant_watches(
+  id TEXT PRIMARY KEY, task_id INTEGER NOT NULL, triggers TEXT NOT NULL, status TEXT NOT NULL,
+  triggered_event TEXT, created_at INTEGER NOT NULL, triggered_at INTEGER);
+CREATE TABLE IF NOT EXISTS workflow_ref_proofs(
+  task_id INTEGER NOT NULL, reported_at INTEGER NOT NULL, step_run_id INTEGER NOT NULL, owner_session TEXT NOT NULL,
+  assignment_epoch TEXT NOT NULL, ref_index INTEGER NOT NULL, ref_json TEXT NOT NULL, sha256 TEXT NOT NULL, size INTEGER NOT NULL,
+  PRIMARY KEY(task_id, reported_at));
+CREATE TRIGGER IF NOT EXISTS workflow_ref_proofs_immutable BEFORE UPDATE ON workflow_ref_proofs
+  BEGIN SELECT RAISE(ABORT, 'workflow ref proofs are immutable'); END;
+CREATE TABLE IF NOT EXISTS artifacts(
+  id TEXT PRIMARY KEY, workspace_id INTEGER NOT NULL, task_id INTEGER, session_id TEXT,
+  name TEXT NOT NULL, kind TEXT NOT NULL, mime TEXT NOT NULL, size_bytes INTEGER NOT NULL,
+  sha256 TEXT NOT NULL, storage_path TEXT NOT NULL, created_by TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS artifacts_task ON artifacts(task_id, created_at);
+CREATE INDEX IF NOT EXISTS artifacts_workspace ON artifacts(workspace_id, created_at);
+CREATE TABLE IF NOT EXISTS operator_sessions (
+    token_hash TEXT PRIMARY KEY,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    label TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS runtimes(
+  id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, driver TEXT NOT NULL,
+  config TEXT NOT NULL DEFAULT '{}', tiers TEXT NOT NULL DEFAULT '{}',
+  models TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT '{}',
+  builtin INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+"#;
+
+/// Events kept per session; older ones are pruned.
+const EVENTS_PER_SESSION: i64 = 3000;
+
+struct OperatorInput {
+    source: i64,
+    text: String,
+    holds: Option<sessions::HoldSnapshot>,
+    order: Option<i64>,
+    context: Option<InputContext>,
+}
+
+pub struct Store {
+    conn: Mutex<Connection>,
+    pub root: PathBuf,
+    /// Every stored AG-UI event, for live streams.
+    pub events: broadcast::Sender<Value>,
+    /// Wakes the dispatcher after a relevant write.
+    pub wake: Arc<Notify>,
+}
+
+pub type Db = Arc<Store>;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub max_agents: u32,
+    pub default_tool: String,
+    pub default_model: Option<String>,
+    #[serde(default = "default_tier_names")]
+    pub tier_names: Vec<String>,
+    pub model_tiers: Option<ModelTiers>,
+    #[serde(default)]
+    pub runtime_tiers: std::collections::BTreeMap<String, ModelTiers>,
+    pub default_permissions: String,
+    pub extra_deny: Vec<String>,
+    pub automatic_check_ins: bool,
+    pub copilot_path: Option<String>,
+    pub agency_path: Option<String>,
+    #[serde(default)]
+    pub opencode_path: Option<String>,
+    pub generic_harness: Option<crate::runner::harness::GenericCliHarness>,
+    pub server_harness: Option<crate::runner::harness::ServerHarness>,
+    pub operator: String,
+    #[serde(default = "default_product_name")]
+    pub product_name: String,
+    #[serde(default = "default_home_name")]
+    pub home_name: String,
+    #[serde(default = "default_assistant_name")]
+    pub assistant_name: String,
+    #[serde(default = "default_accent")]
+    pub accent: String,
+    /// The agent that runs missions which don't name one.
+    pub default_agent: String,
+}
+
+fn default_product_name() -> String { "Krino".into() }
+fn default_home_name() -> String { "Home".into() }
+fn default_assistant_name() -> String { "Assistant".into() }
+fn default_accent() -> String { "#5b5bd6".into() }
+pub fn default_tier_names() -> Vec<String> {
+    vec!["fast".into(), "workhorse".into(), "frontier".into()]
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            max_agents: 3,
+            default_tool: "copilot".into(),
+            default_model: None,
+            tier_names: default_tier_names(),
+            model_tiers: None,
+            runtime_tiers: std::collections::BTreeMap::new(),
+            default_permissions: "guarded".into(),
+            extra_deny: vec![],
+            automatic_check_ins: true,
+            copilot_path: None,
+            agency_path: None,
+            opencode_path: None,
+            generic_harness: None,
+            server_harness: None,
+            operator: std::env::var("USERNAME")
+                .or_else(|_| std::env::var("USER"))
+                .unwrap_or_else(|_| "the operator".into()),
+            product_name: default_product_name(),
+            home_name: default_home_name(),
+            assistant_name: default_assistant_name(),
+            accent: default_accent(),
+            default_agent: "coder".into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Names {
+    pub product: String,
+    pub operator: String,
+    pub assistant: String,
+}
+
+impl Names {
+    pub fn quoted_product(&self) -> String {
+        quote_name(&self.product)
+    }
+
+    pub fn quoted_operator(&self) -> String {
+        quote_name(&self.operator)
+    }
+
+    pub fn quoted_assistant(&self) -> String {
+        quote_name(&self.assistant)
+    }
+}
+
+impl Settings {
+    pub fn operator_display(&self) -> String {
+        let operator = self.operator.trim();
+        if operator.is_empty() {
+            "the operator".into()
+        } else {
+            operator.into()
+        }
+    }
+
+    pub fn names(&self) -> Names {
+        Names {
+            product: self.product_name.clone(),
+            operator: self.operator_display(),
+            assistant: self.assistant_name.clone(),
+        }
+    }
+}
+
+pub const ACCENTS: [&str; 9] = [
+    "#5b5bd6", "#7c3aed", "#2563eb", "#0ea5e9", "#0f9d8a",
+    "#16a34a", "#d97706", "#ef5b2f", "#e11d48",
+];
+
+pub fn valid_tier_slug(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+        && name.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+}
+
+pub fn tier_display_name(slug: &str) -> String {
+    let mut chars = slug.chars();
+    match chars.next() {
+        None => String::new(),
+        Some(c) => format!("{}{}", c.to_uppercase(), chars.as_str()),
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ModelTiers(pub std::collections::BTreeMap<String, Option<String>>);
+
+impl ModelTiers {
+    pub fn get(&self, tier: &str) -> Option<&str> {
+        self.0
+            .get(tier)
+            .and_then(|v| v.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn has_any(&self) -> bool {
+        self.0.values().any(|v| v.as_deref().is_some_and(|s| !s.trim().is_empty()))
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        for (k, v) in &self.0 {
+            if !valid_tier_slug(k) {
+                return Err(bad(format!(
+                    "Invalid tier name \"{k}\": use lowercase letters, digits, hyphens, or underscores starting with a letter."
+                )));
+            }
+            if let Some(id) = v.as_deref() {
+                if id.trim().starts_with("tier:") {
+                    return Err(bad("Model tier mappings must be literal model IDs"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ModelSpec { AgentDefault, Tier(String), Literal(String) }
+
+pub fn parse_model_spec_with(spec: Option<&str>, allowed_tiers: &[String]) -> Result<ModelSpec> {
+    let value = spec.unwrap_or_default().trim();
+    Ok(match value.strip_prefix("tier:") {
+        Some(name) if allowed_tiers.iter().any(|t| t == name) => ModelSpec::Tier(name.to_owned()),
+        Some(name) => {
+            let list = match allowed_tiers.len() {
+                0 => String::new(),
+                1 => allowed_tiers[0].clone(),
+                n => format!("{} or {}", allowed_tiers[..n - 1].join(", "), allowed_tiers[n - 1]),
+            };
+            return Err(Error::new(
+                400,
+                "UNKNOWN_MODEL_TIER",
+                format!("Unknown model tier \"{name}\". Use {list}."),
+            ));
+        }
+        None if value.is_empty() => ModelSpec::AgentDefault,
+        None => ModelSpec::Literal(value.to_owned()),
+    })
+}
+
+pub fn resolve_model(spec: Option<&str>, agent: Option<&AgentRow>, settings: &Settings) -> Result<Option<String>> {
+    resolve_model_for_tool(spec, agent, settings, agent.map(|a| a.tool.as_str()).unwrap_or(&settings.default_tool))
+}
+
+pub fn resolve_model_for_tool(
+    spec: Option<&str>,
+    agent: Option<&AgentRow>,
+    settings: &Settings,
+    tool: &str,
+) -> Result<Option<String>> {
+    for value in [spec, agent.and_then(|a| a.model.as_deref()), settings.default_model.as_deref()] {
+        match parse_model_spec_with(value, &settings.tier_names)? {
+            ModelSpec::AgentDefault => continue,
+            ModelSpec::Literal(id) => return Ok(Some(id)),
+            ModelSpec::Tier(tier) => {
+                let id = settings
+                    .runtime_tiers
+                    .get(tool)
+                    .and_then(|t| t.get(&tier))
+                    .or_else(|| settings.model_tiers.as_ref().and_then(|t| t.get(&tier)));
+                let name = tier_display_name(&tier);
+                let id = id.ok_or_else(|| conflict(
+                    "TIER_NOT_SET_UP", format!("{name} isn't set up. Set it in Settings → Models, or pick another model.")))?;
+                return Ok(Some(id.to_owned()));
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub const PERMISSIONS: [&str; 3] = ["guarded", "autopilot", "read-only"];
+
+fn personal_names_match(left: &str, right: &str) -> bool {
+    fn key(value: &str) -> String {
+        let mut folded = String::new();
+        let normalized: String = value.nfkd().collect();
+        let trimmed = normalized.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+        for c in trimmed.chars().flat_map(char::to_lowercase) {
+            match c {
+                '\u{FF21}'..='\u{FF3A}' => folded.push((c as u32 - '\u{FF21}' as u32 + 'a' as u32) as u8 as char),
+                '\u{FF41}'..='\u{FF5A}' => folded.push((c as u32 - '\u{FF41}' as u32 + 'a' as u32) as u8 as char),
+                '\u{FB00}' => folded.push_str("ff"),
+                '\u{FB01}' => folded.push_str("fi"),
+                '\u{FB02}' => folded.push_str("fl"),
+                '\u{FB03}' => folded.push_str("ffi"),
+                '\u{FB04}' => folded.push_str("ffl"),
+                '\u{FB05}' | '\u{FB06}' => folded.push_str("st"),
+                '\u{00df}' | '\u{1e9e}' => folded.push_str("ss"),
+                '\u{00e6}' | '\u{00c6}' => folded.push_str("ae"),
+                '\u{00f8}' | '\u{00d8}' => folded.push_str("o"),
+                '\u{00f0}' | '\u{00d0}' => folded.push_str("d"),
+                '\u{00fe}' | '\u{00de}' => folded.push_str("th"),
+                '\u{017f}' => folded.push('s'),
+                '\u{0392}' | '\u{03d0}' | '\u{03b2}' => folded.push('\u{03b2}'),
+                '\u{0398}' | '\u{03d1}' | '\u{03b8}' => folded.push('\u{03b8}'),
+                '\u{03a3}' | '\u{03c2}' | '\u{03c3}' | '\u{03f2}' | '\u{03f9}' => folded.push('\u{03c3}'),
+                '\u{03a6}' | '\u{03c6}' | '\u{03d5}' => folded.push('\u{03c6}'),
+                '\u{1c80}' => folded.push('\u{0432}'),
+                '\u{1c81}' => folded.push('\u{0434}'),
+                '\u{1c82}' => folded.push('\u{043e}'),
+                '\u{1c83}' => folded.push('\u{0441}'),
+                '\u{1c84}' | '\u{1c85}' => folded.push('\u{0442}'),
+                '\u{1c86}' => folded.push('\u{044a}'),
+                '\u{1c87}' => folded.push('\u{0463}'),
+                '\u{1c88}' => folded.push('\u{a64b}'),
+                '\u{0131}' => folded.push('i'),
+                '\u{0130}' => folded.push('i'),
+                '\u{00c0}'..='\u{00c4}' | '\u{00e0}'..='\u{00e4}' => folded.push('a'),
+                '\u{212b}' | '\u{00c5}' | '\u{00e5}' => folded.push('a'),
+                '\u{00c7}' | '\u{00e7}' => folded.push('c'),
+                '\u{00c8}'..='\u{00cb}' | '\u{00e8}'..='\u{00eb}' => folded.push('e'),
+                '\u{00cc}'..='\u{00cf}' | '\u{00ec}'..='\u{00ef}' => folded.push('i'),
+                '\u{00d1}' | '\u{00f1}' => folded.push('n'),
+                '\u{00d2}'..='\u{00d6}' | '\u{00f2}'..='\u{00f6}' => folded.push('o'),
+                '\u{00d9}'..='\u{00dc}' | '\u{00f9}'..='\u{00fc}' => folded.push('u'),
+                '\u{00dd}' | '\u{00fd}' | '\u{00ff}' => folded.push('y'),
+                '\u{0178}' => folded.push('y'),
+                c if matches!(c,
+                    '\u{0300}'..='\u{036f}' |
+                    '\u{1ab0}'..='\u{1aff}' |
+                    '\u{1dc0}'..='\u{1dff}' |
+                    '\u{20d0}'..='\u{20ff}' |
+                    '\u{fe20}'..='\u{fe2f}') => {},
+                c => folded.push(c),
+            }
+        }
+        folded
+    }
+    key(left) == key(right)
+}
+
+fn trim_personal_name(value: &str) -> &str {
+    value.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+}
+
+fn personal_name(value: &str, allow_blank: bool) -> Result<String> {
+    let invalid_line = value.chars().any(|c| {
+        c.is_control() || c == '\u{2028}' || c == '\u{2029}'
+    });
+    let value = trim_personal_name(value);
+    if allow_blank && value.is_empty() && !invalid_line {
+        return Ok(String::new());
+    }
+    if invalid_line || value.chars().count() > 40 || (!allow_blank && value.is_empty()) {
+        return Err(bad("Names must be 1–40 characters on one line"));
+    }
+    Ok(value.to_owned())
+}
+
+fn quote_name(value: &str) -> String {
+    serde_json::to_string(value).expect("serializing a personal name cannot fail")
+}
+
+pub fn check_permissions(p: &str) -> Result<()> {
+    if PERMISSIONS.contains(&p) {
+        Ok(())
+    } else {
+        Err(bad("permissions must be guarded, autopilot or read-only"))
+    }
+}
+pub fn check_tool(t: &str) -> Result<()> {
+    if valid_runtime_slug(t) {
+        Ok(())
+    } else {
+        Err(bad("Runtime ID must be lowercase letters, digits, dashes or underscores"))
+    }
+}
+
+fn permission_rank(p: &str) -> u8 {
+    match p {
+        "read-only" => 0,
+        "guarded" => 1,
+        _ => 2,
+    }
+}
+
+/// The narrower of two permission modes: delegation never widens what an agent may do.
+pub fn narrower(requested: &str, caller: &str) -> String {
+    if permission_rank(requested) <= permission_rank(caller) {
+        requested.to_owned()
+    } else {
+        caller.to_owned()
+    }
+}
+
+impl Store {
+    pub(crate) fn tier_names_in(c: &Connection) -> Vec<String> {
+        Self::settings_in(c).map(|s| s.tier_names).unwrap_or_else(|_| default_tier_names())
+    }
+
+    #[cfg(test)]
+    pub fn resolve_model_for_runtime(
+        &self,
+        spec: Option<&str>,
+        agent: Option<&AgentRow>,
+        settings: &Settings,
+        runtime_id: &str,
+    ) -> Result<Option<String>> {
+        let rt_tiers = Self::runtime_tiers_in(&self.db(), runtime_id);
+        for value in [spec, agent.and_then(|a| a.model.as_deref()), settings.default_model.as_deref()] {
+            match parse_model_spec_with(value, &settings.tier_names)? {
+                ModelSpec::AgentDefault => continue,
+                ModelSpec::Literal(id) => return Ok(Some(id)),
+                ModelSpec::Tier(tier) => {
+                    let id = rt_tiers
+                        .as_ref()
+                        .and_then(|t| t.get(&tier))
+                        .or_else(|| settings.runtime_tiers.get(runtime_id).and_then(|t| t.get(&tier)))
+                        .or_else(|| settings.model_tiers.as_ref().and_then(|t| t.get(&tier)));
+                    let name = tier_display_name(&tier);
+                    let id = id.ok_or_else(|| conflict(
+                        "TIER_NOT_SET_UP", format!("{name} isn't set up for this CLI. Set it in Settings → Models or on the CLI, or pick a specific model.")))?;
+                    return Ok(Some(id.to_owned()));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn open(root: &Path) -> Result<Db> {
+        std::fs::create_dir_all(root)?;
+        let conn = Connection::open(root.join("krino.db"))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        Self::migrate(&conn)?;
+        let (events, _) = broadcast::channel(1024);
+        Ok(Arc::new(Store {
+            conn: Mutex::new(conn),
+            root: root.to_path_buf(),
+            events,
+            wake: Arc::new(Notify::new()),
+        }))
+    }
+
+    /// Bring databases made by earlier builds up to the current schema (idempotent).
+    fn migrate(conn: &Connection) -> Result<()> {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(SCHEMA)?;
+        let has_column = |table: &str, column: &str| -> Result<bool> {
+            let mut st = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+            let names = st
+                .query_map([], |r| r.get::<_, String>(1))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(names.iter().any(|n| n == column))
+        };
+        if !has_column("tasks", "isolation")? {
+            conn.execute_batch("ALTER TABLE tasks ADD COLUMN isolation TEXT;")?;
+        }
+        // 0.2: agents run missions; projects get a description.
+        for (table, column) in [("tasks", "agent_id"), ("tasks", "done_when"), ("tasks", "origin"), ("sessions", "agent_id"),
+            ("schedules", "agent_id"), ("workspaces", "about")]
+        {
+            if !has_column(table, column)? {
+                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT;"))?;
+            }
+        }
+        if !has_column("mail", "to_task")? {
+            conn.execute_batch("ALTER TABLE mail ADD COLUMN to_task INTEGER;")?;
+        }
+        if !has_column("sessions", "message_wake_scope")? {
+            conn.execute_batch("ALTER TABLE sessions ADD COLUMN message_wake_scope TEXT;")?;
+        }
+        for (table, column) in [("sessions", "message_wake_decision"), ("sessions", "pending_parts"), ("runs", "consumed_pending"), ("operator_messages", "accepted_holds")] {
+            if !has_column(table, column)? {
+                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT;"))?;
+            }
+        }
+        if !has_column("operator_messages", "operator_order")? {
+            conn.execute_batch("ALTER TABLE operator_messages ADD COLUMN operator_order INTEGER;")?;
+        }
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS mail_recipient ON mail(to_session,id);
+             CREATE INDEX IF NOT EXISTS mail_mission ON mail(to_task,id);",
+        )?;
+        for (table, column, kind) in [
+            ("runs", "task_id", "INTEGER"),
+            ("runs", "activated_at", "INTEGER"),
+            ("operator_messages", "context", "TEXT"),
+            ("operator_messages", "queue_id", "TEXT"),
+            ("operator_messages", "queue_priority", "INTEGER"),
+            ("operator_messages", "message_ack", "TEXT"),
+            ("sessions", "attention_context", "TEXT"),
+        ] {
+            if !has_column(table, column)? {
+                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind};"))?;
+            }
+        }
+        conn.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS operator_queue_key ON operator_messages(queue_id)
+            WHERE queue_id IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS operator_inbox ON operator_messages(session_id) WHERE delivered_at IS NULL;")?;
+        for (table, column, kind) in [
+            ("workspaces", "allowed_dirs", "TEXT"),
+            ("agents", "allowed_dirs", "TEXT"),
+            ("tasks", "outcome", "TEXT"),
+            ("tasks", "workflow_step_run_id", "INTEGER"),
+            ("tasks", "stance", "TEXT"),
+            ("tasks", "extra_addons", "TEXT NOT NULL DEFAULT '[]'"),
+            ("tasks", "inherited_fields", "INTEGER NOT NULL DEFAULT 0"),
+            ("runs", "resolved_model", "TEXT"),
+            ("schedules", "blocked_reason", "TEXT"),
+            ("workflow_step_runs", "script_receipt", "TEXT"),
+            ("tasks", "refs", "TEXT"),
+            ("tasks", "route", "TEXT"),
+            ("workflow_step_runs", "refs", "TEXT"),
+            ("workflow_step_runs", "route", "TEXT"),
+            ("sessions", "external_session_id", "TEXT"),
+            ("sessions", "remote_workdir", "TEXT"),
+            ("workspaces", "remote_dirs", "TEXT NOT NULL DEFAULT '{}'"),
+        ] {
+            if !has_column(table, column)? {
+                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind};"))?;
+            }
+        }
+        conn.pragma_update(None, "user_version", 7)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn db(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Run `f` inside one transaction.
+    pub(crate) fn tx<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let mut guard = self.db();
+        let tx = guard.transaction()?;
+        Self::check_mutation_authority_in(&tx)?;
+        let before=if Self::approved_watch_mutation() {
+            Some(Self::authorized_work_snapshot_in(&tx)?)
+        } else { None };
+        let out = f(&tx)?;
+        if let Some(before)=before { Self::stamp_authorized_work_in(&tx,&before)?; }
+        Self::consume_mutation_decision_in(&tx)?;
+        tx.commit()?;
+        Self::refresh_mutation_authority_in(&guard)?;
+        Ok(out)
+    }
+
+    pub fn notify(&self) {
+        self.wake.notify_one();
+    }
+
+    // ---- meta & settings -------------------------------------------------
+
+    pub fn meta(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .db()
+            .query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0))
+            .optional()?)
+    }
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        Self::set_meta_in(&self.db(),key,value)
+    }
+    fn set_meta_in(c: &Connection, key: &str, value: &str) -> Result<()> {
+        c.execute_batch("SAVEPOINT authorized_meta")?;
+        let result = (|| {
+        Self::check_mutation_authority_in(c)?;
+        c.execute(
+            "INSERT INTO meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![key, value],
+        )?;
+        Self::consume_mutation_decision_in(c)?;
+        Ok::<_,Error>(())
+        })();
+        if let Err(error)=result {
+            c.execute_batch("ROLLBACK TO authorized_meta; RELEASE authorized_meta")?;
+            return Err(error);
+        }
+        c.execute_batch("RELEASE authorized_meta")?;
+        Self::refresh_mutation_authority_in(c)?;
+        Ok(())
+    }
+    pub fn delete_meta(&self, key: &str) -> Result<()> {
+        self.db().execute("DELETE FROM meta WHERE key=?1", [key])?;
+        Ok(())
+    }
+    pub fn delete_meta_prefix(&self, prefix: &str) -> Result<usize> {
+        Ok(self
+            .db()
+            .execute("DELETE FROM meta WHERE substr(key,1,length(?1))=?1", [prefix])?)
+    }
+    pub fn settings(&self) -> Result<Settings> {
+        Self::settings_in(&self.db())
+    }
+
+    pub(crate) fn admit_text_cli<T>(&self, selection: &Value,
+        launch: impl FnOnce(&crate::runner::harness::GenericCliHarness, u32) -> Result<T>) -> Result<T> {
+        // Hold the Settings lock through process release: editing/revoking the preset cannot
+        // interleave between the operator's selection check and this one-shot launch.
+        let c = self.db();
+        let settings = Self::settings_in(&c)?;
+        let adapter = settings.generic_harness.ok_or_else(||bad("No standalone text CLI configured"))?;
+        if &serde_json::to_value(&adapter)? != selection || !settings.extra_deny.is_empty() {
+            return Err(bad("The selected preset changed or additional deny rules cannot be enforced"));
+        }
+        launch(&adapter, settings.max_agents)
+    }
+
+    pub(crate) fn settings_in(c: &Connection) -> Result<Settings> {
+        let mut settings: Settings = match c.query_row("SELECT value FROM meta WHERE key='settings'", [], |r| r.get::<_, String>(0)).optional()? {
+            Some(s) => {
+                let mut saved: Value = serde_json::from_str(&s)?;
+                // Retired prerelease adapters cannot be translated into authority for a new provider.
+                for (field,protocol) in [("generic_harness","wasi-stdio-v1"),("server_harness","opencode-info-v1")] {
+                    if saved[field]["protocol"]==protocol { saved[field]=Value::Null; }
+                }
+                serde_json::from_value(saved)?
+            }
+            None => Settings::default(),
+        };
+        if let Ok(mut st) = c.prepare("SELECT id, tiers FROM runtimes") {
+            if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+                for (id, raw) in rows.flatten() {
+                    if let Ok(t) = serde_json::from_str::<ModelTiers>(&raw) {
+                        if t.has_any() {
+                            settings.runtime_tiers.insert(id, t);
+                        }
+                    }
+                }
+            }
+        }
+        if settings.tier_names.is_empty() {
+            settings.tier_names = default_tier_names();
+        }
+        Ok(settings)
+    }
+    /// Merge a partial settings object.
+    pub fn update_settings(&self, patch: &Value) -> Result<Settings> {
+        let mut db = self.db();
+        let c = db.transaction()?;
+        let stored = Self::settings_in(&c)?;
+        let current = serde_json::to_value(&stored)?;
+        let mut merged = current.as_object().cloned().unwrap_or_default();
+        if let Some(p) = patch.as_object() {
+            for (k, v) in p {
+                if merged.contains_key(k) {
+                    merged.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        let mut s: Settings = serde_json::from_value(Value::Object(merged))
+            .map_err(|_| bad("Invalid settings fields or types"))?;
+        if patch.get("operator").is_some() {
+            s.operator = personal_name(&s.operator, true)?;
+        }
+        if patch.get("product_name").is_some() {
+            s.product_name = personal_name(&s.product_name, false)?;
+        }
+        if patch.get("home_name").is_some() {
+            s.home_name = personal_name(&s.home_name, false)?;
+        }
+        if patch.get("assistant_name").is_some() {
+            s.assistant_name = personal_name(&s.assistant_name, false)?;
+        }
+        if !ACCENTS.contains(&s.accent.as_str()) {
+            return Err(bad("Pick one of the offered accent colors"));
+        }
+        if !personal_names_match(&stored.assistant_name, &s.assistant_name) {
+            if let Some(agent) = Self::assistant_name_agent_in(&c, &s.assistant_name)? {
+                return Err(bad(format!("The assistant can't share a name with agent {agent}")));
+            }
+        }
+        if let Some(server) = &s.server_harness { server.validate()?; }
+        if patch.get("generic_harness").is_some() {
+            if let Some(cli) = &s.generic_harness { cli.validate()?; }
+        }
+        if s.max_agents == 0 || s.max_agents > 16 {
+            return Err(bad("max_agents must be between 1 and 16"));
+        }
+        check_tool(&s.default_tool)?;
+        check_permissions(&s.default_permissions)?;
+        if patch.get("tier_names").is_some() {
+            let mut seen = std::collections::HashSet::new();
+            let mut clean = Vec::new();
+            for name in &s.tier_names {
+                let slug = name.trim().to_ascii_lowercase();
+                if !valid_tier_slug(&slug) {
+                    return Err(bad(format!("Invalid tier name \"{name}\": use lowercase letters, digits, hyphens, or underscores starting with a letter.")));
+                }
+                if seen.insert(slug.clone()) {
+                    clean.push(slug);
+                }
+            }
+            if clean.is_empty() {
+                return Err(bad("Keep at least one model tier"));
+            }
+            if clean.len() > 20 {
+                return Err(bad("At most 20 model tiers are supported"));
+            }
+            s.tier_names = clean;
+        }
+        if patch.get("default_model").is_some() {
+            parse_model_spec_with(s.default_model.as_deref(), &s.tier_names)?;
+        }
+        if let Some(tiers) = &s.model_tiers {
+            tiers.validate()?;
+        }
+        for (runtime, tiers) in &s.runtime_tiers {
+            check_tool(runtime)?;
+            tiers.validate()?;
+        }
+        if patch.get("default_agent").is_some() {
+            let a = Self::agent_in(&c,&s.default_agent)?;
+            if a.archived || a.builtin.is_some() {
+                return Err(bad(format!("{} can't be the default agent", a.name)));
+            }
+        }
+        Self::set_meta_in(&c,"settings", &serde_json::to_string(&s)?)?;
+        if s.product_name != stored.product_name || s.assistant_name != stored.assistant_name {
+            Self::refresh_assistant_workspace_in(&c,&stored.names(),&s.names())?;
+        }
+        c.commit()?;
+        self.notify();
+        Ok(s)
+    }
+
+    pub(crate) fn assistant_name_agent_in(c: &Connection, assistant_name: &str) -> Result<Option<String>> {
+        let mut st = c.prepare("SELECT name FROM agents WHERE builtin IS NULL ORDER BY rowid")?;
+        let names = st.query_map([], |r| r.get::<_, String>(0))?;
+        for name in names {
+            let name = name?;
+            if personal_names_match(&name, assistant_name) {
+                return Ok(Some(name));
+            }
+        }
+        Ok(None)
+    }
+
+    // ---- workspaces ------------------------------------------------------
+
+    /// Canonical absolute folder for a workspace path.
+    pub fn canonical_folder(path: &str) -> Result<String> {
+        canonicalize_existing_dir(path)
+    }
+
+    pub(crate) fn workspace_allowed_dirs_in(c: &Connection, workspace_id: i64) -> Result<Vec<String>> {
+        let raw: String = c.query_row("SELECT COALESCE(allowed_dirs,'[]') FROM workspaces WHERE id=?1", [workspace_id], |r| r.get(0))?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
+    pub(crate) fn set_workspace_allowed_dirs_in(c: &Connection, workspace_id: i64, dirs: &[String], actor: &str) -> Result<()> {
+        let encoded = serde_json::to_string(dirs)?;
+        if c.execute("UPDATE workspaces SET allowed_dirs=?2 WHERE id=?1", params![workspace_id, encoded])? == 0 {
+            return Err(not_found("No workspace"));
+        }
+        c.execute("DELETE FROM meta WHERE key GLOB 'project-grant:*'
+            AND json_extract(value,'$.workspace_id')=?1
+            AND json_extract(value,'$.target') NOT IN (SELECT value FROM json_each(?2))",
+            params![workspace_id, encoded])?;
+        Self::audit_in(c, actor, "workspace.allowed_dirs", &workspace_id.to_string(), &encoded)
+    }
+
+    #[allow(dead_code)] // M4 operator API consumer follows this store task.
+    pub fn set_workspace_allowed_dirs(&self, workspace_id: i64, dirs: &[String], actor: &str) -> Result<Vec<String>> {
+        let dirs = canonical_dirs(dirs)?;
+        self.tx(|c| Self::set_workspace_allowed_dirs_in(c, workspace_id, &dirs, actor))?;
+        self.notify();
+        Ok(dirs)
+    }
+
+    pub(crate) fn workspace_id_in(conn: &Connection, path: &str) -> Result<i64> {
+        let folder = Self::canonical_folder(path)?;
+        if let Some(id) = conn
+            .query_row("SELECT id FROM workspaces WHERE path=?1", [&folder], |r| r.get(0))
+            .optional()?
+        {
+            return Ok(id);
+        }
+        let name = Path::new(&folder)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| folder.clone());
+        conn.execute(
+            "INSERT INTO workspaces(path,name,created_at) VALUES(?1,?2,?3)",
+            params![folder, name, now_ms()],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn workspace_id(&self, path: &str) -> Result<i64> {
+        let db = self.db();
+        Self::workspace_id_in(&db, path)
+    }
+
+    pub fn workspaces(&self) -> Result<Vec<Value>> {
+        let db = self.db();
+        // The assistant's own folder is private to it, not a project.
+        let mut st = db.prepare(
+            "SELECT id,path,name,about,COALESCE(allowed_dirs,'[]') FROM workspaces
+             WHERE id NOT IN (SELECT workspace_id FROM agents WHERE builtin='assistant' AND workspace_id IS NOT NULL)
+             ORDER BY created_at DESC",
+        )?;
+        let rows = st
+            .query_map([], |r| {
+                Ok(json!({"id": r.get::<_, i64>(0)?, "path": r.get::<_, String>(1)?, "name": r.get::<_, String>(2)?,
+                    "about": r.get::<_, Option<String>>(3)?,
+                    "allowed_dirs": serde_json::from_str::<Vec<String>>(&r.get::<_, String>(4)?)
+                        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(e)))?}))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Projects (workspaces) with how much is going on in each.
+    pub fn projects(&self) -> Result<Vec<Value>> {
+        let db = self.db();
+        let mut st = db.prepare(
+            "SELECT w.id,w.path,w.name,w.about,
+               (SELECT COUNT(*) FROM tasks t WHERE t.workspace_id=w.id AND t.status IN ('open','active','blocked')),
+               (SELECT COUNT(*) FROM sessions s WHERE s.workspace_id=w.id AND s.state='running'),
+               COALESCE(w.allowed_dirs,'[]'), COALESCE(w.remote_dirs,'{}')
+             FROM workspaces w
+             WHERE w.id NOT IN (SELECT workspace_id FROM agents WHERE builtin='assistant' AND workspace_id IS NOT NULL)
+             ORDER BY w.created_at DESC",
+        )?;
+        let rows = st
+            .query_map([], |r| {
+                Ok(json!({"id": r.get::<_, i64>(0)?, "path": r.get::<_, String>(1)?, "name": r.get::<_, String>(2)?,
+                    "about": r.get::<_, Option<String>>(3)?, "missions_open": r.get::<_, i64>(4)?, "working": r.get::<_, i64>(5)?,
+                    "allowed_dirs": serde_json::from_str::<Vec<String>>(&r.get::<_, String>(6)?)
+                        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(e)))?,
+                    "remote_dirs": serde_json::from_str::<std::collections::BTreeMap<String, String>>(&r.get::<_, String>(7)?)
+                        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(7, rusqlite::types::Type::Text, Box::new(e)))?}))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn workspace_remote_dir(&self, workspace_id: i64, runtime: &str) -> Result<Option<String>> {
+        let raw: String = self
+            .db()
+            .query_row("SELECT COALESCE(remote_dirs,'{}') FROM workspaces WHERE id=?1", [workspace_id], |r| r.get(0))
+            .optional()?
+            .unwrap_or_else(|| "{}".into());
+        let map: std::collections::BTreeMap<String, String> = serde_json::from_str(&raw).unwrap_or_default();
+        Ok(map.get(runtime).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()))
+    }
+
+    /// Create a project for a folder, or rename or describe it, with optional per-runtime remote workdirs.
+    pub fn upsert_project_with_remote(
+        &self,
+        path: &str,
+        name: Option<&str>,
+        about: Option<&str>,
+        allowed_dirs: Option<&Value>,
+        remote_dirs: Option<&Value>,
+    ) -> Result<Value> {
+        let folder = Self::canonical_folder(path)?;
+        let dirs = allowed_dirs.map(|value| {
+            let dirs: Vec<String> = serde_json::from_value(value.clone())
+                .map_err(|_| bad("allowed_dirs must be a list of directory paths"))?;
+            canonical_dirs(&dirs)
+        }).transpose()?;
+        let remotes = remote_dirs.map(|value| -> Result<std::collections::BTreeMap<String, String>> {
+            let map: std::collections::BTreeMap<String, String> = serde_json::from_value(value.clone())
+                .map_err(|_| bad("remote_dirs must be an object mapping runtime names to remote directory paths"))?;
+            let mut clean = std::collections::BTreeMap::new();
+            for (k, v) in map {
+                check_tool(&k)?;
+                let v = v.trim();
+                if v.contains('\0') || v.len() > 1024 {
+                    return Err(bad("Invalid remote directory path"));
+                }
+                if !v.is_empty() {
+                    clean.insert(k, v.to_owned());
+                }
+            }
+            Ok(clean)
+        }).transpose()?;
+        self.tx(|c| {
+            let id = Self::workspace_id_in(c, &folder)?;
+            if let Some(dirs) = &dirs {
+                Self::set_workspace_allowed_dirs_in(c,id,dirs,"operator")?;
+            }
+            if let Some(remotes) = &remotes {
+                c.execute("UPDATE workspaces SET remote_dirs=?2 WHERE id=?1", params![id, serde_json::to_string(remotes)?])?;
+            }
+            if let Some(n) = name.map(str::trim).filter(|n| !n.is_empty()) {
+                c.execute("UPDATE workspaces SET name=?2 WHERE id=?1", params![id, clip(n, 120)])?;
+            }
+            if let Some(a) = about {
+                c.execute("UPDATE workspaces SET about=?2 WHERE id=?1", params![id, clip(a.trim(), 2000)])?;
+            }
+            Self::audit_in(c, "operator", "project.update", &folder, name.unwrap_or(""))?;
+            Ok(())
+        })?;
+        self.notify();
+        self.projects()?
+            .into_iter()
+            .find(|p| p["path"].as_str() == Some(folder.as_str()))
+            .ok_or_else(|| not_found(format!("No project for {folder}")))
+    }
+
+    // ---- events & audit --------------------------------------------------
+
+    /// Store one AG-UI event for a session and broadcast it.
+    pub fn add_event(&self, session: Option<&str>, run: Option<i64>, mut event: Value) -> Result<Value> {
+        let at = now_ms();
+        let kind = event
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("CUSTOM")
+            .to_owned();
+        let id = {
+            let db = self.db();
+            db.execute(
+                "INSERT INTO events(at,session_id,run_id,type,data) VALUES(?1,?2,?3,?4,?5)",
+                params![at, session, run, kind, event.to_string()],
+            )?;
+            let id = db.last_insert_rowid();
+            if id % 200 == 0 {
+                if let Some(s) = session {
+                    db.execute(
+                        "DELETE FROM events WHERE session_id=?1 AND id <= (SELECT id FROM events WHERE session_id=?1 ORDER BY id DESC LIMIT 1 OFFSET ?2)",
+                        params![s, EVENTS_PER_SESSION],
+                    )?;
+                }
+            }
+            id
+        };
+        if let Some(o) = event.as_object_mut() {
+            o.insert("id".into(), json!(id));
+            o.insert("at".into(), json!(rfc3339(at)));
+            o.insert("timestamp".into(), json!(at));
+            o.insert("session_id".into(), json!(session));
+            o.insert("run_id".into(), json!(run));
+        }
+        let _ = self.events.send(event.clone());
+        Ok(event)
+    }
+
+    pub fn session_events(&self, session: &str, after: i64, limit: i64) -> Result<Vec<Value>> {
+        let db = self.db();
+        // From the start: the newest `limit`. After a cursor (catching up): the next `limit`, so a
+        // reader that pages until it gets a short page misses nothing. Oldest first either way.
+        let sql = if after > 0 {
+            "SELECT id,at,run_id,data FROM events WHERE session_id=?1 AND id>?2 ORDER BY id LIMIT ?3"
+        } else {
+            "SELECT id,at,run_id,data FROM (SELECT * FROM events WHERE session_id=?1 AND id>?2 ORDER BY id DESC LIMIT ?3) ORDER BY id"
+        };
+        let mut st = db.prepare(sql)?;
+        let rows = st
+            .query_map(params![session, after, limit], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, at, run, data)| {
+                let mut v: Value = serde_json::from_str(&data).unwrap_or(json!({}));
+                if let Some(o) = v.as_object_mut() {
+                    o.insert("id".into(), json!(id));
+                    o.insert("at".into(), json!(rfc3339(at)));
+                    o.insert("timestamp".into(), json!(at));
+                    o.insert("session_id".into(), json!(session));
+                    o.insert("run_id".into(), json!(run));
+                }
+                v
+            })
+            .collect())
+    }
+
+    /// Append a coordination action to the hash-chained audit log.
+    pub(crate) fn audit_in(conn: &Connection, actor: &str, action: &str, subject: &str, detail: &str) -> Result<()> {
+        let prev: String = conn
+            .query_row("SELECT hash FROM audit ORDER BY id DESC LIMIT 1", [], |r| r.get(0))
+            .optional()?
+            .unwrap_or_else(|| "0".repeat(64));
+        let at = now_ms();
+        let detail = clip(detail, 2000);
+        let hash = chain_hash(&prev, at, [actor, action, subject, &detail]);
+        conn.execute(
+            "INSERT INTO audit(at,actor,action,subject,detail,prev_hash,hash) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![at, actor, action, subject, detail, prev, hash],
+        )?;
+        Ok(())
+    }
+
+    pub fn audit(&self, actor: &str, action: &str, subject: &str, detail: &str) -> Result<()> {
+        let db = self.db();
+        Self::audit_in(&db, actor, action, subject, detail)
+    }
+
+    /// Recompute the audit chain; `Ok(n)` entries verified or `Err(id)` of the first broken entry.
+    #[cfg(test)]
+    pub fn verify_audit(&self) -> Result<std::result::Result<i64, i64>> {
+        Self::verify_audit_in(&self.db())
+    }
+
+    pub(crate) fn verify_audit_in(db: &Connection) -> Result<std::result::Result<i64, i64>> {
+        let mut st = db.prepare(
+            "SELECT id,at,actor,action,subject,detail,prev_hash,hash FROM audit ORDER BY id",
+        )?;
+        let mut rows = st.query([])?;
+        let mut prev = "0".repeat(64);
+        let mut n = 0;
+        while let Some(r) = rows.next()? {
+            let id: i64 = r.get(0)?;
+            let at: i64 = r.get(1)?;
+            let parts: [String; 4] = [r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?];
+            let prev_hash: String = r.get(6)?;
+            let hash: String = r.get(7)?;
+            let calc = chain_hash(&prev, at, [&parts[0], &parts[1], &parts[2], &parts[3]]);
+            if prev_hash != prev || calc != hash {
+                return Ok(Err(id));
+            }
+            prev = hash;
+            n += 1;
+        }
+        Ok(Ok(n))
+    }
+
+    // ---- operator messages -----------------------------------------------
+
+    #[cfg(test)]
+    pub fn queue_operator_message(&self, session: &str, text: &str, resume: bool, prompt: impl Fn(&[String]) -> String) -> Result<()> {
+        self.tx(|c| Self::queue_operator_message_in(c, session, text, resume, prompt))?;
+        self.notify();
+        Ok(())
+    }
+
+    pub(crate) fn queue_operator_message_in(c: &Connection, session: &str, text: &str, resume: bool, prompt: impl Fn(&[String]) -> String) -> Result<()> {
+        Self::check_operator_continuation_in(c, session)?;
+        if Self::operator_queue_len_in(c, session)? >= 20 {
+            return Err(conflict("QUEUE_FULL", "This conversation already has 20 queued messages"));
+        }
+        if !text.trim().is_empty() {
+            Self::acknowledge_assistant_watch_in(c, session)?;
+        }
+        let holds = Self::capture_holds_in(c, session)?;
+        let source = Self::insert_operator_input_in(c, session, text, Some(Default::default()))?;
+        // Only free-form operator messages get queue controls; answer/approval
+        // deliveries use the same inbox and can also acquire accepted holds.
+        c.execute("UPDATE operator_messages SET queue_id=?2,message_ack=?3 WHERE id=?1",
+            params![source,new_uuid(),serde_json::to_string(&holds)?])?;
+        if holds.has_revisions() {
+            Self::accept_operator_holds_in(c, session, &sessions::HoldSnapshot::from_message(source))?;
+        }
+        if resume {
+            Self::inbox_to_pending_in(c, session, &prompt)?;
+            c.execute("UPDATE sessions SET state='idle',waiting=NULL,
+                activity=CASE WHEN state='stopped' AND COALESCE(activity,'') IN ('','Stopped by the operator')
+                    THEN 'Queued operator message' ELSE activity END WHERE id=?1", [session])?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn message_receipt(&self, key: &str, intent: &Value) -> Result<Option<(String, String)>> {
+        let saved = self.db().query_row(
+            "SELECT intent,authority,session_id,delivery FROM message_receipts WHERE request_id=?1", [key],
+            |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get(2)?, r.get(3)?))).optional()?;
+        let Some((saved, authority, session, delivery)) = saved else { return Ok(None) };
+        if serde_json::from_str::<Value>(&saved)? != *intent || serde_json::from_str::<Value>(&authority)? != Self::message_authority() {
+            return Err(conflict("MESSAGE_ID_CONFLICT", "This request ID belongs to another message"));
+        }
+        Ok(Some((session, delivery)))
+    }
+
+    pub(crate) fn record_message_receipt_in(c: &Connection, key: &str, intent: &Value, session: &str, delivery: &str) -> Result<()> {
+        c.execute("INSERT INTO message_receipts(request_id,intent,session_id,delivery,assignment,authority) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![key,intent.to_string(),session,delivery,serde_json::to_string(&Self::input_context_in(c,session)?)?,Self::message_authority().to_string()])?;
+        Ok(())
+    }
+
+    fn insert_operator_input_in(c: &Connection, session: &str, text: &str, holds: Option<sessions::HoldSnapshot>) -> Result<i64> {
+        let order = Self::next_operator_order_in(c, session)?;
+        c.execute(
+            "INSERT INTO operator_messages(session_id,text,created_at,accepted_holds,operator_order,context) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![session, text, now_ms(), holds.map(|h| serde_json::to_string(&h)).transpose()?, order,
+                serde_json::to_string(&Self::input_context_in(c, session)?)?],
+        )?;
+        let source = c.last_insert_rowid();
+        Self::stamp_deferred_input_in(c,"operator",source,&format!("session:{session}"))?;
+        Ok(source)
+    }
+
+    fn take_operator_parts_in(c: &Connection, session: &str, via: &str) -> Result<Vec<OperatorInput>> {
+        Self::take_operator_parts_for_context_in(c, session, via, &Self::input_context_in(c, session)?,None)
+    }
+
+    fn take_operator_parts_for_context_in(c: &Connection, session: &str, via: &str, context: &InputContext, run: Option<i64>) -> Result<Vec<OperatorInput>> {
+        // A task ID can stay the same across assignments. A bound native turn
+        // receives its recorded epoch, not the task's current epoch at poll time.
+        let receipt = run.map(|r| Self::receipt_mission_context_in(c, r)).transpose()?.flatten();
+        let context = receipt.as_ref().unwrap_or(context);
+        let mut st = c.prepare(
+            "SELECT id,text,accepted_holds,operator_order,context FROM operator_messages
+             WHERE session_id=?1 AND delivered_at IS NULL AND (context IS NULL OR context=?2) ORDER BY queue_priority DESC,id",
+        )?;
+        let rows = st
+            .query_map(params![session, serde_json::to_string(context)?],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<i64>>(3)?, r.get::<_, Option<String>>(4)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut allowed=vec![];
+        for row in rows {
+            let deliver=if via=="tool" {
+                Self::deferred_input_deliverable_in(c,"operator",row.0,run)?
+            } else {Self::materialize_deferred_input_in(c,"operator",row.0,session)?};
+            if deliver {allowed.push(row);}
+        }
+        let rows=allowed;
+        let now = now_ms();
+        for (id, _, _, _, _) in &rows {
+            c.execute(
+                "UPDATE operator_messages SET delivered_at=?1, delivered_via=?2 WHERE id=?3",
+                params![now, via, id],
+            )?;
+            if let Some(run)=run.filter(|_|via=="tool") {
+                Self::record_deferred_delivery_in(c,session,"operator",*id,run)?;
+            }
+        }
+        rows.into_iter().map(|(source, text, holds, order, context)| Ok(OperatorInput { source, text, order,
+            context:context.map(|s| serde_json::from_str(&s)).transpose()?,
+            holds:holds.map(|h| serde_json::from_str(&h)).transpose()? })).collect()
+    }
+
+    /// Move a session's undelivered operator messages into its queued prompt, in one transaction
+    /// (a crash can't leave them marked delivered but never queued). `false`: there were none.
+    pub fn inbox_to_pending(&self, session: &str, prompt: impl Fn(&[String]) -> String) -> Result<bool> {
+        let moved = self.tx(|c| Self::inbox_to_pending_in(c, session, &prompt))?;
+        if moved {
+            self.notify();
+        }
+        Ok(moved)
+    }
+
+    fn inbox_to_pending_in(c: &Connection, session: &str, prompt: &impl Fn(&[String]) -> String) -> Result<bool> {
+        let msgs = Self::take_operator_parts_in(c, session, "resume")?;
+        if msgs.is_empty() {
+            return Ok(false);
+        }
+        let accepted = msgs.iter().any(|input| input.holds.is_some());
+        for input in msgs {
+            Self::append_operator_input_in(c, session, &prompt(std::slice::from_ref(&input.text)), input)?;
+        }
+        Self::prioritize_operator_pending_in(c, session)?;
+        if accepted {
+            Self::reconcile_holds_in(c, session)?;
+        }
+        Ok(true)
+    }
+
+    #[cfg(test)]
+    pub fn has_operator_messages(&self, session: &str) -> Result<bool> {
+        Ok(self.db().query_row(
+            "SELECT EXISTS(SELECT 1 FROM operator_messages WHERE session_id=?1 AND delivered_at IS NULL)",
+            [session],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Launched sessions between runs (not stopped) with operator messages still undelivered.
+    pub fn sessions_with_inbox(&self) -> Result<Vec<String>> {
+        let db = self.db();
+        let mut st = db.prepare(
+            "SELECT DISTINCT m.session_id FROM operator_messages m JOIN sessions s ON s.id=m.session_id
+             WHERE m.delivered_at IS NULL AND s.origin='launched' AND s.state IN ('idle','needs_you')",
+        )?;
+        let rows = st
+            .query_map([], |r| r.get(0))?
+            .collect::<std::result::Result<Vec<String>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Record a wired session's secret, only while the wiring exists (`krino wire --remove` may
+    /// have run since the caller was authenticated).
+    pub fn register_wired(&self, session: &str, secret_hash: &str) -> Result<()> {
+        let n = self.db().execute(
+            "INSERT OR REPLACE INTO meta(key,value) SELECT ?1, ?2 WHERE EXISTS(SELECT 1 FROM meta WHERE key='wire_token')",
+            params![format!("wired:{session}"), secret_hash],
+        )?;
+        if n == 0 {
+            return Err(Error::new(401, "UNWIRED", "Krino was unwired; run `krino wire` again"));
+        }
+        Ok(())
+    }
+}
+
+fn chain_hash(prev: &str, at: i64, parts: [&str; 4]) -> String {
+    let mut h = Sha256::new();
+    h.update(prev.as_bytes());
+    h.update(at.to_string().as_bytes());
+    for part in parts {
+        h.update([0u8]);
+        h.update(part.as_bytes());
+    }
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+pub(crate) fn test_store() -> (Db, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("state")).unwrap();
+    (store, dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_tier_is_rejected_on_save() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant")).unwrap();
+        let workspace = dir.path().display().to_string();
+        let task = |model| NewTask {
+            title:"Review".into(), priority:"p2".into(), workspace:workspace.clone(),
+            model, created_by:"operator".into(), ..Default::default()
+        };
+        let existing = s.create_tasks(vec![task(None)]).unwrap().remove(0);
+        let invalid = json!({"model":"tier:fasst"});
+        let workflow = json!({"name":"Review","definition":{"steps":[{"key":"review","kind":"mission",
+            "agent":"coder","title":"Review","brief":"Inspect","done_when":"Reported","model":"tier:fasst"}]}});
+        let routine = json!({"name":"Review","workspace":workspace,"agent":"coder",
+            "mission":{"title":"Review","brief":"Inspect","done_when":"Reported","model":"tier:fasst"},
+            "repeat":{"kind":"interval","every_minutes":5}});
+        for (path, err) in [
+            ("mission create", s.create_tasks(vec![task(Some("tier:fasst".into()))]).err()),
+            ("mission edit", s.edit_task(existing.id,&invalid,"operator").err()),
+            ("agent", s.update_agent("coder",&invalid,"operator").err()),
+            ("workflow", s.create_workflow(&workflow,1).err()),
+            ("routine", s.create_routine(&routine,1,&crate::clock::local::OsLocalZone).err()),
+        ] {
+            let err = err.unwrap_or_else(|| panic!("{path} accepted an unknown tier"));
+            assert_eq!((err.status, err.message.as_str()),
+                (400, "Unknown model tier \"fasst\". Use fast, workhorse or frontier."), "{path}");
+        }
+    }
+
+    #[test]
+    fn routine_tier_is_snapshot_on_materialization() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant")).unwrap();
+        let zone = crate::clock::local::OsLocalZone;
+        let routine = s.create_routine(&json!({"name":"Review","agent":"coder","workspace":dir.path(),
+            "mission":{"title":"Review","brief":"Inspect","done_when":"Reported"},
+            "repeat":{"kind":"interval","every_minutes":5}}),1,&zone).unwrap();
+        let patch = |model| json!({"mission":{"model":model}});
+        let rejected = s.patch_routine(&routine.id,1,&patch("tier:fasst"),2,&zone).unwrap_err();
+        assert_eq!(rejected.message,"Unknown model tier \"fasst\". Use fast, workhorse or frontier.");
+        let edited = s.patch_routine(&routine.id,1,&patch("tier:fast"),2,&zone).unwrap();
+        let run = s.run_routine_now(&routine.id,edited.revision,"review",3).unwrap();
+        assert_eq!(s.task(run.task_id).unwrap().model.as_deref(),Some("tier:fast"));
+    }
+
+    #[test]
+    fn blank_spec_uses_agent_but_unmapped_agent_tier_preempts_default() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant")).unwrap();
+        let agent = s.update_agent("coder",&json!({"model":"tier:fast"}),"operator").unwrap();
+        let settings = Settings { default_model:Some("house".into()), ..Settings::default() };
+        let err = resolve_model(Some("  "), Some(&agent), &settings).unwrap_err();
+        assert_eq!((err.status, err.code.as_str(), err.message.as_str()),(409,"TIER_NOT_SET_UP",
+            "Fast isn't set up. Set it in Settings → Models, or pick another model."));
+        assert_eq!(resolve_model(Some(" literal "),Some(&agent),&settings).unwrap().as_deref(),Some("literal"));
+        assert_eq!(resolve_model(None,None,&Settings::default()).unwrap(),None);
+    }
+
+    #[test]
+    fn blank_operator_displays_as_the_operator() {
+        let settings = Settings {
+            operator: " \t".into(),
+            ..Settings::default()
+        };
+        assert_eq!(settings.operator_display(), "the operator");
+    }
+
+    #[test]
+    fn personal_names_use_unicode_caseless_keys() {
+        assert!(personal_names_match("Straße", "STRASSE"));
+        assert!(personal_names_match("  Straße  ", "strasse"));
+        assert!(personal_names_match("Long s: \u{017f}", "Long s: S"));
+        assert!(personal_names_match("ﬀ", "FF"));
+        assert!(personal_names_match("ＦＦ", "ff"));
+        assert!(personal_names_match("Ÿ", "ÿ"));
+        assert!(personal_names_match("Å", "å"));
+        assert!(personal_names_match("İ", "i\u{0307}"));
+        assert!(personal_names_match("Čora", "C\u{030c}ora"));
+        assert!(personal_names_match("¨Ada", "Ada"));
+        assert!(personal_names_match("Φ", "ϕ"));
+        assert!(personal_names_match("ᲀ", "В"));
+        assert!(personal_names_match("ᲆ", "ъ"));
+        assert!(personal_names_match("ᲇ", "ѣ"));
+        assert!(personal_names_match("ᲈ", "ꙋ"));
+        assert!(!personal_names_match("ᲆ", "ь"));
+        assert!(!personal_names_match("ᲇ", "ч"));
+        assert!(!personal_names_match("ᲈ", "з"));
+        assert!(personal_names_match("\u{feff}Ada", "Ada"));
+        assert!(personal_names_match("Ada\u{feff}", "Ada"));
+        assert!(!personal_names_match("A\u{feff}da", "Ada"));
+        assert!(!personal_names_match("क", "का"));
+        assert!(personal_names_match("Β", "ϐ"));
+        assert!(personal_names_match("Β", "β"));
+        assert!(personal_names_match("Θ", "ϑ"));
+        assert!(personal_names_match("Θ", "θ"));
+        assert!(personal_names_match("Σ", "ς"));
+        assert!(personal_names_match("Σ", "σ"));
+        assert!(personal_names_match("Σ", "ϲ"));
+        assert!(personal_names_match("Ϲ", "ϲ"));
+        assert!(personal_names_match("Ϲ", "Σ"));
+        assert!(!personal_names_match("Β", "B"));
+        assert!(!personal_names_match("Θ", "T"));
+        assert!(!personal_names_match("Σ", "S"));
+        assert!(!personal_names_match("Ϲ", "S"));
+        assert!(personal_names_match("Æ", "ae"));
+        assert!(personal_names_match("Café", "CAFE"));
+        assert!(personal_names_match("ｆｆ", "FF"));
+        assert!(!personal_names_match("Ada", "Bob"));
+    }
+
+    #[test]
+    fn personal_names_default_and_validate() {
+        assert!(personal_name("\r\n",true).is_err());
+        assert_eq!(personal_name("\u{feff}Ada", false).unwrap(), "Ada");
+        assert_eq!(personal_name("Ada\u{feff}", false).unwrap(), "Ada");
+        assert_eq!(personal_name("A\u{feff}da", false).unwrap(), "A\u{feff}da");
+        assert!(personal_name("\u{feff}", false).is_err());
+        let forty = "A".repeat(40);
+        assert_eq!(personal_name(&format!("{forty}\u{feff}"), false).unwrap(), forty);
+        assert!(personal_name(&format!("{}\u{feff}A", "A".repeat(39)), false).is_err());
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant")).unwrap();
+        let defaults = serde_json::to_value(Settings::default()).unwrap();
+        assert_eq!(defaults["product_name"], "Krino");
+        assert_eq!(defaults["home_name"], "Home");
+        assert_eq!(defaults["assistant_name"], "Assistant");
+        assert_eq!(defaults["accent"], "#5b5bd6");
+        assert_eq!(Settings::default().names(), Names {
+            product: "Krino".into(),
+            operator: Settings::default().operator_display(),
+            assistant: "Assistant".into(),
+        });
+
+        for (field, value) in [
+            ("product_name", "x".repeat(41)),
+            ("home_name", "First\nSecond".into()),
+            ("assistant_name", "Has\u{7}Control".into()),
+            ("operator", "First\u{2028}Second".into()),
+        ] {
+            let err = s.update_settings(&json!({(field): value})).unwrap_err();
+            assert_eq!(err.message, "Names must be 1–40 characters on one line", "{field}");
+        }
+        for field in ["product_name", "home_name", "assistant_name"] {
+            let err = s.update_settings(&json!({(field): " \t "})).unwrap_err();
+            assert_eq!(err.message, "Names must be 1–40 characters on one line", "{field}");
+        }
+        let err = s.update_settings(&json!({"assistant_name":"  cODER "})).unwrap_err();
+        assert_eq!(err.message, "The assistant can't share a name with agent Coder");
+        let err = s.update_settings(&json!({"accent":"#123456"})).unwrap_err();
+        assert_eq!(err.message, "Pick one of the offered accent colors");
+
+        let quoted = s.update_settings(&json!({
+            "product_name":"Say \"hi\"",
+            "operator":"Sam \"Ace\"",
+            "assistant_name":"Friday \"Guide\"",
+        })).unwrap();
+        assert_eq!(quoted.product_name, "Say \"hi\"");
+        assert_eq!(quoted.operator, "Sam \"Ace\"");
+        assert_eq!(quoted.assistant_name, "Friday \"Guide\"");
+
+        let updated = s.update_settings(&json!({
+            "product_name":"  My Krino  ",
+            "home_name":"  Projects  ",
+            "assistant_name":"  Guide  ",
+            "operator":"  Ada  ",
+            "accent":"#7c3aed",
+        })).unwrap();
+        let updated = serde_json::to_value(updated).unwrap();
+        assert_eq!([
+            updated["operator"].as_str().unwrap(),
+            updated["product_name"].as_str().unwrap(),
+            updated["home_name"].as_str().unwrap(),
+            updated["assistant_name"].as_str().unwrap(),
+            updated["accent"].as_str().unwrap(),
+        ], ["Ada","My Krino","Projects","Guide","#7c3aed"]);
+        // Match the values actually submitted through Settings in dom_studio.
+        for name in ["𐐷".to_owned(), format!("{}a\u{200d}b", "𐐷".repeat(37))] {
+            s.update_settings(&json!({"home_name":format!("  {name} ")})).unwrap();
+            assert_eq!(s.settings().unwrap().home_name, name);
+            for invalid in ["𐐷".repeat(41), "bell\u{7}".into()] {
+                assert!(s.update_settings(&json!({"home_name":invalid})).is_err());
+                assert_eq!(s.settings().unwrap().home_name, name);
+            }
+        }
+        let blank = s.update_settings(&json!({"operator":"   "})).unwrap();
+        assert_eq!(blank.operator_display(), "the operator");
+    }
+
+    #[test]
+    fn old_settings_json_loads_with_name_defaults() {
+        let (s, _dir) = test_store();
+        s.set_meta("settings", &json!({"max_agents":2,"operator":"Ada"}).to_string()).unwrap();
+        let loaded = serde_json::to_value(s.settings().unwrap()).unwrap();
+        assert_eq!(loaded["max_agents"], 2);
+        assert_eq!(loaded["operator"], "Ada");
+        assert_eq!(loaded["product_name"], "Krino");
+        assert_eq!(loaded["home_name"], "Home");
+        assert_eq!(loaded["assistant_name"], "Assistant");
+        assert_eq!(loaded["accent"], "#5b5bd6");
+    }
+
+    #[test]
+    fn assistant_case_only_display_change_is_saved() {
+        let (s, _dir) = test_store();
+        s.set_meta("settings", &json!({"assistant_name":"Assistant"}).to_string()).unwrap();
+
+        let updated = s.update_settings(&json!({"assistant_name":"ASSISTANT"})).unwrap();
+        assert_eq!(updated.assistant_name, "ASSISTANT");
+        assert_eq!(s.settings().unwrap().assistant_name, "ASSISTANT");
+    }
+
+    #[test]
+    fn databases_from_earlier_builds_are_migrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("state");
+        std::fs::create_dir_all(&root).unwrap();
+        let old_schema = SCHEMA.replace(", completed_at INTEGER, isolation TEXT);", ", completed_at INTEGER);");
+        assert!(!old_schema.contains("isolation"), "the test must start from a schema without the column");
+        let old = Connection::open(root.join("krino.db")).unwrap();
+        old.execute_batch(&old_schema).unwrap();
+        old.execute(
+            "INSERT INTO workspaces(path,name,created_at) VALUES(?1,'x',0)",
+            [dir.path().to_string_lossy().to_string()],
+        )
+        .unwrap();
+        old.execute("INSERT INTO tasks(workspace_id,title,created_by,created_at,updated_at) VALUES(1,'old','operator',0,0)", []).unwrap();
+        drop(old);
+        let s = Store::open(&root).unwrap();
+        assert_eq!(s.tasks().unwrap()[0].title, "old");
+        assert!(s.desk().is_ok());
+        drop(s);
+        assert!(Store::open(&root).is_ok(), "migration is idempotent");
+    }
+
+    #[test]
+    fn audit_chain_verifies() {
+        let (s, _d) = test_store();
+        s.audit("operator", "task.create", "T-1", "hello").unwrap();
+        s.audit("S-1", "task.claim", "T-1", "").unwrap();
+        assert_eq!(s.verify_audit().unwrap(), Ok(2));
+        s.db()
+            .execute("UPDATE audit SET detail='tampered' WHERE id=1", [])
+            .unwrap();
+        assert_eq!(s.verify_audit().unwrap(), Err(1));
+    }
+
+    #[test]
+    fn catching_up_pages_forward_from_the_cursor() {
+        let (s, _d) = test_store();
+        let ids: Vec<i64> = (0..5)
+            .map(|i| s.add_event(Some("S1"), None, json!({"type": "CUSTOM", "name": format!("e{i}")})).unwrap()["id"].as_i64().unwrap())
+            .collect();
+        let page = |after, limit| -> Vec<i64> { s.session_events("S1", after, limit).unwrap().iter().map(|e| e["id"].as_i64().unwrap()).collect() };
+        assert_eq!(page(0, 2), ids[3..].to_vec(), "from the start: the newest");
+        assert_eq!(page(ids[0], 2), ids[1..3].to_vec(), "after a cursor: the next ones, none skipped");
+    }
+    #[test]
+    fn settings_merge_and_validate() {
+        let (s, _d) = test_store();
+        let v = s
+            .update_settings(&json!({"max_agents": 5, "unknown": 1}))
+            .unwrap();
+        assert_eq!(v.max_agents, 5);
+        assert!(s.update_settings(&json!({"max_agents": 0})).is_err());
+        assert!(s
+            .update_settings(&json!({"default_permissions": "yolo"}))
+            .is_err());
+    }
+}

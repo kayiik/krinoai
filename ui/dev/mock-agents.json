@@ -1,0 +1,206 @@
+{
+  "_note": "Only used by ?mock=1: the preview part of GET /api/agents/:id. The agent, add-ons, missions and conversations come from mock-desk.json.",
+  "previews": {
+    "coder": {
+      "skills": [
+        "kit-address-review",
+        "kit-backlog",
+        "kit-deep-dive",
+        "kit-do",
+        "kit-document",
+        "kit-loop",
+        "kit-pr-patrol",
+        "kit-review-pr",
+        "kit-ship-pr",
+        "kit-spec",
+        "kit-triage",
+        "brainstorming",
+        "diagnosing-superpowers",
+        "dispatching-parallel-agents",
+        "executing-plans",
+        "finishing-a-development-branch",
+        "receiving-code-review",
+        "requesting-code-review",
+        "subagent-driven-development",
+        "systematic-debugging",
+        "test-driven-development",
+        "using-git-worktrees",
+        "using-superpowers",
+        "verification-before-completion",
+        "writing-plans",
+        "writing-skills"
+      ],
+      "agents": [
+        "kit-architecture-review",
+        "kit-change-summary",
+        "kit-code-taste",
+        "kit-deep-read",
+        "kit-devils-advocate",
+        "kit-policy-review",
+        "kit-test-review",
+        "code-reviewer"
+      ],
+      "mcp_servers": [],
+      "policies": [
+        "Pushing needs your approval: git push is denied unless you allow publishing for that run",
+        "Missions can run in their own git worktree and branch",
+        "Publishing includes pushing branches and opening or updating pull requests"
+      ],
+      "flags": [
+        "--allow-all-tools",
+        "--allow-all-urls",
+        "--deny-tool",
+        "shell(git push)",
+        "--deny-tool",
+        "shell(rm -rf)",
+        "--deny-tool",
+        "shell(az group delete)",
+        "--model",
+        "claude-sonnet-4.5",
+        "--plugin-dir",
+        "C:\\Users\\me\\AppData\\Local\\Krino\\profiles\\coder",
+        "--agent",
+        "krino-coder:coder",
+        "--plugin-dir",
+        "C:\\Users\\me\\AppData\\Local\\Krino\\addons\\superpowers\\7.0.2",
+        "--disable-mcp-server",
+        "playwright"
+      ],
+      "loaded_by_agency": [
+        "delivery-kit"
+      ],
+      "conflicts": [
+        "Agency also loads its own superpowers; runs get both"
+      ],
+      "profile": "C:\\Users\\me\\AppData\\Local\\Krino\\profiles\\coder"
+    },
+    "writer": {
+      "skills": [
+        "one-pager",
+        "plain-english",
+        "release-notes"
+      ],
+      "agents": [],
+      "mcp_servers": [],
+      "policies": [],
+      "flags": [
+        "--allow-all-tools",
+        "--allow-all-urls",
+        "--deny-tool",
+        "shell(rm -rf)",
+        "--deny-tool",
+        "shell(az group delete)",
+        "--model",
+        "gpt-5.1",
+        "--plugin-dir",
+        "C:\\Users\\me\\AppData\\Local\\Krino\\profiles\\writer",
+        "--agent",
+        "krino-writer:writer"
+      ],
+      "loaded_by_agency": [],
+      "conflicts": [],
+      "profile": "C:\\Users\\me\\AppData\\Local\\Krino\\profiles\\writer"
+    },
+    "analyst": {
+      "skills": [],
+      "agents": [],
+      "mcp_servers": [
+        "analytics"
+      ],
+      "policies": [],
+      "flags": [
+        "--allow-all-tools",
+        "--allow-all-urls",
+        "--deny-tool",
+        "write",
+        "--deny-tool",
+        "shell(rm -rf)",
+        "--deny-tool",
+        "shell(az group delete)",
+        "--model",
+        "gpt-5-mini",
+        "--plugin-dir",
+        "C:\\Users\\me\\AppData\\Local\\Krino\\profiles\\analyst",
+        "--agent",
+        "krino-analyst:analyst"
+      ],
+      "loaded_by_agency": [],
+      "conflicts": [],
+      "profile": "C:\\Users\\me\\AppData\\Local\\Krino\\profiles\\analyst"
+    },
+    "assistant": {
+      "skills": [
+        "krino-operator"
+      ],
+      "agents": [],
+      "mcp_servers": [],
+      "policies": [],
+      "flags": [
+        "--allow-all-tools",
+        "--allow-all-urls",
+        "--deny-tool",
+        "shell(rm -rf)",
+        "--deny-tool",
+        "shell(az group delete)",
+        "--plugin-dir",
+        "C:\\Users\\me\\AppData\\Local\\Krino\\profiles\\assistant",
+        "--agent",
+        "krino-assistant:assistant"
+      ],
+      "loaded_by_agency": [],
+      "conflicts": [],
+      "profile": "C:\\Users\\me\\AppData\\Local\\Krino\\profiles\\assistant"
+    },
+    "reviewer": {
+      "skills": [
+        "kit-address-review",
+        "kit-backlog",
+        "kit-deep-dive",
+        "kit-do",
+        "kit-document",
+        "kit-loop",
+        "kit-pr-patrol",
+        "kit-review-pr",
+        "kit-ship-pr",
+        "kit-spec",
+        "kit-triage"
+      ],
+      "agents": [
+        "kit-architecture-review",
+        "kit-change-summary",
+        "kit-code-taste",
+        "kit-deep-read",
+        "kit-devils-advocate",
+        "kit-policy-review",
+        "kit-test-review"
+      ],
+      "mcp_servers": [],
+      "policies": [
+        "Pushing needs your approval: git push is denied unless you allow publishing for that run",
+        "Missions can run in their own git worktree and branch",
+        "Publishing includes pushing branches and opening or updating pull requests"
+      ],
+      "flags": [
+        "--allow-all-tools",
+        "--allow-all-urls",
+        "--deny-tool",
+        "shell(git push)",
+        "--deny-tool",
+        "write",
+        "--deny-tool",
+        "shell(rm -rf)",
+        "--deny-tool",
+        "shell(az group delete)",
+        "--plugin-dir",
+        "C:\\Users\\me\\AppData\\Local\\Krino\\profiles\\reviewer",
+        "--agent",
+        "krino-reviewer:reviewer",
+        "--plugin-dir",
+        "C:\\Users\\me\\AppData\\Local\\Krino\\addons\\delivery-kit\\0.163.1"
+      ],
+      "loaded_by_agency": [],
+      "conflicts": [],
+      "profile": "C:\\Users\\me\\AppData\\Local\\Krino\\profiles\\reviewer"
+    }
+  }
+}

@@ -1,0 +1,1612 @@
+//! Authenticated M4 controls; execution and fencing remain Store responsibilities.
+use super::automation::{body, revision};
+use super::*;
+use axum::Extension;
+
+pub(super) fn routes() -> Router<Shared> {
+    Router::new()
+        .route("/api/workflows", get(workflows).post(create_workflow))
+        .route(
+            "/api/workflows/{id}",
+            get(workflow).post(edit_workflow).delete(archive_workflow),
+        )
+        .route("/api/workflows/{id}/runs", post(start_workflow))
+        .route("/api/workflows/{id}/preview-step", post(preview_step))
+        .route("/api/workflow-runs", get(workflow_runs))
+        .route("/api/workflow-runs/{id}", get(workflow_run))
+        .route("/api/workflow-runs/{id}/gates/{step}", post(gate))
+        .route("/api/approvals", get(approvals))
+        .route("/api/approvals/{id}", get(approval_receipt))
+        .route("/api/approvals/{id}/decision", post(decide_approval))
+        .route("/api/approvals/{id}/revoke", post(revoke_approval))
+        .route("/api/watches", get(watches).post(create_watch))
+        .route("/api/watches/{id}", axum::routing::delete(delete_watch))
+        .route("/api/watches/budget/acknowledge", post(acknowledge_budget))
+}
+
+fn project_filter(query: &HashMap<String, String>) -> Result<Option<i64>> {
+    query
+        .get("project_id")
+        .map(|s| s.parse().map_err(|_| bad("project_id must be an integer")))
+        .transpose()
+}
+
+fn flag(query: &HashMap<String, String>, key: &str) -> bool {
+    query.get(key).is_some_and(|s| s == "1" || s == "true")
+}
+
+async fn workflows(
+    State(app): State<Shared>,
+    h: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
+    operator(&app, &h)?;
+    blocking(move || {
+        Ok(Json(
+            json!({"blueprints":app.store.workflow_blueprints()?,"workflows":app.store.workflows(flag(&q,"archived"))?
+        .iter().map(WorkflowRow::to_json).collect::<Vec<_>>()}),
+        ))
+    })
+    .await
+}
+
+async fn create_workflow(State(app): State<Shared>, h: HeaderMap, bytes: Bytes) -> ApiResult {
+    operator(&app, &h)?;
+    let input = body(&bytes, &["name", "description", "definition"])?;
+    blocking(move || {
+        Ok(Json(
+            json!({"workflow":app.store.create_workflow(&input,now_ms())?.to_json()}),
+        ))
+    })
+    .await
+}
+
+async fn workflow(State(app): State<Shared>, h: HeaderMap, Path(id): Path<String>) -> ApiResult {
+    operator(&app, &h)?;
+    blocking(move || {
+        Ok(Json(json!({"workflow":app.store.workflow(&id)?.to_json(),
+        "runs":app.store.workflow_runs(Some(&id),None,100)?})))
+    })
+    .await
+}
+
+async fn preview_step(State(app): State<Shared>, h: HeaderMap, Path(id): Path<String>, bytes: Bytes) -> ApiResult {
+    operator(&app, &h)?;
+    let input = body(&bytes,&["step_key","project_id"])?;
+    blocking(move || {
+        fn find<'a>(steps: &'a [WorkflowStep], key: &str) -> Option<&'a StepKind> {
+            steps.iter().find_map(|s| if s.key == key { Some(&s.kind) }
+                else if let StepKind::Parallel { steps } = &s.kind { find(steps,key) } else { None })
+        }
+        let workflow = app.store.workflow(&id)?;
+        let (definition,workflow_revision) = (workflow.definition,workflow.revision);
+        let step = find(&definition.steps,req_str(&input,"step_key")?).ok_or_else(|| not_found("No such workflow step"))?;
+        let StepKind::Mission { agent, stance, extra_addons, tool, model, permissions, isolation, .. } = step else {
+            return Err(bad("Only mission steps have agent profiles"));
+        };
+        let (profile,settings) = {
+            let c = app.store.db();
+            let base = Store::agent_in(&c,agent)?;
+            if base.archived { return Err(bad("Step agent is archived")); }
+            let mut composed = Store::composed_agent_in(&c,&base,stance.as_deref(),extra_addons)?;
+            // A definition has no execution project until selected. Never borrow the agent's home grants.
+            composed.workspace_id = None;
+            composed.project = None;
+            let mut profile = Store::profile_inputs_in(&c,&composed)?;
+            if let Some(project) = input.get("project_id") {
+                let project = project.as_i64().ok_or_else(|| bad("project_id must be an integer"))?;
+                let logical_path: String = c.query_row("SELECT path FROM workspaces WHERE id=?1",[project],|r|r.get(0))?;
+                // An isolated launch runs elsewhere, so an approved logical root still needs --add-dir.
+                if isolation.as_deref() != Some("worktree") || !composed.has_addon(ENGINEERING) {
+                    profile.agent.project = Some(logical_path);
+                }
+                profile.allowed_dirs = Store::effective_grants_in(&c,&new_uuid(),None,project,Some(&base.id),now_ms())?.allowed_dirs;
+            }
+            (profile,Store::settings_in(&c)?)
+        };
+        let mut preview = app.runner.composed_preview(profile,&settings,tool,model,permissions)?;
+        preview["sections"] = json!(["skills","agents","mcp_servers","allowed_dirs","policies","flags"]);
+        preview["workflow_revision"] = json!(workflow_revision);
+        preview["project_id"] = input.get("project_id").cloned().unwrap_or(Value::Null);
+        Ok(Json(json!({"preview":preview})))
+    }).await
+}
+
+async fn edit_workflow(
+    State(app): State<Shared>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    bytes: Bytes,
+) -> ApiResult {
+    operator(&app, &h)?;
+    let mut input = body(&bytes, &["revision", "name", "description", "definition"])?;
+    let revision = revision(&input)?;
+    input
+        .as_object_mut()
+        .expect("body is an object")
+        .remove("revision");
+    blocking(move || {
+        Ok(Json(
+            json!({"workflow":app.store.patch_workflow(&id,revision,&input,now_ms())?.to_json()}),
+        ))
+    })
+    .await
+}
+
+async fn archive_workflow(
+    State(app): State<Shared>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    bytes: Bytes,
+) -> ApiResult {
+    operator(&app, &h)?;
+    let input = body(&bytes, &["revision"])?;
+    let revision = revision(&input)?;
+    blocking(move || {
+        Ok(Json(json!({"archived":true,
+        "workflow":app.store.archive_workflow(&id,revision,now_ms())?.to_json()})))
+    })
+    .await
+}
+
+// Bind an assistant approval to the actual definition and inherited mission permissions,
+// then recheck under the materialization transaction to close edit/dispatch races.
+#[derive(Clone)]
+pub(super) struct WorkflowAuthority(Value);
+
+fn authority_in(
+    c: &rusqlite::Connection,
+    definition: &WorkflowDef,
+    revision: i64,
+) -> Result<Value> {
+    fn permissions(
+        c: &rusqlite::Connection,
+        steps: &[WorkflowStep],
+        out: &mut Vec<Value>,
+    ) -> Result<()> {
+        for step in steps {
+            match &step.kind {
+                StepKind::Mission {
+                    agent, permissions, ..
+                } => {
+                    let agent = Store::agent_in(c, agent)?;
+                    out.push(json!({"step":step.key,"agent":agent.id,
+                        "permissions":permissions.as_ref().unwrap_or(&agent.permissions)}));
+                }
+                StepKind::Parallel { steps } => permissions(c, steps, out)?,
+                StepKind::Gate { .. } | StepKind::Script { .. } => {}
+            }
+        }
+        Ok(())
+    }
+    let mut effective = vec![];
+    permissions(c, &definition.steps, &mut effective)?;
+    Ok(json!({"revision":revision,"definition":definition,"effective_permissions":effective}))
+}
+
+pub(super) fn assistant_authority(
+    app: &Shared,
+    method: &str,
+    path: &str,
+) -> Result<Option<WorkflowAuthority>> {
+    if method != "POST" {
+        return Ok(None);
+    }
+    let segments: Vec<_> = path.split('/').collect();
+    let (definition, revision) = match segments.as_slice() {
+        ["", "api", "workflows", id, "runs"] => {
+            let row = app.store.workflow(id)?;
+            (row.definition, row.revision)
+        }
+        ["", "api", "workflow-runs", id, "gates", _] => {
+            let run = app.store.workflow_run(id)?;
+            (
+                serde_json::from_value(run["definition"].clone())?,
+                run["definition_revision"]
+                    .as_i64()
+                    .ok_or_else(|| internal("Missing workflow revision"))?,
+            )
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(WorkflowAuthority(authority_in(
+        &app.store.db(),
+        &definition,
+        revision,
+    )?)))
+}
+
+impl WorkflowAuthority {
+    pub(super) fn target_context(&self) -> String {
+        format!("\nworkflow_authority={}", canonical_mutation_body(&self.0))
+    }
+
+    fn check(
+        &self,
+        c: &rusqlite::Connection,
+        definition: &WorkflowDef,
+        revision: i64,
+    ) -> Result<()> {
+        if self.0 != authority_in(c, definition, revision)? {
+            return Err(conflict("APPROVAL_CONTEXT_CHANGED","Workflow definition or effective permissions changed; retry for the current context"));
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn mutation_operation(app: &Shared, method: &str, path: &str, body: &Value) -> Result<serde_json::Map<String,Value>> {
+    let mut display = serde_json::Map::new();
+    if method!="POST" { return Ok(display); }
+    let segments: Vec<_> = path.split('/').collect();
+    match segments.as_slice() {
+        ["","api","workflow-runs",run,"gates",key] => {
+            let mut input = body.clone();
+            if let Some(input) = input.as_object_mut() { input.remove("decision_id"); }
+            let action: GateAction = serde_json::from_value(input).map_err(|_|bad("Invalid gate decision"))?;
+            let definition: WorkflowDef = serde_json::from_value(app.store.workflow_run(run)?["definition"].clone())?;
+            fn find<'a>(steps: &'a [WorkflowStep], key: &str) -> Option<&'a WorkflowStep> {
+                steps.iter().find_map(|step| {
+                    if step.key==key { Some(step) }
+                    else if let StepKind::Parallel{steps}=&step.kind { find(steps,key) }
+                    else { None }
+                })
+            }
+            let step = find(&definition.steps,key).ok_or_else(||bad("Unknown gate step"))?;
+            let StepKind::Gate{send_back_targets,..} = &step.kind else { return Err(bad("The step is not a gate")); };
+            let name = match action {
+                GateAction::Approve{route,note: _} => {
+                    if let Some(route) = route { display.insert("route".into(),json!(route)); }
+                    "approve"
+                }
+                GateAction::Stop{..} => "stop",
+                GateAction::SendBack{target_step,override_attempt_limit,..} => {
+                    if !send_back_targets.contains(&target_step) { return Err(bad("Send-back target must be declared by this gate")); }
+                    if override_attempt_limit { return Err(bad("Only the operator can override a workflow's max_attempts")); }
+                    display.insert("target_step".into(),json!(target_step));
+                    "send_back"
+                }
+            };
+            display.insert("action".into(),json!(name));
+        }
+        ["","api","missions" | "tasks",_,"action"] => {
+            let action = req_str(body,"action")?;
+            if !matches!(action,"start" | "cancel" | "reopen" | "accept" | "follow_up" | "reassign" | "acknowledge_receipts") {
+                return Err(bad("Unknown mission action"));
+            }
+            display.insert("action".into(),json!(action));
+        }
+        _ => {}
+    }
+    Ok(display)
+}
+
+async fn start_workflow(
+    State(app): State<Shared>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    authority: Option<Extension<WorkflowAuthority>>,
+    bytes: Bytes,
+) -> ApiResult {
+    operator(&app, &h)?;
+    let input = body(&bytes, &["workspace", "inputs", "request_id", "script_trust"])?;
+    let assistant = MUTATION_AUTHORITY.try_with(|_| ()).is_ok() || authority.is_some();
+    let workspace = req_str(&input, "workspace")?.to_owned();
+    let request_id = input["request_id"]
+        .as_str()
+        .ok_or_else(|| bad("request_id is required"))?
+        .to_owned();
+    blocking(move || {
+        let run = app.store.start_workflow_run_checked(
+            &id,
+            &workspace,
+            &input["inputs"],
+            &request_id,
+            now_ms(),
+            |c, row| {
+                if let Some(Extension(a)) = authority { a.check(c, &row.definition, row.revision)?; }
+                Ok(if assistant { None } else { input.get("script_trust").cloned() })
+            },
+        )?;
+        Ok(Json(json!({"run":app.store.workflow_run(&run.id)?})))
+    })
+    .await
+}
+
+async fn workflow_runs(
+    State(app): State<Shared>,
+    h: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
+    operator(&app, &h)?;
+    let project = project_filter(&q)?;
+    let limit = q
+        .get("limit")
+        .map(|s| {
+            s.parse::<usize>()
+                .ok()
+                .filter(|n| (1..=500).contains(n))
+                .ok_or_else(|| bad("limit must be an integer from 1 to 500"))
+        })
+        .transpose()?
+        .unwrap_or(100);
+    blocking(move || Ok(Json(json!({"workflow_runs":app.store.workflow_runs(q.get("workflow_id").map(String::as_str),project,limit)?})))).await
+}
+
+async fn workflow_run(
+    State(app): State<Shared>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult {
+    operator(&app, &h)?;
+    blocking(move || Ok(Json(json!({"run":app.store.workflow_run(&id)?})))).await
+}
+
+async fn gate(
+    State(app): State<Shared>,
+    h: HeaderMap,
+    Path((id, step)): Path<(String, String)>,
+    authority: Option<Extension<WorkflowAuthority>>,
+    bytes: Bytes,
+) -> ApiResult {
+    operator(&app, &h)?;
+    let mut input = body(&bytes, &["decision_id", "action", "target_step", "route", "note", "override_attempt_limit"])?;
+    let decision = req_str(&input, "decision_id")?.to_owned();
+    input
+        .as_object_mut()
+        .expect("body is an object")
+        .remove("decision_id");
+    let action: GateAction =
+        serde_json::from_value(input).map_err(|e| bad(format!("Invalid gate decision: {e}")))?;
+    let assistant = MUTATION_AUTHORITY.try_with(|_| ()).is_ok() || authority.is_some();
+    if assistant && matches!(action, GateAction::SendBack { override_attempt_limit: true, .. }) {
+        return Err(bad("Only the operator can override a workflow's max_attempts"));
+    }
+    blocking(move || {
+        let run = app.store.decide_workflow_gate_checked(
+            &id,
+            &step,
+            &decision,
+            action,
+            now_ms(),
+            |c, row| {
+                if assistant && row.definition.has_scripts() {
+                    return Err(bad("Only the operator can decide gates in a local script run"));
+                }
+                authority.map_or(Ok(()), |Extension(a)| {
+                    a.check(c, &row.definition, row.definition_revision)
+                })
+            },
+        )?;
+        Ok(Json(json!({"run":app.store.workflow_run(&run.id)?})))
+    })
+    .await
+}
+
+async fn approvals(State(app): State<Shared>, h: HeaderMap) -> ApiResult {
+    operator(&app, &h)?;
+    blocking(move || {
+        Ok(Json(
+            json!({"approvals":app.store.pending_approvals(now_ms())?
+        .iter().map(ApprovalRow::to_json).collect::<Vec<_>>()}),
+        ))
+    })
+    .await
+}
+
+async fn approval_receipt(State(app): State<Shared>, h: HeaderMap, Path(id): Path<String>) -> ApiResult {
+    operator(&app,&h)?;
+    blocking(move ||Ok(Json(json!({"approval":app.store.approval(&id)?.to_json()})))).await
+}
+
+async fn decide_approval(
+    State(app): State<Shared>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    bytes: Bytes,
+) -> ApiResult {
+    operator(&app, &h)?;
+    let input = body(&bytes, &["decision_id", "action", "duration", "note"])?;
+    let decision_id = req_str(&input, "decision_id")?.to_owned();
+    let action = req_str(&input, "action")?.to_owned();
+    if input.get("note").is_some_and(|v| !v.is_string()) {
+        return Err(bad("note must be a string"));
+    }
+    blocking(move || {
+        let decision = match action.as_str() {
+            "approve" => {
+                if input.get("note").is_some() { return Err(bad("note is only valid for deny")); }
+                let row = app.store.approval(&id)?;
+                let duration = match input.get("duration") {
+                    None => "single_run",
+                    Some(v) => v.as_str().ok_or_else(|| bad("duration must be a string"))?
+                };
+                let (expires_at,max_uses,add_to_project_dirs) = match duration {
+                    "single_run" => (row.expires_at,Some(1),false),
+                    "hour" => (Some(now_ms()+3_600_000),None,false),
+                    "mission" if row.task_id.is_some() => (None,None,false),
+                    "mission" => return Err(bad("mission duration requires a mission-scoped approval")),
+                    "project" => (None,None,true),
+                    _ => return Err(bad("duration must be single_run, hour, mission or project"))
+                };
+                ApprovalDecision::Approve { expires_at,max_uses,add_to_project_dirs }
+            }
+            "deny" => {
+                if input.get("duration").is_some() { return Err(bad("duration is only valid for approve")); }
+                ApprovalDecision::Deny { note:input["note"].as_str().unwrap_or("").to_owned() }
+            }
+            _ => return Err(bad("action must be approve or deny"))
+        };
+        Ok(Json(json!({"approval":app.store.decide_approval(&id,&decision_id,decision,now_ms())?.to_json()})))
+    }).await
+}
+
+async fn revoke_approval(
+    State(app): State<Shared>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    bytes: Bytes,
+) -> ApiResult {
+    operator(&app, &h)?;
+    let input = body(&bytes, &["decision_id"])?;
+    let decision = req_str(&input, "decision_id")?.to_owned();
+    blocking(move || Ok(Json(json!({"approval":app.store.decide_approval(&id,&decision,ApprovalDecision::Revoke,now_ms())?.to_json()})))).await
+}
+
+async fn watches(
+    State(app): State<Shared>,
+    h: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
+    operator(&app, &h)?;
+    blocking(move || {
+        Ok(Json(
+            json!({"watches":app.store.list_watches(flag(&q,"active"))?
+        .iter().map(WatchRow::to_json).collect::<Vec<_>>()}),
+        ))
+    })
+    .await
+}
+
+async fn create_watch(State(app): State<Shared>, h: HeaderMap, bytes: Bytes) -> ApiResult {
+    operator(&app, &h)?;
+    let input = body(&bytes, &["task_id", "triggers"])?;
+    let task = input["task_id"]
+        .as_i64()
+        .ok_or_else(|| bad("task_id must be an integer"))?;
+    let triggers = input
+        .get("triggers")
+        .map(|v| {
+            serde_json::from_value::<Vec<String>>(v.clone())
+                .map_err(|_| bad("triggers must be a list of strings"))
+        })
+        .transpose()?;
+    blocking(move || {
+        Ok(Json(
+            json!({"watch":app.store.create_watch(task,triggers,now_ms())?.to_json()}),
+        ))
+    })
+    .await
+}
+
+async fn delete_watch(
+    State(app): State<Shared>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult {
+    operator(&app, &h)?;
+    blocking(move || {
+        app.store.delete_watch(&id)?;
+        Ok(Json(json!({"deleted":true})))
+    })
+    .await
+}
+
+async fn acknowledge_budget(State(app): State<Shared>, h: HeaderMap, bytes: Bytes) -> ApiResult {
+    operator(&app, &h)?;
+    let input = body(&bytes, &["decision_id"])?;
+    let decision = req_str(&input, "decision_id")?.to_owned();
+    blocking(move || {
+        app.store.acknowledge_watch_budget(&decision, now_ms())?;
+        Ok(Json(json!({"ok":true})))
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::*;
+    use crate::{
+        app::{App, Tokens},
+        runner::Runner,
+    };
+    use tower::ServiceExt;
+
+    fn fixture() -> (Shared, tempfile::TempDir) {
+        let (store, dir) = crate::store::test_store();
+        store
+            .ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let tokens = Arc::new(Tokens::default());
+        let runner = Runner::new(store.clone(), tokens.clone(), 1);
+        (
+            Arc::new(App {
+                store,
+                runner,
+                tokens,
+                port: 1,
+                operator_token: "x".into(),
+                stream_tickets: Default::default(),
+                closing: tokio::sync::watch::channel(false).1,
+            }),
+            dir,
+        )
+    }
+
+    async fn request(
+        app: &Shared,
+        method: &str,
+        path: &str,
+        body: Value,
+        auth: bool,
+    ) -> (u16, Value) {
+        let mut req = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "127.0.0.1:1")
+            .header("content-type", "application/json");
+        if auth {
+            req = req.header("authorization", "Bearer x");
+        }
+        let response = router(app.clone())
+            .oneshot(req.body(axum::body::Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes)
+                .unwrap_or_else(|_| json!(String::from_utf8_lossy(&bytes))),
+        )
+    }
+
+    async fn ok(app: &Shared, method: &str, path: &str, body: Value) -> Value {
+        let (status, value) = request(app, method, path, body, true).await;
+        assert_eq!(status, 200, "{method} {path}: {value}");
+        value
+    }
+
+    fn definition() -> Value {
+        json!({"name":"Review","definition":{"steps":[
+            {"key":"prepare","kind":"gate","prompt":"Ready?","send_back_targets":[]},
+            {"key":"review","kind":"gate","prompt":"Accept?","depends_on":["prepare"],"send_back_targets":["prepare"]}
+        ]}})
+    }
+
+    #[test]
+    #[ignore = "owned subprocess fixture"]
+    fn local_operation_fixture() {
+        assert!(std::env::var_os("KRINO_OUTPUT_FILE").is_some());
+        assert_eq!(std::env::var_os("KRINO_OUTPUT_FILE"), std::env::var_os("KRINO_OUTPUT_FILE"));
+        assert!(std::env::var_os("KRINO_STEP_BRIEF_FILE").is_some());
+        assert_eq!(std::env::var_os("KRINO_STEP_BRIEF_FILE"), std::env::var_os("KRINO_STEP_BRIEF_FILE"));
+        let step_brief = std::fs::read_to_string(std::env::var_os("KRINO_STEP_BRIEF_FILE").unwrap()).unwrap();
+        assert!(step_brief.contains("When you finish, report one of these routes: review."));
+        assert!(std::env::var_os("CARGO_HOME").is_none());
+        match std::fs::read_to_string("mode").unwrap().as_str() {
+            "success" => {
+                std::fs::write(std::env::var_os("KRINO_OUTPUT_FILE").unwrap(),
+                    r#"{"summary":"inspection complete","route":"review","refs":[{"kind":"file","label":"fixture","value":"mode"}]}"#).unwrap();
+                print!("{}", "x".repeat(70000));
+            }
+            "failure" => { eprintln!("controlled rejection"); std::process::exit(7); }
+            "bad-output" => {
+                std::fs::write(std::env::var_os("KRINO_OUTPUT_FILE").unwrap(),
+                    r#"{"route":"valid","refs":[{"kind":"command","label":"x","value":"x"}]}"#).unwrap();
+            }
+            "brief" => {
+                assert_eq!(step_brief, std::fs::read_to_string("expected-brief").unwrap());
+                std::fs::write(std::env::var_os("KRINO_OUTPUT_FILE").unwrap(),
+                    r#"{"summary":"brief read","route":"review"}"#).unwrap();
+            }
+            "timeout" | "cancel" => {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--ignored","--exact","web::m4::tests::local_descendant_fixture"]).spawn().unwrap();
+                child.wait().unwrap();
+            }
+            _ => panic!("unknown fixture mode"),
+        }
+    }
+
+    #[test]
+    #[ignore = "owned subprocess fixture"]
+    fn local_descendant_fixture() {
+        assert!(std::env::var_os("KRINO_OUTPUT_FILE").is_some());
+        assert!(matches!(std::fs::read_to_string("mode").unwrap().as_str(),"timeout"|"cancel"));
+        std::fs::write("started", b"ready").unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        std::fs::write("survived", b"unexpected").unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn m5_script_lifecycle() {
+        let (app, dir) = fixture();
+        for mode in ["success", "failure", "bad-output", "timeout", "cancel"] {
+            std::fs::write(dir.path().join("mode"), mode).unwrap();
+            let step = json!({"kind":"script","key":"inspect","command":std::env::current_exe().unwrap(),
+                "args":["--exact","web::m4::tests::local_operation_fixture","--ignored","--nocapture"],
+                "routes":{"review":["review"]},"timeout_seconds":if mode=="timeout" {1} else {10}});
+            let mut definition = json!({"steps":[step, {"kind":"gate","key":"review","depends_on":["inspect"],
+                "prompt":"Review inspection","send_back_targets":[]}]});
+            if mode=="cancel" {
+                std::fs::remove_file(dir.path().join("started")).unwrap();
+                definition["steps"].as_array_mut().unwrap().push(
+                    json!({"kind":"gate","key":"control","prompt":"Continue?","send_back_targets":[]}));
+            }
+            let (author,spec) = (app.clone(),json!({"name":mode,"definition":definition}));
+            let (status,created) = tokio::task::spawn_blocking(move ||
+                operator_call(&author,"POST","/api/workflows",Some(&spec))).await.unwrap().unwrap();
+            assert_eq!(status,200,"{created}");
+            let wf = &created["workflow"];
+            let path = format!("/api/workflows/{}/runs",wf["id"].as_str().unwrap());
+            let mut start = json!({"request_id":mode,"workspace":dir.path(),"inputs":{}});
+            assert_ne!(request(&app,"POST",&path,start.clone(),true).await.0,200);
+            start["script_trust"] = json!({"revision":wf["revision"],"definition":wf["definition"],"workspace":dir.path()});
+            for (field, wrong) in [("revision",json!(2)),("definition",json!({"steps":[]})),("workspace",json!(dir.path().join("elsewhere")))] {
+                let mut stale = start.clone();
+                stale["script_trust"][field] = wrong;
+                assert_eq!(request(&app,"POST",&path,stale,true).await.1["error"]["code"],"SCRIPT_TRUST_REQUIRED");
+            }
+            let (a,p,b)=(app.clone(),path.clone(),start.clone());
+            assert_ne!(tokio::task::spawn_blocking(move || operator_call(&a,"POST",&p,Some(&b))).await.unwrap().unwrap().0,200);
+            let run = ok(&app,"POST",&path,start).await["run"]["id"].as_str().unwrap().to_owned();
+            if mode=="cancel" {
+                app.runner.tick().unwrap();
+                for _ in 0..60 {
+                    if dir.path().join("started").exists() { break; }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                assert!(dir.path().join("started").exists());
+                let detail = app.store.workflow_run(&run).unwrap();
+                let gate = detail["steps"].as_array().unwrap().iter().find(|s| s["step_key"]=="control").unwrap();
+                ok(&app,"POST",&format!("/api/workflow-runs/{run}/gates/control"),
+                    json!({"decision_id":gate["decision_id"],"action":"stop"})).await;
+            }
+            let mut detail = Value::Null;
+            for _ in 0..200 {
+                app.runner.tick().unwrap();
+                detail = app.store.workflow_run(&run).unwrap();
+                if detail["status"] != "running" && app.store.script_attempts(false).unwrap().is_empty() { break; }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+
+            let inspect = &detail["steps"].as_array().unwrap().iter().find(|s| s["step_key"]=="inspect").unwrap();
+            let receipt = &inspect["script_receipt"];
+            if mode=="success" {
+                assert_eq!(detail["status"],"gate");
+                assert_eq!(inspect["output_summary"],"inspection complete");
+                assert_eq!(receipt["stdout"].as_str().unwrap().len(),65536);
+                assert_eq!(receipt["output"]["refs"][0]["value"],"mode");
+                assert_eq!(receipt["output"]["route"],"review");
+            } else {
+                assert_eq!(detail["status"],if mode=="cancel" {"cancelled"} else {"failed"});
+                assert!(detail["steps"].as_array().unwrap().iter().all(|s| s["decision_id"].is_null()));
+                if mode=="failure" {
+                    assert_eq!(receipt["exit_code"],7);
+                    assert!(receipt["stderr"].as_str().unwrap().contains("controlled rejection"));
+                } else if mode=="bad-output" {
+                    assert_eq!(receipt["exit_code"],0);
+                    assert!(detail["error"].as_str().unwrap().contains("Invalid script output"));
+                } else {
+                    assert_eq!(receipt["timed_out"],mode=="timeout","mode {mode}: {receipt}");
+                    assert!(dir.path().join("started").exists());
+                    tokio::time::sleep(std::time::Duration::from_millis(2200)).await;
+                    assert!(!dir.path().join("survived").exists());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m5_script_rejects_traversal_and_invalid_timeouts() {
+        let (app,_dir) = fixture();
+        let blueprint = health_blueprint().unwrap();
+        for cwd in ["../other", "x\\..\\y", "/abs", "C:relative", "\\\\server\\share", ".",".. ", "a//b"] {
+            let mut spec = blueprint.clone();
+            spec["definition"]["steps"][0]["cwd_subdir"] = json!(cwd);
+            assert_eq!(app.store.create_workflow(&spec, 1).unwrap_err().status,400);
+        }
+
+        for timeout in [0,1801] {
+            let mut spec = blueprint.clone();
+            spec["definition"]["steps"][0]["timeout_seconds"] = json!(timeout);
+            assert_eq!(app.store.create_workflow(&spec, 1).unwrap_err().status,400);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn routed_script_reads_its_labels_and_ancestor_gate_decision() {
+        let (app, dir) = fixture();
+        app.store.update_settings(&json!({"operator":"Ada"})).unwrap();
+        std::fs::write(dir.path().join("mode"), "brief").unwrap();
+        let expected = concat!(
+            "When you finish, report one of these routes: review.\n\n",
+            "Operator decisions:\n",
+            "- Approved by Ada at gate g; route go; note: Use the compact script.\n",
+            "Treat these decisions as final. Do not ask the operator to confirm them again."
+        );
+        std::fs::write(dir.path().join("expected-brief"), expected).unwrap();
+        let script = json!({"kind":"script","key":"inspect","depends_on":["g"],
+            "command":std::env::current_exe().unwrap(),
+            "args":["--exact","web::m4::tests::local_operation_fixture","--ignored","--nocapture"],
+            "routes":{"review":["review"]},"timeout_seconds":10});
+        let definition = json!({"steps":[
+            {"kind":"gate","key":"g","prompt":"Choose","send_back_targets":[],
+                "routes":{"go":["inspect"]}},
+            script,
+            {"kind":"gate","key":"review","depends_on":["inspect"],"prompt":"Review","send_back_targets":[]}
+        ]});
+        let created = ok(&app,"POST","/api/workflows",
+            json!({"name":"Routed script brief","definition":definition})).await["workflow"].clone();
+        let start = json!({"request_id":"script-brief","workspace":dir.path(),"inputs":{},
+            "script_trust":{"revision":created["revision"],"definition":created["definition"],"workspace":dir.path()}});
+        let run = ok(&app,"POST",&format!("/api/workflows/{}/runs",created["id"].as_str().unwrap()),start).await;
+        let run_id = run["run"]["id"].as_str().unwrap();
+        let gate = run["run"]["steps"].as_array().unwrap().iter()
+            .find(|step| step["step_key"] == "g").unwrap();
+        ok(&app,"POST",&format!("/api/workflow-runs/{run_id}/gates/g"),
+            json!({"decision_id":gate["decision_id"],"action":"approve","route":"go",
+                "note":"Use the compact script."})).await;
+        let mut detail = Value::Null;
+        for _ in 0..200 {
+            app.runner.tick().unwrap();
+            detail = app.store.workflow_run(run_id).unwrap();
+            if detail["status"] != "running" && app.store.script_attempts(false).unwrap().is_empty() { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(detail["status"], "gate", "{detail}");
+        let inspect = detail["steps"].as_array().unwrap().iter()
+            .find(|step| step["step_key"] == "inspect").unwrap();
+        assert_eq!(inspect["status"], "done");
+        assert_eq!(inspect["output_summary"], "brief read");
+        assert_eq!(inspect["route"], "review");
+    }
+
+    #[tokio::test]
+    async fn m5_step_profile_preview_uses_explicit_tiers_and_validated_library_only() {
+        let (app, dir) = fixture();
+        let coder = app.store.update_agent("coder",&json!({"model":"tier:fast"}),"operator").unwrap();
+        let settings = json!({"model_tiers":{"frontier":" ","fast":"quick"},"default_model":"house"});
+        app.store.update_settings(&settings).unwrap();
+        let mut step = json!({"key":"review","kind":"mission","agent":"coder","title":"Review","brief":"Read",
+            "done_when":"Reported","permissions":"read-only","model":"tier:frontier","stance":"Mention @not-an-addon."});
+        let definition = |step: &Value| json!({"name":"Nested","definition":{"steps":[
+            {"key":"batch","kind":"parallel","steps":[step]}]}});
+        let workflow = app.store.create_workflow(&definition(&step),0).unwrap();
+        let path = format!("/api/workflows/{}/preview-step",workflow.id);
+        let body = json!({"step_key":"review"});
+        assert_ne!(request(&app,"POST",&path,body.clone(),false).await.0,200);
+        let (status, error) = request(&app,"POST",&path,body.clone(),true).await;
+        assert_eq!(status,409);
+        assert_eq!(error["error"]["code"],"TIER_NOT_SET_UP");
+        assert_eq!(error["error"]["message"],"Frontier isn't set up. Set it in Settings → Models, or pick another model.");
+        app.store.update_settings(&json!({"model_tiers":{"fast":"quick","frontier":"reviewer"}})).unwrap();
+        let preview = &ok(&app,"POST",&path,body.clone()).await["preview"];
+        assert_eq!(preview["sections"].as_array().unwrap().len(),6);
+        assert!(preview["sections"].as_array().unwrap().contains(&json!("allowed_dirs")));
+        assert_eq!(preview["workflow_revision"],json!(workflow.revision));
+        assert_eq!(preview["project_id"],Value::Null);
+        let project = app.store.workspace_id(dir.path().to_str().unwrap()).unwrap();
+        let extra = dir.path().join("selected-extra");
+        std::fs::create_dir(&extra).unwrap();
+        let grant = canonicalize_existing_dir(extra.to_str().unwrap()).unwrap();
+        app.store.set_workspace_allowed_dirs(project,std::slice::from_ref(&grant),"operator").unwrap();
+        let selected = ok(&app,"POST",&path,json!({"step_key":"review","project_id":project})).await;
+        assert_eq!(selected["preview"]["project_id"],json!(project));
+        assert_eq!(selected["preview"]["allowed_dirs"],json!([grant]));
+        assert!(selected["preview"]["flags"].as_array().unwrap().windows(2).any(|w| w==[json!("--add-dir"),json!(grant)]));
+        let logical = canonicalize_existing_dir(dir.path().to_str().unwrap()).unwrap();
+        app.store.set_workspace_allowed_dirs(project,std::slice::from_ref(&logical),"operator").unwrap();
+        let plain = ok(&app,"POST",&path,json!({"step_key":"review","project_id":project})).await;
+        assert!(!plain["preview"]["flags"].as_array().unwrap().contains(&json!("--add-dir")));
+        let mut isolated = step.clone();
+        isolated["isolation"] = json!("worktree");
+        let isolated = app.store.create_workflow(&definition(&isolated),0).unwrap();
+        let isolated = ok(&app,"POST",&format!("/api/workflows/{}/preview-step",isolated.id),
+            json!({"step_key":"review","project_id":project})).await;
+        assert!(isolated["preview"]["flags"].as_array().unwrap().windows(2).any(|w|w==[json!("--add-dir"),json!(logical)]));
+        assert_eq!(preview["resolved_model"],"reviewer");
+        assert_eq!(preview["permissions"],"read-only");
+        assert!(preview["flags"].as_array().unwrap().windows(2).any(|w| w==[json!("--model"),json!("reviewer")]));
+        assert!(preview["instruction_text"].as_str().unwrap().contains("Mention @not-an-addon."));
+        assert!(!preview["skills"].as_array().unwrap().contains(&json!("not-an-addon")));
+        assert_eq!(app.store.agent("coder").unwrap(),coder);
+        step["extra_addons"] = json!(["not-an-addon"]);
+        assert!(app.store.create_workflow(&definition(&step),0).is_err());
+    }
+
+    #[tokio::test]
+    async fn m4_api_every_route_requires_operator_auth() {
+        let (app, _dir) = fixture();
+        for (method, path) in [
+            ("GET", "/api/workflows"),
+            ("POST", "/api/workflows"),
+            ("GET", "/api/workflows/missing"),
+            ("POST", "/api/workflows/missing"),
+            ("DELETE", "/api/workflows/missing"),
+            ("POST", "/api/workflows/missing/runs"),
+            ("GET", "/api/workflow-runs"),
+            ("GET", "/api/workflow-runs/missing"),
+            ("POST", "/api/workflow-runs/missing/gates/review"),
+            ("GET", "/api/approvals"),
+            ("POST", "/api/approvals/missing/decision"),
+            ("POST", "/api/approvals/missing/revoke"),
+            ("GET", "/api/watches"),
+            ("POST", "/api/watches"),
+            ("DELETE", "/api/watches/missing"),
+            ("POST", "/api/watches/budget/acknowledge"),
+        ] {
+            let (status, value) = request(&app, method, path, json!({}), false).await;
+            assert_eq!(status, 401, "{method} {path}: {value}");
+            assert_eq!(value["error"]["code"], "UNAUTHORIZED");
+        }
+    }
+
+    #[tokio::test]
+    async fn m4_api_workflow_request_ids_are_opaque_and_bounded_before_new_runs() {
+        let (app, dir) = fixture();
+        let created = ok(&app, "POST", "/api/workflows", definition()).await;
+        let id = created["workflow"]["id"].as_str().unwrap();
+        let path = format!("/api/workflows/{id}/runs");
+        let mut ids = vec![];
+        for request_id in [" request ", "request"] {
+            let body = json!({"workspace":dir.path(),"inputs":{},"request_id":request_id});
+            let started = ok(&app, "POST", &path, body.clone()).await;
+            assert_eq!(started["run"]["request_id"], request_id);
+            assert_eq!(
+                ok(&app, "POST", &path, body).await["run"]["id"],
+                started["run"]["id"]
+            );
+            ids.push(started["run"]["id"].clone());
+        }
+        assert_ne!(ids[0], ids[1], "opaque request ids must not be trimmed");
+        for request_id in [
+            json!(" "),
+            json!(format!("x{}", " ".repeat(120))),
+            json!(123),
+        ] {
+            let (status, error) = request(
+                &app,
+                "POST",
+                &path,
+                json!({
+                    "workspace":dir.path(),"inputs":{},"request_id":request_id
+                }),
+                true,
+            )
+            .await;
+            assert_eq!(status, 400, "{error}");
+        }
+        assert_eq!(
+            app.store.workflow_runs(Some(id), None, 100).unwrap().len(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn m5_route_api_send_back_limit_needs_explicit_operator_override() {
+        let (app, dir) = fixture();
+        let mut def = definition();
+        def["definition"]["max_attempts"] = json!(1);
+        let created = ok(&app, "POST", "/api/workflows", def).await;
+        let id = created["workflow"]["id"].as_str().unwrap();
+        let start = json!({"workspace":dir.path(),"inputs":{},"request_id":"bounded"});
+        let run = ok(&app, "POST", &format!("/api/workflows/{id}/runs"), start).await;
+        let run_path = format!("/api/workflow-runs/{}", run["run"]["id"].as_str().unwrap());
+        let gate = |run: &Value, key: &str| run["run"]["steps"].as_array().unwrap().iter()
+            .filter(|s| s["step_key"] == key).max_by_key(|s| s["attempt"].as_i64()).unwrap()["decision_id"].clone();
+        let detail = ok(&app, "GET", &run_path, json!({})).await;
+        ok(&app, "POST", &format!("{run_path}/gates/prepare"), json!({"decision_id":gate(&detail,"prepare"),"action":"approve"})).await;
+        let detail = ok(&app, "GET", &run_path, json!({})).await;
+        let back = json!({"decision_id":gate(&detail,"review"),"action":"send_back","target_step":"prepare"});
+        let (status, error) = request(&app, "POST", &format!("{run_path}/gates/review"), back.clone(), true).await;
+        assert_eq!((status, error["error"]["code"].as_str()), (409, Some("ATTEMPT_LIMIT_REACHED")), "{error}");
+        assert_eq!(ok(&app, "GET", &run_path, json!({})).await["run"]["status"], "gate", "a refused send-back keeps the gate open");
+        let mut forced = back;
+        forced["override_attempt_limit"] = json!(true);
+        let before = ok(&app, "GET", &run_path, json!({})).await;
+        let tasks = app.store.tasks().unwrap().len();
+        let (a, p, b) = (app.clone(), format!("{run_path}/gates/review"), forced.clone());
+        let refused = tokio::task::spawn_blocking(move || {
+            a.runner.assistant_conversation().unwrap();
+            operator_call(&a, "POST", &p, Some(&b))
+        }).await.unwrap().unwrap_err();
+        assert_eq!((refused.status, refused.code.as_str()), (400, "BAD_REQUEST"), "the assistant cannot lift the operator-only cap");
+        assert!(refused.message.contains("Only the operator"), "{}", refused.message);
+        assert_eq!(ok(&app, "GET", &run_path, json!({})).await, before, "decision, attempts and gate are unchanged");
+        assert_eq!(app.store.tasks().unwrap().len(), tasks, "no downstream work started");
+        ok(&app, "POST", &format!("{run_path}/gates/review"), forced).await;
+        let detail = ok(&app, "GET", &run_path, json!({})).await;
+        assert!(detail["run"]["steps"].as_array().unwrap().iter().any(|s| s["step_key"] == "prepare" && s["attempt"] == 2));
+    }
+
+    #[tokio::test]
+    async fn m4_api_workflow_crud_idempotent_start_and_fenced_gate_actions() {
+        let (app, dir) = fixture();
+        let created = ok(&app, "POST", "/api/workflows", definition()).await;
+        let id = created["workflow"]["id"].as_str().unwrap();
+        let path = format!("/api/workflows/{id}");
+        assert_eq!(
+            ok(&app, "GET", "/api/workflows", json!({})).await["workflows"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            ok(&app, "GET", &path, json!({})).await["workflow"],
+            created["workflow"]
+        );
+        let edited = ok(&app, "POST", &path, json!({"revision":1,"name":"Edited"})).await;
+        assert_eq!(edited["workflow"]["revision"], 2);
+        for method in ["POST", "DELETE"] {
+            let (status, error) = request(&app, method, &path, json!({"revision":1}), true).await;
+            assert_eq!(status, 409);
+            assert_eq!(error["error"]["code"], "REVISION_CHANGED");
+        }
+        let start = json!({"workspace":dir.path(),"inputs":{},"request_id":"opaque start"});
+        let run = ok(&app, "POST", &format!("{path}/runs"), start.clone()).await;
+        let run_id = run["run"]["id"].as_str().unwrap();
+        let run_path = format!("/api/workflow-runs/{run_id}");
+        assert_eq!(run["run"]["definition_revision"], 2);
+        let detail = ok(&app, "GET", &run_path, json!({})).await;
+        let first = detail["run"]["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["step_key"] == "prepare")
+            .unwrap();
+        let gate_path = format!("{run_path}/gates/prepare");
+        let decision = first["decision_id"].clone();
+        let (status, error) = request(
+            &app,
+            "POST",
+            &gate_path,
+            json!({"decision_id":new_uuid(),"action":"approve"}),
+            true,
+        )
+        .await;
+        assert_eq!(status, 409);
+        assert_eq!(error["error"]["code"], "GATE_DECISION_CHANGED");
+        ok(
+            &app,
+            "POST",
+            &gate_path,
+            json!({"decision_id":decision,"action":"approve","note":"go"}),
+        )
+        .await;
+        let detail = ok(&app, "GET", &run_path, json!({})).await;
+        let second = detail["run"]["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["step_key"] == "review")
+            .unwrap();
+        let second_decision = second["decision_id"].clone();
+        let second_path = format!("{run_path}/gates/review");
+        ok(&app,"POST",&second_path,json!({"decision_id":second_decision,"action":"send_back","target_step":"prepare","note":" \tTry  again\n "})).await;
+        let detail = ok(&app, "GET", &run_path, json!({})).await;
+        let steps = detail["run"]["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 4);
+        let retry = steps
+            .iter()
+            .find(|s| s["step_key"] == "prepare" && s["attempt"] == 2)
+            .unwrap();
+        assert_eq!(retry["note"], "Try  again");
+        let stopped = ok(
+            &app,
+            "POST",
+            &gate_path,
+            json!({"decision_id":retry["decision_id"],"action":"stop","note":"\n Stop  now \t"}),
+        )
+        .await;
+        assert_eq!(stopped["run"]["status"], "cancelled");
+        assert_eq!(stopped["run"]["error"], "Stop  now");
+        let (status, error) = request(
+            &app,
+            "POST",
+            &second_path,
+            json!({"decision_id":second_decision,"action":"approve"}),
+            true,
+        )
+        .await;
+        assert_eq!(status, 409);
+        assert_eq!(error["error"]["code"], "GATE_DECISION_CHANGED");
+        ok(&app, "DELETE", &path, json!({"revision":2})).await;
+        assert_eq!(
+            ok(&app, "GET", "/api/workflows", json!({})).await["workflows"],
+            json!([])
+        );
+        assert_eq!(
+            ok(&app, "GET", "/api/workflows?archived=1", json!({})).await["workflows"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let retried = ok(&app, "POST", &format!("{path}/runs"), start).await;
+        assert_eq!(retried["run"]["id"], run_id);
+        assert_eq!(retried["run"]["definition_revision"], 2);
+        let listed = ok(
+            &app,
+            "GET",
+            &format!("/api/workflow-runs?workflow_id={id}&limit=1"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(listed["workflow_runs"].as_array().unwrap().len(), 1);
+        for key in ["created_at", "updated_at", "completed_at"] {
+            assert!(listed["workflow_runs"][0][key]
+                .as_str()
+                .unwrap()
+                .contains('T'));
+        }
+        let desk = ok(&app, "GET", "/api/desk", json!({})).await;
+        for key in [
+            "needs_you",
+            "sessions",
+            "tasks",
+            "board",
+            "schedules",
+            "agents",
+            "addons",
+            "workspaces",
+            "settings",
+            "assistant",
+            "routines",
+            "standing_queues",
+            "workflows",
+            "workflow_runs",
+            "approvals",
+            "watches",
+        ] {
+            assert!(!desk[key].is_null(), "{key}");
+        }
+    }
+
+    #[tokio::test]
+    async fn m4_api_approval_decisions_revoke_and_directory_allowlists() {
+        let (app, dir) = fixture();
+        let project = ok(
+            &app,
+            "POST",
+            "/api/projects",
+            json!({"path":dir.path(),"allowed_dirs":[dir.path(),dir.path()]}),
+        )
+        .await;
+        let canonical = canonicalize_existing_dir(dir.path().to_str().unwrap()).unwrap();
+        assert_eq!(project["project"]["allowed_dirs"], json!([canonical]));
+        let agent = ok(
+            &app,
+            "POST",
+            "/api/agents/coder",
+            json!({"allowed_dirs":[dir.path()]}),
+        )
+        .await;
+        assert_eq!(agent["agent"]["allowed_dirs"], json!([canonical]));
+        let before = app.store.agent("coder").unwrap();
+        let (status, _) = request(
+            &app,
+            "POST",
+            "/api/agents/coder",
+            json!({"role":"must roll back","allowed_dirs":[dir.path().join("missing")]}),
+            true,
+        )
+        .await;
+        assert_eq!(status, 400);
+        assert_eq!(app.store.agent("coder").unwrap().role, before.role);
+        let (status, _) = request(
+            &app,
+            "POST",
+            "/api/projects",
+            json!({"path":dir.path(),"name":"must roll back","allowed_dirs":42}),
+            true,
+        )
+        .await;
+        assert_eq!(status, 400);
+        let projects = ok(&app, "GET", "/api/projects", json!({})).await;
+        assert_eq!(projects["projects"][0]["name"], project["project"]["name"]);
+        let preview = ok(&app, "GET", "/api/agents/coder", json!({})).await;
+        assert_eq!(preview["preview"]["allowed_dirs"], json!([canonical]));
+        assert!(preview["preview"]["trust_notes"][0]
+            .as_str()
+            .unwrap()
+            .contains("read and write"));
+        let approval = app
+            .store
+            .request_approval(NewApproval {
+                scope_kind: "dir_access".into(),
+                target: canonical.clone(),
+                workspace_id: project["project"]["id"].as_i64(),
+                agent_id: Some("coder".into()),
+                session_id: None,
+                task_id: None,
+                reason: "Need cross-repo work".into(),
+                minutes: None,
+            })
+            .unwrap();
+        assert_eq!(
+            ok(&app, "GET", "/api/approvals", json!({})).await["approvals"][0]["id"],
+            approval.id
+        );
+        let path = format!("/api/approvals/{}/decision", approval.id);
+        let (status, error) = request(
+            &app,
+            "POST",
+            &path,
+            json!({"decision_id":new_uuid(),"action":"approve","duration":"single_run"}),
+            true,
+        )
+        .await;
+        assert_eq!(status, 409);
+        assert_eq!(error["error"]["code"], "APPROVAL_DECISION_CHANGED");
+        let approved = ok(
+            &app,
+            "POST",
+            &path,
+            json!({"decision_id":approval.decision_id,"action":"approve","duration":"single_run"}),
+        )
+        .await;
+        assert_eq!(approved["approval"]["status"], "approved");
+        assert_eq!(approved["approval"]["max_uses"], 1);
+        let (status, error) = request(
+            &app,
+            "POST",
+            &path,
+            json!({"decision_id":approval.decision_id,"action":"deny","note":"late"}),
+            true,
+        )
+        .await;
+        assert_eq!(status, 409);
+        assert_eq!(error["error"]["code"], "APPROVAL_CLOSED");
+        let revoke_path = format!("/api/approvals/{}/revoke", approval.id);
+        let (status, error) = request(
+            &app,
+            "POST",
+            &revoke_path,
+            json!({"decision_id":new_uuid()}),
+            true,
+        )
+        .await;
+        assert_eq!(status, 409);
+        assert_eq!(error["error"]["code"], "APPROVAL_DECISION_CHANGED");
+        let revoked = ok(
+            &app,
+            "POST",
+            &revoke_path,
+            json!({"decision_id":approval.decision_id}),
+        )
+        .await;
+        assert_eq!(revoked["approval"]["status"], "revoked");
+        assert!(revoked["approval"]["decided_at"]
+            .as_str()
+            .unwrap()
+            .contains('T'));
+    }
+
+    #[tokio::test]
+    async fn m4_api_watch_creation_is_atomic_at_limit_and_keeps_timestamp_contract() {
+        let (app, dir) = fixture();
+        let body = json!({"workspace":dir.path(),"title":"Watch me","agent":"coder","auto":false,"watch_assistant":true});
+        let mission = ok(&app, "POST", "/api/missions", body.clone()).await;
+        let id = mission["task"]["id"].as_i64().unwrap();
+        let watches = ok(&app, "GET", "/api/watches", json!({})).await;
+        assert_eq!(watches["watches"].as_array().unwrap().len(), 1);
+        assert_eq!(watches["watches"][0]["task_id"], id);
+        assert!(watches["watches"][0]["created_at"]
+            .as_str()
+            .unwrap()
+            .contains('T'));
+        for _ in 1..20 {
+            ok(
+                &app,
+                "POST",
+                "/api/watches",
+                json!({"task_id":id,"triggers":["blocked"]}),
+            )
+            .await;
+        }
+        let tasks = app.store.tasks().unwrap().len();
+        let (status, error) = request(&app, "POST", "/api/missions", body, true).await;
+        assert_eq!(status, 409);
+        assert_eq!(error["error"]["code"], "WATCH_LIMIT_REACHED");
+        assert_eq!(
+            app.store.tasks().unwrap().len(),
+            tasks,
+            "watch failure must roll back mission"
+        );
+        let watch = watches["watches"][0]["id"].as_str().unwrap();
+        ok(&app, "DELETE", &format!("/api/watches/{watch}"), json!({})).await;
+        let (status, _) = request(
+            &app,
+            "POST",
+            "/api/missions",
+            json!({"workspace":dir.path(),"title":"Invalid","watch_assistant":"yes"}),
+            true,
+        )
+        .await;
+        assert_eq!(status, 400);
+        assert_eq!(app.store.tasks().unwrap().len(), tasks);
+    }
+
+    #[tokio::test]
+    async fn m4_api_approval_duration_presets_denial_and_strict_inputs() {
+        let (app, dir) = fixture();
+        let mission = ok(
+            &app,
+            "POST",
+            "/api/missions",
+            json!({
+                "workspace":dir.path(),"title":"Scoped grants","agent":"coder","auto":false
+            }),
+        )
+        .await;
+        let task = app
+            .store
+            .task(mission["task"]["id"].as_i64().unwrap())
+            .unwrap();
+        for duration in ["hour", "mission", "project", "deny"] {
+            let approval = app
+                .store
+                .request_approval(NewApproval {
+                    scope_kind: "dir_access".into(),
+                    target: dir.path().to_string_lossy().to_string(),
+                    task_id: Some(task.id),
+                    workspace_id: Some(task.workspace_id),
+                    agent_id: Some("coder".into()),
+                    session_id: None,
+                    reason: "API duration regression".into(),
+                    minutes: None,
+                })
+                .unwrap();
+            let path = format!("/api/approvals/{}/decision", approval.id);
+            let body = if duration == "deny" {
+                json!({"decision_id":approval.decision_id,"action":"deny","note":"Use the assigned repo"})
+            } else {
+                json!({"decision_id":approval.decision_id,"action":"approve","duration":duration})
+            };
+            let result = ok(&app, "POST", &path, body).await;
+            if duration == "deny" {
+                assert_eq!(result["approval"]["status"], "denied");
+                assert_eq!(result["approval"]["decision_note"], "Use the assigned repo");
+            } else {
+                assert_eq!(result["approval"]["status"], "approved");
+                if duration == "project" {
+                    assert_eq!(result["approval"]["max_uses"], 0, "Project promotion is a receipt, not a second run grant");
+                } else {
+                    assert!(result["approval"]["max_uses"].is_null());
+                }
+                if duration == "hour" {
+                    assert!(result["approval"]["expires_at"]
+                        .as_str()
+                        .unwrap()
+                        .contains('T'));
+                } else {
+                    assert!(result["approval"]["expires_at"].is_null());
+                }
+            }
+        }
+        let project = ok(
+            &app,
+            "GET",
+            &format!("/api/projects/{}", task.workspace_id),
+            json!({}),
+        )
+        .await;
+        assert_eq!(project["project"]["allowed_dirs"], json!([task.workspace]));
+        for (method, path, body) in [
+            (
+                "POST",
+                "/api/workflows",
+                json!({"name":"Invalid","definition":{"steps":[]},"extra":true}),
+            ),
+            (
+                "POST",
+                "/api/watches",
+                json!({"task_id":task.id,"triggers":[]}),
+            ),
+            (
+                "POST",
+                "/api/watches",
+                json!({"task_id":task.id,"triggers":null}),
+            ),
+            ("GET", "/api/workflow-runs?limit=0", json!({})),
+            ("GET", "/api/workflow-runs?project_id=no", json!({})),
+        ] {
+            let (status, error) = request(&app, method, path, body, true).await;
+            assert_eq!(status, 400, "{path}: {error}");
+            assert_eq!(error["error"]["code"], "BAD_REQUEST");
+        }
+    }
+
+    #[tokio::test]
+    async fn m4_api_assistant_can_watch_but_cannot_decide_or_modify_itself() {
+        let (app, dir) = fixture();
+        let folder = dir.path().to_string_lossy().to_string();
+        tokio::task::spawn_blocking(move || {
+            let (status, mission) = operator_call(&app,"POST","/api/missions",Some(&json!({
+                "workspace":folder,"title":"Observe","agent":"coder","permissions":"read-only","auto":false,"watch_assistant":true
+            }))).unwrap();
+            assert_eq!(status,200,"{mission}");
+            let id = mission["task"]["id"].as_i64().unwrap();
+            let (status,watch) = operator_call(&app,"POST","/api/watches",Some(&json!({"task_id":id}))).unwrap();
+            assert_eq!(status,200,"{watch}");
+            assert_eq!(app.store.list_watches(true).unwrap().len(),2);
+            let own_profile = format!("/api/agents/{}",app.store.assistant().unwrap().id);
+            for path in ["/api/assistant/message","/api/assistant/fresh",own_profile.as_str(),"/api/approvals/id/decision",
+                "/api/approvals/id/revoke","/api/watches/budget/acknowledge",
+                "/api/watches/budget/%61cknowledge"] {
+                assert!(operator_call(&app,"POST",path,Some(&json!({}))).is_err(),"{path}");
+            }
+        }).await.unwrap();
+    }
+
+    fn approve_mutation(app: &Shared, result: &Value) {
+        let approval = app
+            .store
+            .approval(result["approval_id"].as_str().unwrap())
+            .unwrap();
+        app.store
+            .decide_approval(
+                &approval.id,
+                &approval.decision_id,
+                ApprovalDecision::Approve {
+                    expires_at: Some(now_ms() + 60_000),
+                    max_uses: Some(1),
+                    add_to_project_dirs: false,
+                },
+                now_ms(),
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn m4_api_watch_origin_workflow_dispatch_binds_revision_and_effective_permissions() {
+        let (app, dir) = fixture();
+        let folder = dir.path().to_string_lossy().to_string();
+        tokio::task::spawn_blocking(move || {
+            let assistant = app.runner.assistant_conversation().unwrap();
+            app.store
+                .tx(|c| Store::mark_assistant_watch_in(c, &assistant.id))
+                .unwrap();
+            for mode in ["explicit", "inherited", "nested"] {
+                app.store
+                    .update_agent("coder", &json!({"permissions":"autopilot"}), "operator")
+                    .unwrap();
+                let mut mission = json!({"key":"work","kind":"mission","agent":"coder",
+                    "title":"Actual dispatch","brief":"Do work","done_when":"Evidence"});
+                if mode == "explicit" {
+                    mission["permissions"] = json!("autopilot");
+                }
+                let steps = if mode == "nested" {
+                    json!([{"key":"parallel","kind":"parallel","steps":[mission.clone()]}])
+                } else {
+                    json!([mission.clone()])
+                };
+                let workflow = app
+                    .store
+                    .create_workflow(&json!({"name":mode,"definition":{"steps":steps}}), now_ms())
+                    .unwrap();
+                let path = format!("/api/workflows/{}/runs", workflow.id);
+                let body = json!({"workspace":folder,"inputs":{},"request_id":mode});
+                let tasks = app.store.tasks().unwrap().len();
+                let (status, denied) = operator_call(&app, "POST", &path, Some(&body)).unwrap();
+                assert_eq!(status, 403, "{mode}: {denied}");
+                assert_eq!(denied["error"]["code"], "APPROVAL_REQUIRED");
+                assert_eq!(app.store.tasks().unwrap().len(), tasks);
+                approve_mutation(&app, &denied);
+                // Identical method/path/body cannot borrow approval for a different revision or
+                // newly inherited permission context, even when both permit autopilot.
+                if mode == "explicit" {
+                    mission["title"] = json!("Changed scope");
+                    app.store
+                        .patch_workflow(
+                            &workflow.id,
+                            1,
+                            &json!({"definition":{"steps":[mission]}}),
+                            now_ms(),
+                        )
+                        .unwrap();
+                } else {
+                    app.store
+                        .update_agent("coder", &json!({"permissions":"guarded"}), "operator")
+                        .unwrap();
+                }
+                let (status, changed) = operator_call(&app, "POST", &path, Some(&body)).unwrap();
+                assert_eq!(status, 403, "{mode}: {changed}");
+                assert_ne!(changed["approval_id"], denied["approval_id"]);
+                assert_eq!(app.store.tasks().unwrap().len(), tasks);
+                approve_mutation(&app, &changed);
+                let (status, started) = operator_call(&app, "POST", &path, Some(&body)).unwrap();
+                assert_eq!(status, 200, "{mode}: {started}");
+                let task = started["run"]["steps"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find_map(|s| s["task_id"].as_i64())
+                    .unwrap();
+                let task = app.store.task(task).unwrap();
+                assert_eq!(
+                    task.title,
+                    if mode == "explicit" {
+                        "Changed scope"
+                    } else {
+                        "Actual dispatch"
+                    }
+                );
+                assert_eq!(
+                    task.permissions.as_deref(),
+                    if mode == "explicit" {
+                        Some("autopilot")
+                    } else {
+                        None
+                    }
+                );
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn m4_api_gate_dispatch_uses_immutable_run_context_and_rechecks_in_transaction() {
+        let (app, dir) = fixture();
+        let workflow = app.store.create_workflow(&json!({"name":"Gate dispatch","definition":{"steps":[
+            {"key":"gate","kind":"gate","prompt":"Launch?","send_back_targets":[]},
+            {"key":"work","kind":"mission","agent":"coder","title":"Immutable task","brief":"Work",
+                "done_when":"Verified","permissions":"autopilot","depends_on":["gate"]}
+        ]}}),now_ms()).unwrap();
+        let run = app
+            .store
+            .start_workflow_run(
+                &workflow.id,
+                dir.path().to_str().unwrap(),
+                &json!({}),
+                "gate-run",
+                now_ms(),
+            )
+            .unwrap();
+        let detail = app.store.workflow_run(&run.id).unwrap();
+        let step = detail["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["step_key"] == "gate")
+            .unwrap();
+        let body = json!({"decision_id":step["decision_id"],"action":"approve"});
+        let path = format!("/api/workflow-runs/{}/gates/gate", run.id);
+        let a = app.clone();
+        tokio::task::spawn_blocking(move || {
+            let assistant = a.runner.assistant_conversation().unwrap();
+            a.store
+                .tx(|c| Store::mark_assistant_watch_in(c, &assistant.id))
+                .unwrap();
+            let (status, denied) = operator_call(&a, "POST", &path, Some(&body)).unwrap();
+            assert_eq!(status, 403, "{denied}");
+            // Editing the live definition must not retarget an approval for an immutable run.
+            a.store
+                .patch_workflow(&workflow.id, 1, &json!({"name":"Later revision"}), now_ms())
+                .unwrap();
+            approve_mutation(&a, &denied);
+            let (status, approved) = operator_call(&a, "POST", &path, Some(&body)).unwrap();
+            assert_eq!(status, 200, "{approved}");
+            let task = approved["run"]["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find_map(|s| s["task_id"].as_i64())
+                .unwrap();
+            assert_eq!(
+                a.store.task(task).unwrap().permissions.as_deref(),
+                Some("autopilot")
+            );
+        })
+        .await
+        .unwrap();
+
+        let workflow = app.store.create_workflow(&json!({"name":"Race","definition":{"steps":[
+            {"key":"work","kind":"mission","agent":"coder","title":"Race","brief":"Work","done_when":"Verified"}
+        ]}}),now_ms()).unwrap();
+        let path = format!("/api/workflows/{}/runs", workflow.id);
+        let authority = super::assistant_authority(&app, "POST", &path)
+            .unwrap()
+            .unwrap();
+        app.store
+            .update_agent("coder", &json!({"permissions":"autopilot"}), "operator")
+            .unwrap();
+        let count = app.store.tasks().unwrap().len();
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri(&path)
+            .header("host", "127.0.0.1:1")
+            .header("authorization", "Bearer x")
+            .header("content-type", "application/json")
+            .extension(authority)
+            .body(axum::body::Body::from(
+                json!({
+                    "workspace":dir.path(),"inputs":{},"request_id":"race"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let response = router(app.clone()).oneshot(req).await.unwrap();
+        assert_eq!(response.status().as_u16(), 409);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let error: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(error["error"]["code"], "APPROVAL_CONTEXT_CHANGED");
+        assert_eq!(app.store.tasks().unwrap().len(), count);
+        assert!(app
+            .store
+            .workflow_runs(Some(&workflow.id), None, 100)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn m4_api_watch_budget_recovery_is_fenced_and_operator_only() {
+        let (app, dir) = fixture();
+        // Exercise the real transition path through eleven distinct one-shot watches.
+        for n in 0..11 {
+            let mission = ok(&app,"POST","/api/missions",json!({
+                "workspace":dir.path(),"title":format!("Transition {n}"),"agent":"coder","auto":false,"watch_assistant":true
+            })).await;
+            let id = mission["task"]["id"].as_i64().unwrap();
+            ok(
+                &app,
+                "POST",
+                &format!("/api/missions/{id}/action"),
+                json!({"action":"cancel"}),
+            )
+            .await;
+        }
+        let card = app.store.watch_budget_card().unwrap().unwrap();
+        let path = "/api/watches/budget/acknowledge";
+        let a = app.clone();
+        let decision = card["decision_id"].clone();
+        tokio::task::spawn_blocking(move || {
+            assert!(
+                operator_call(&a, "POST", path, Some(&json!({"decision_id":decision}))).is_err()
+            );
+        })
+        .await
+        .unwrap();
+        let (status, error) =
+            request(&app, "POST", path, json!({"decision_id":new_uuid()}), true).await;
+        assert_eq!(status, 409);
+        assert_eq!(error["error"]["code"], "WATCH_BUDGET_DECISION_CHANGED");
+        ok(
+            &app,
+            "POST",
+            path,
+            json!({"decision_id":card["decision_id"]}),
+        )
+        .await;
+        assert!(app.store.watch_budget_card().unwrap().is_none());
+        let (status, error) = request(
+            &app,
+            "POST",
+            path,
+            json!({"decision_id":card["decision_id"]}),
+            true,
+        )
+        .await;
+        assert_eq!(status, 409);
+        assert_eq!(error["error"]["code"], "WATCH_BUDGET_DECISION_CHANGED");
+        assert_eq!(app.store.list_watches(false).unwrap().len(), 11);
+        assert!(app.store.list_watches(true).unwrap().is_empty());
+    }
+}
