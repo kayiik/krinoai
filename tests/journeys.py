@@ -281,9 +281,10 @@ class Journey:
 
     # -- server ----------------------------------------------------------------------------------
 
-    def start_server(self, state=None):
+    def start_server(self, state=None, onboarding=True):
         """Starts `krino serve`; `state` is the --state argument (default: the absolute state folder),
-        resolved against the server's working folder, the journey's temp root."""
+        resolved against the server's working folder, the journey's temp root. `onboarding` applies
+        the historical starter desk through the wizard when the state is still pending."""
         port = free_port()
         while port == 7878:
             port = free_port()
@@ -335,7 +336,28 @@ class Journey:
             else:
                 raise Failure("`krino serve` printed no #token= line and wrote no operator.token")
         self.wait_until(lambda: self.api("GET", "/api/desk") is not None, 30, "GET /api/desk to answer")
+        if onboarding:
+            self.bootstrap_onboarding()
         return server
+
+    def bootstrap_onboarding(self):
+        """Give journeys the desk they were written against: the three starter agents.
+
+        Production now creates starters only when the operator picks them. The fake CLIs stand
+        in for both runtimes, so apply the same choice through the public wizard API once."""
+        if (self.get("/api/settings") or {}).get("onboarding_state") != "pending":
+            return
+        self.post("/api/runtimes", {"name": "Agency", "driver": "agency",
+                                    "config": {"executable": OPTIONS.fake}})
+        self.post("/api/onboarding/apply", {
+            "primary_runtime": {"template": "copilot", "name": "Copilot",
+                                "executable": OPTIONS.fake},
+            "starters": [
+                {"template": "coder", "runtime": "agency", "addons": ["engineering"]},
+                {"template": "writer"},
+                {"template": "analyst"},
+            ],
+        })
 
     def kill_server(self):
         if self.server:

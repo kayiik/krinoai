@@ -120,6 +120,12 @@ Krino opens at `http://127.0.0.1:7878/` and keeps your browser signed in across 
 or `~/.local/share/krino` on macOS/Linux. Pass `--state <folder>` and `--port <port>` to run a
 separate isolated instance.
 
+The first visit is a short setup wizard. It detects the CLIs that are already installed (nothing is
+downloaded), creates one **primary runtime** for the Krino assistant, and optionally creates Coder,
+Writer and Analyst starter agents. Skip the starter cards to run Assistant-only; agents can be
+added later from **Agents**. Every agent is bound to a runtime instance you can manage in
+**Settings → Runtimes**.
+
 ### CLI commands
 
 ```sh

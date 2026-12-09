@@ -9,6 +9,7 @@ import { resetStepInspector } from './ui/modules/workflows.js';
 import { renderConn, renderCounts, renderDatalist, renderGlossary, renderIdentity, renderNav, renderProjectScope, setProject, setupKeys, setupPalette, setupProjectScope, setupRail, updateTitle } from './ui/modules/shell.js';
 import { enterAgentPage, enterProject, enterSettings, leaveAgentPage, leaveProject, leaveSettings, leaveWorkflowRun, loadAddons, loadProjects, loadWorkflowRun, renderAddonsPage, renderAgentPage, renderAgentsPage, renderProject, renderProjectsPage, renderSettings, renderWorkflowRun, renderWorkflowsPage, retireWorkflowForms, setupAddonDialog, setupAgentsPage, setupDialogs, setupProjects, setupSettings, workflowEditor } from './ui/modules/views.js';
 import { renderAgents, renderBoard, renderEarlierConversations, renderTaskDialog, renderWork, setupNewWork, setupSideForms, setupTabs, staleConversationDirectory } from './ui/modules/work.js';
+import { isOnboardingPending, renderOnboarding, renderSetupBanner } from './ui/modules/onboarding.js';
 
 // ---------- render, auth, routing ----------
 
@@ -23,6 +24,14 @@ function render() {
   updateTitle();
   renderProjectScope();
   if (!store.desk) return;
+  renderSetupBanner();
+  if (isOnboardingPending()) {
+    $('#btn-new').disabled = true;
+    showView('onboarding');
+    renderOnboarding();
+    return;
+  }
+  $('#btn-new').disabled = false;
   const liveNeeds = new Map((desk().needs_you || []).map(n => [needKey(n), n.session_id]));
   showWithdrawnInboxDrafts(liveNeeds);
   for (const key of ui.done.keys()) if (key.startsWith('replied:') && !liveNeeds.has(key.slice(8))) ui.done.delete(key);
@@ -120,9 +129,11 @@ const VIEW_IDS = {
   projects: '#view-projects', project: '#view-project', addons: '#view-addons',
   workflows: '#view-workflows', 'workflow-run': '#view-workflow-run',
   inbox: '#view-inbox', missions: '#view-missions', settings: '#view-settings', glossary: '#view-glossary',
+  onboarding: '#view-onboarding',
 };
 
 function showView(name) {
+  if (name && isOnboardingPending()) name = 'onboarding';
   const shown = VIEW_IDS[name];
   for (const sel of new Set(Object.values(VIEW_IDS))) $(sel).hidden = sel !== shown;
   const home = name === 'home';
@@ -272,6 +283,7 @@ function applyRoute() {
   }
   if (store.authFailed || !isSignedIn()) { showAuth(store.authFailed); return; }
   $('#view-auth').hidden = true;
+  if (isOnboardingPending()) { showView('onboarding'); render(); return; }
   const prev = route.view;
   const prevId = route.id;
   Object.assign(route, { id: undefined }, parseRoute());
@@ -369,6 +381,7 @@ function setupStatic() {
 async function boot() {
   hooks.render = render;
   hooks.authFailed = onAuthFailed;
+  hooks.onboarded = () => { applyRoute(); };
   if (!MOCK) auth.token = readToken();
   setupStatic();
   setupRail();

@@ -1142,19 +1142,27 @@ function renderRuntimes() {
       ? h('span', { class: 'badge badge-running' }, stObj.version ? `v${stObj.version}` : 'Ready')
       : stObj.ok === false
         ? h('span', { class: 'badge badge-needs' }, 'Check')
-        : h('span', { class: 'badge' }, rt.builtin ? 'Built-in' : 'Added');
+        : h('span', { class: 'badge' }, rt.builtin ? 'Seeded' : 'Added');
     const testBtn = h('button', { type: 'button', class: 'btn btn-sm', onclick: () => testRuntimeById(rt, testBtn) },
       rt.capabilities?.discovers_models ? 'Test & fetch models' : 'Test');
     const editBtn = h('button', { type: 'button', class: 'btn btn-sm', onclick: () => openRuntimeDialog(rt) }, 'Configure');
-    const delBtn = rt.builtin ? null : confirmBtn('Remove', 'Confirm remove', async () => {
-      const res = await act(delBtn, () => api('DELETE', `/api/runtimes/${enc(rt.id)}`), `${rt.name} removed`);
-      if (res) {
+    const delBtn = confirmBtn({
+      key: `runtime:${rt.id}`,
+      cls: 'btn btn-sm btn-ghost',
+      label: 'Remove',
+      armedLabel: 'Confirm remove',
+      run: async () => {
+        const res = await act(delBtn, () => api('DELETE', `/api/runtimes/${enc(rt.id)}`), `${rt.name} removed`, (err) => {
+          // Agents (or the default CLI) still point here: offer to move them in the same step.
+          if (err.code === 'RUNTIME_IN_USE') openRuntimeMoveDialog(rt);
+        });
+        if (!res) return;
         removeRuntimeFromState(rt.id);
         box.dataset.sig = '';
         renderSettings();
         pollSoon();
-      }
-    }, { cls: 'btn btn-sm btn-ghost' });
+      },
+    });
     return h('article', { class: 'card', style: 'padding:12px 14px' },
       h('div', { class: 'page-head', style: 'margin-bottom:6px;gap:8px;align-items:center' },
         h('div', { class: 'grow' },
@@ -1168,6 +1176,20 @@ function renderRuntimes() {
         h('div', { class: 'page-actions', style: 'gap:6px;flex-wrap:wrap' }, testBtn, editBtn, delBtn)));
   });
   box.replaceChildren(...cards);
+}
+
+let movingRuntime = null;
+
+function openRuntimeMoveDialog(rt) {
+  const others = runtimeList().filter((r) => r.id !== rt.id);
+  const dlg = $('#dlg-runtime-move');
+  if (!others.length || !dlg) return; // Nothing to move to; the error toast already explains why.
+  movingRuntime = rt;
+  const hint = $('#runtime-move-hint');
+  if (hint) hint.textContent = `${rt.name} is still the runtime for some agents or the default CLI. Pick the runtime that takes them over; ${rt.name} is removed in the same step.`;
+  const sel = dlg.querySelector('[name="target"]');
+  sel.replaceChildren(...others.map((r) => h('option', { value: r.id }, `${r.name} · ${DRIVER_LABEL[r.driver] || r.driver}`)));
+  dlg.showModal();
 }
 
 let modelTierScope = 'global';
@@ -1634,6 +1656,26 @@ export function setupSettings() {
       pollSoon();
     }
   });
+  $('#runtime-move-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const rt = movingRuntime;
+    if (!rt) return;
+    const target = e.currentTarget.querySelector('[name="target"]')?.value;
+    if (!target) return;
+    const btn = $('#runtime-move-save');
+    const res = await act(btn, () => api('DELETE', `/api/runtimes/${enc(rt.id)}?reassign=${enc(target)}`),
+      (r) => `${rt.name} removed; its agents now use ${runtimeById(target)?.name || target}`);
+    if (!res) return;
+    movingRuntime = null;
+    $('#dlg-runtime-move').close();
+    removeRuntimeFromState(rt.id);
+    const box = $('#runtimes-list');
+    if (box) box.dataset.sig = '';
+    const mtf = $('#model-tier-fields'); if (mtf) mtf.dataset.sig = '';
+    renderSettings();
+    pollSoon();
+  });
+  $('#dlg-runtime-move')?.addEventListener('close', () => { movingRuntime = null; });
   let selection;
   $('#claude-task').addEventListener('toggle', (e) => {
     selection = e.currentTarget.open ? desk().settings?.generic_harness : null;

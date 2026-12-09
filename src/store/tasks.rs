@@ -674,6 +674,18 @@ impl Store {
                 }
                 None => None,
             };
+            if agent_id.is_none() && Self::default_agent_in(c)?.is_none() {
+                // A desk that finished onboarding with Assistant only has no worker yet: the
+                // operator must add one instead of creating missions that can never launch.
+                // A desk that never finished onboarding is still allowed (the UI keeps it in
+                // the wizard); legacy API callers keep their old behaviour.
+                if Self::settings_in(c)?.onboarding_state == ONBOARDING_APPLIED {
+                    return Err(conflict(
+                        "NO_WORKER_AGENT",
+                        "Add an agent or pick one for this mission.",
+                    ));
+                }
+            }
             let ws = Self::workspace_id_in(c, &n.workspace)?;
             Self::validate_task_profile_in(c,agent_id.as_deref(),n.stance.as_deref(),&n.extra_addons)?;
             let now = now_ms();

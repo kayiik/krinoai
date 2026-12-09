@@ -146,6 +146,20 @@ pub struct NewAddon {
     pub contents: Value,
 }
 
+/// Everything a starter card can choose. Template defaults fill the rest, so the wizard can
+/// send only the fields the operator actually changed.
+#[derive(Clone, Debug)]
+pub struct StarterSpec {
+    pub template: String,
+    pub name: Option<String>,
+    pub role: Option<String>,
+    pub instructions: Option<String>,
+    pub runtime: String,
+    pub model: Option<String>,
+    pub permissions: Option<String>,
+    pub addons: Vec<String>,
+}
+
 /// A stable, readable id: lowercase letters, digits and dashes.
 pub fn slug(text: &str) -> String {
     let mut out = String::new();
@@ -486,6 +500,26 @@ impl Store {
     pub fn create_agent(&self, v: &Value, actor: &str) -> Result<AgentRow> {
         let name = agent_name(req_str(v, "name")?)?;
         let settings = self.settings()?;
+        let requested_tool = v.get("tool").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty());
+        let tool = match requested_tool {
+            Some(tool) => {
+                check_tool(tool)?;
+                self.runtime(tool).map_err(|e| {
+                    if e.code == "NOT_FOUND" {
+                        bad(format!("Runtime \"{tool}\" doesn't exist. Pick one in Settings → Runtimes."))
+                    } else {
+                        e
+                    }
+                })?;
+                tool.to_owned()
+            }
+            None => {
+                self.runtime(&settings.default_tool).map_err(|_| {
+                    bad("Pick a runtime for this agent: this desk has no default runtime yet.")
+                })?;
+                settings.default_tool.clone()
+            }
+        };
         let base = slug(&name);
         let base = if base.is_empty() { "agent".to_owned() } else { base };
         let id = self.tx(|c| {
@@ -498,7 +532,7 @@ impl Store {
             let now = now_ms();
             c.execute(
                 "INSERT INTO agents(id,name,tool,permissions,mode,created_at,updated_at) VALUES(?1,?2,?3,?4,'fresh',?5,?5)",
-                params![id, format!("~{id}"), settings.default_tool, settings.default_permissions, now],
+                params![id, format!("~{id}"), tool, settings.default_permissions, now],
             )?;
             let mut fields = v.clone();
             if fields.get("model").is_none() {
@@ -681,10 +715,8 @@ impl Store {
         Ok(ad)
     }
 
-    /// Built-ins: the General and Engineering packs and the Krino assistant always exist; starter
-    /// agents are created once, when there are no agents yet. `coder_tool`: the Coder CLI.
-    pub fn ensure_builtins(&self, coder_tool: &str, assistant_root: &Path) -> Result<()> {
-        let settings = self.settings()?;
+    /// The General and Engineering packs exist on every desk. They carry no runtime choice.
+    pub(crate) fn ensure_builtin_addons_in(c: &Connection) -> Result<()> {
         let now = now_ms();
         let general = json!({
             "description": "Domain-neutral scope and reusable project-memory skills.",
@@ -692,89 +724,72 @@ impl Store {
             "skills": ["clarify-scope", "knowledge-distillation"],
             "policies": [],
         });
-        let fresh = self.tx(|c| {
-            Self::ensure_builtin_runtimes_in(c)?;
-            let general_id = {
-                let mut statement = c.prepare("SELECT id,contents,builtin FROM addons")?;
-                let rows = statement.query_map([], |row| {
-                    let contents: String = row.get(1)?;
-                    Ok((row.get::<_, String>(0)?, contents, row.get::<_, i64>(2)? != 0))
-                })?.collect::<rusqlite::Result<Vec<_>>>()?;
-                let installed = rows.iter().find_map(|(id, contents, builtin)| {
-                    let value: Value = serde_json::from_str(contents).ok()?;
-                    (*builtin && value["embedded_pack"] == "general").then(|| id.clone())
-                });
-                installed.unwrap_or_else(|| {
-                    let existing: std::collections::HashSet<&str> =
-                        rows.iter().map(|(id, _, _)| id.as_str()).collect();
-                    let mut suffix = 0usize;
-                    loop {
-                        let candidate = match suffix {
-                            0 => GENERAL.to_owned(),
-                            1 => "krino-general-skills".to_owned(),
-                            n => format!("krino-general-skills-{n}"),
-                        };
-                        if !existing.contains(candidate.as_str()) {
-                            break candidate;
-                        }
-                        suffix += 1;
+        let general_id = {
+            let mut statement = c.prepare("SELECT id,contents,builtin FROM addons")?;
+            let rows = statement.query_map([], |row| {
+                let contents: String = row.get(1)?;
+                Ok((row.get::<_, String>(0)?, contents, row.get::<_, i64>(2)? != 0))
+            })?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let installed = rows.iter().find_map(|(id, contents, builtin)| {
+                let value: Value = serde_json::from_str(contents).ok()?;
+                (*builtin && value["embedded_pack"] == "general").then(|| id.clone())
+            });
+            installed.unwrap_or_else(|| {
+                let existing: std::collections::HashSet<&str> =
+                    rows.iter().map(|(id, _, _)| id.as_str()).collect();
+                let mut suffix = 0usize;
+                loop {
+                    let candidate = match suffix {
+                        0 => GENERAL.to_owned(),
+                        1 => "krino-general-skills".to_owned(),
+                        n => format!("krino-general-skills-{n}"),
+                    };
+                    if !existing.contains(candidate.as_str()) {
+                        break candidate;
                     }
-                })
-            };
-            c.execute(
-                "INSERT INTO addons(id,name,kind,version,source,path,contents,builtin,created_at,updated_at)
-                 VALUES(?1,'General skills','pack','1',?2,NULL,?3,1,?4,?4)
-                 ON CONFLICT(id) DO UPDATE SET version=excluded.version,contents=excluded.contents,builtin=1
-                 WHERE addons.builtin=1",
-                params![general_id, json!({"from":"builtin"}).to_string(), general.to_string(), now],
-            )?;
-            let blueprint = pr_driven_delivery_blueprint(&general_id)?;
-            c.execute(
-                "INSERT INTO addons(id,name,kind,version,source,path,contents,builtin,created_at,updated_at)
-                 VALUES(?1,'Engineering pack','pack','2',?2,NULL,?3,1,?4,?4)
-                 ON CONFLICT(id) DO UPDATE SET version=excluded.version,contents=excluded.contents,builtin=1
-                 WHERE addons.builtin=1",
-                params![ENGINEERING, json!({"from": "builtin"}).to_string(), json!({
-                    "description": "For agents that work in git repositories.",
-                    "skills": ["tech-design"],
-                    "blueprints": [blueprint],
-                    "policies": [
-                        "Pushing needs your approval: git push is denied unless you allow publishing for that run",
-                        "Missions can run in their own git worktree and branch",
-                        "Publishing includes pushing branches and opening or updating pull requests",
-                    ],
-                }).to_string(), now],
-            )?;
-            let agents: i64 = c.query_row("SELECT COUNT(*) FROM agents", [], |r| r.get(0))?;
-            let fresh = agents == 0;
-            if fresh {
-                let starters: [(&str, &str, &str, &str, &str, &str); 3] = [
-                    ("coder", "Coder", "Implements, fixes and tests changes in code repositories.",
-                        "Work in the project folder you're given. Make focused changes that follow the repository's own conventions and agent instructions, and run the relevant tests or checks before you report. Say exactly what you changed and how you verified it.",
-                        coder_tool, "guarded"),
-                    ("writer", "Writer", "Researches topics and writes clear documents, plans and summaries.",
-                        "Write in plain, concise English for the audience the mission names. Save documents in the project folder, cite your sources, and say what you couldn't verify.",
-                        "copilot", "guarded"),
-                    ("analyst", "Analyst", "Investigates data, incidents and systems, and reports findings with evidence.",
-                        "Investigate before you conclude. Use the data sources and tools you have, show the queries or evidence behind each finding, and keep facts apart from hypotheses. Don't change anything.",
-                        "copilot", "read-only"),
-                ];
-                for (id, name, role, instructions, tool, permissions) in starters {
-                    c.execute(
-                        "INSERT INTO agents(id,name,role,instructions,tool,model,permissions,mode,created_at,updated_at)
-                         VALUES(?1,?2,?3,?4,?5,?6,?7,'fresh',?8,?8)",
-                        params![id, name, role, instructions, tool, settings.default_model, permissions, now],
-                    )?;
+                    suffix += 1;
                 }
-                c.execute(
-                    "INSERT OR IGNORE INTO agent_addons(agent_id,addon_id)
-                     SELECT 'coder',id FROM addons WHERE id=?1 AND builtin=1",
-                    [ENGINEERING],
-                )?;
-            }
-            let has_assistant: Option<String> =
-                c.query_row("SELECT id FROM agents WHERE builtin=?1", [ASSISTANT], |r| r.get(0)).optional()?;
-            if has_assistant.is_none() {
+            })
+        };
+        c.execute(
+            "INSERT INTO addons(id,name,kind,version,source,path,contents,builtin,created_at,updated_at)
+             VALUES(?1,'General skills','pack','1',?2,NULL,?3,1,?4,?4)
+             ON CONFLICT(id) DO UPDATE SET version=excluded.version,contents=excluded.contents,builtin=1
+             WHERE addons.builtin=1",
+            params![general_id, json!({"from":"builtin"}).to_string(), general.to_string(), now],
+        )?;
+        let blueprint = pr_driven_delivery_blueprint(&general_id)?;
+        c.execute(
+            "INSERT INTO addons(id,name,kind,version,source,path,contents,builtin,created_at,updated_at)
+             VALUES(?1,'Engineering pack','pack','2',?2,NULL,?3,1,?4,?4)
+             ON CONFLICT(id) DO UPDATE SET version=excluded.version,contents=excluded.contents,builtin=1
+             WHERE addons.builtin=1",
+            params![ENGINEERING, json!({"from": "builtin"}).to_string(), json!({
+                "description": "For agents that work in git repositories.",
+                "skills": ["tech-design"],
+                "blueprints": [blueprint],
+                "policies": [
+                    "Pushing needs your approval: git push is denied unless you allow publishing for that run",
+                    "Missions can run in their own git worktree and branch",
+                    "Publishing includes pushing branches and opening or updating pull requests",
+                ],
+            }).to_string(), now],
+        )?;
+        Ok(())
+    }
+
+    /// The Krino assistant always exists. `tool` is the runtime it should use: a fresh desk has
+    /// no runtimes yet, so the assistant is created with the placeholder the settings name and is
+    /// moved to the primary runtime as soon as onboarding creates it.
+    pub(crate) fn ensure_assistant_in(c: &Connection, assistant_root: &Path, tool: &str) -> Result<()> {
+        let settings = Self::settings_in(c)?;
+        let now = now_ms();
+        Self::ensure_builtin_addons_in(c)?;
+        let current: Option<(String, String)> = c
+            .query_row("SELECT id,tool FROM agents WHERE builtin=?1", [ASSISTANT], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        match current {
+            None => {
                 std::fs::create_dir_all(assistant_root)?;
                 let ws = Self::workspace_id_in(c, &assistant_root.to_string_lossy())?;
                 c.execute("UPDATE workspaces SET name='Krino', about='Where the Krino assistant works.' WHERE id=?1", [ws])?;
@@ -788,11 +803,150 @@ impl Store {
                      VALUES(?1,?2,?3,'',?4,?5,'guarded','standing',?6,?1,?7,?7)",
                     params![ASSISTANT, name,
                         "Runs Krino for you through conversation: sets up agents and add-ons, gives missions, creates schedules and checks on everything.",
-                        settings.default_tool, settings.default_model, ws, now],
+                        tool, settings.default_model, ws, now],
                 )?;
                 Self::audit_in(c, "krino", "agent.create", ASSISTANT, "built in")?;
             }
-            Self::refresh_assistant_workspace_in(c,&settings.names(),&settings.names())?;
+            Some((id, existing)) => {
+                let missing = match Self::runtime_in(c, &existing) {
+                    Ok(_) => false,
+                    Err(e) if e.code == "NOT_FOUND" => true,
+                    Err(e) => return Err(e),
+                };
+                if missing && existing != tool {
+                    c.execute("UPDATE agents SET tool=?2, updated_at=?3 WHERE id=?1", params![id, tool, now])?;
+                }
+            }
+        }
+        Self::refresh_assistant_workspace_in(c, &settings.names(), &settings.names())
+    }
+
+    pub fn ensure_assistant(&self, assistant_root: &Path) -> Result<()> {
+        let tool = self.settings()?.default_tool;
+        self.tx(|c| Self::ensure_assistant_in(c, assistant_root, &tool))?;
+        self.notify();
+        Ok(())
+    }
+
+    /// (default name, role, instructions, permissions) for the three starter cards.
+    pub fn starter_template(template: &str) -> Option<(&'static str, &'static str, &'static str, &'static str)> {
+        match template {
+            "coder" => Some((
+                "Coder",
+                "Implements, fixes and tests changes in code repositories.",
+                "Work in the project folder you're given. Make focused changes that follow the repository's own conventions and agent instructions, and run the relevant tests or checks before you report. Say exactly what you changed and how you verified it.",
+                "guarded",
+            )),
+            "writer" => Some((
+                "Writer",
+                "Researches topics and writes clear documents, plans and summaries.",
+                "Write in plain, concise English for the audience the mission names. Save documents in the project folder, cite your sources, and say what you couldn't verify.",
+                "guarded",
+            )),
+            "analyst" => Some((
+                "Analyst",
+                "Investigates data, incidents and systems, and reports findings with evidence.",
+                "Investigate before you conclude. Use the data sources and tools you have, show the queries or evidence behind each finding, and keep facts apart from hypotheses. Don't change anything.",
+                "read-only",
+            )),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn seed_starter_in(c: &Connection, spec: &StarterSpec, actor: &str) -> Result<String> {
+        let (default_name, role, instructions, permissions) =
+            Self::starter_template(&spec.template).ok_or_else(|| bad(format!("Unknown starter template \"{}\"", spec.template)))?;
+        let name = agent_name(spec.name.as_deref().unwrap_or(default_name))?;
+        let permissions = spec.permissions.as_deref().unwrap_or(permissions);
+        check_permissions(permissions)?;
+        Self::runtime_in(c, &spec.runtime).map_err(|e| {
+            if e.code == "NOT_FOUND" {
+                bad(format!("Pick an existing runtime for {name}; \"{}\" no longer exists", spec.runtime))
+            } else {
+                e
+            }
+        })?;
+        for addon in &spec.addons {
+            let exists: Option<i64> = c.query_row("SELECT 1 FROM addons WHERE id=?1", [addon], |r| r.get(0)).optional()?;
+            if exists.is_none() {
+                return Err(not_found(format!("No add-on {addon}")));
+            }
+        }
+        let base = slug(&name);
+        let base = if base.is_empty() { "agent".to_owned() } else { base };
+        let mut id = base.clone();
+        let mut n = 2;
+        while c.query_row("SELECT 1 FROM agents WHERE id=?1", [&id], |r| r.get::<_, i64>(0)).optional()?.is_some() {
+            id = format!("{base}-{n}");
+            n += 1;
+        }
+        let now = now_ms();
+        c.execute(
+            "INSERT INTO agents(id,name,role,instructions,tool,model,permissions,mode,created_at,updated_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,'fresh',?8,?8)",
+            params![
+                id,
+                name,
+                spec.role.as_deref().unwrap_or(role),
+                spec.instructions.as_deref().unwrap_or(instructions),
+                spec.runtime,
+                spec.model,
+                permissions,
+                now
+            ],
+        )?;
+        for addon in &spec.addons {
+            c.execute("INSERT OR IGNORE INTO agent_addons(agent_id,addon_id) VALUES(?1,?2)", params![id, addon])?;
+        }
+        Self::audit_in(c, actor, "agent.create", &id, &name)?;
+        Ok(id)
+    }
+
+    /// Create one selected starter agent during onboarding.
+    #[allow(dead_code)] // The wizard applies starters inside its own transaction; this is the
+    // single-agent form for callers that are not already inside one.
+    pub fn seed_starter(&self, spec: &StarterSpec, actor: &str) -> Result<AgentRow> {
+        let id = self.tx(|c| Self::seed_starter_in(c, spec, actor))?;
+        self.notify();
+        self.agent(&id)
+    }
+
+    /// Test-only: the historical "assistant plus three starters" helper, so fixtures keep the
+    /// agents and runtime rows they were written against. Production uses onboarding.
+    #[cfg(test)]
+    pub fn ensure_builtins(&self, coder_tool: &str, assistant_root: &Path) -> Result<()> {
+        let settings = self.settings()?;
+        let now = now_ms();
+        let fresh = self.tx(|c| {
+            Self::seed_builtin_runtimes_in(c)?;
+            Self::ensure_builtin_addons_in(c)?;
+            let agents: i64 = c.query_row("SELECT COUNT(*) FROM agents", [], |r| r.get(0))?;
+            let fresh = agents == 0;
+            if fresh {
+                for (id, name, role, instructions, tool, permissions) in [
+                    ("coder", "Coder", "Implements, fixes and tests changes in code repositories.",
+                        "Work in the project folder you're given. Make focused changes that follow the repository's own conventions and agent instructions, and run the relevant tests or checks before you report. Say exactly what you changed and how you verified it.",
+                        coder_tool, "guarded"),
+                    ("writer", "Writer", "Researches topics and writes clear documents, plans and summaries.",
+                        "Write in plain, concise English for the audience the mission names. Save documents in the project folder, cite your sources, and say what you couldn't verify.",
+                        "copilot", "guarded"),
+                    ("analyst", "Analyst", "Investigates data, incidents and systems, and reports findings with evidence.",
+                        "Investigate before you conclude. Use the data sources and tools you have, show the queries or evidence behind each finding, and keep facts apart from hypotheses. Don't change anything.",
+                        "copilot", "read-only"),
+                ] {
+                    c.execute(
+                        "INSERT INTO agents(id,name,role,instructions,tool,model,permissions,mode,created_at,updated_at)
+                         VALUES(?1,?2,?3,?4,?5,?6,?7,'fresh',?8,?8)",
+                        params![id, name, role, instructions, tool, settings.default_model, permissions, now],
+                    )?;
+                }
+                c.execute(
+                    "INSERT OR IGNORE INTO agent_addons(agent_id,addon_id)
+                     SELECT 'coder',id FROM addons WHERE id=?1 AND builtin=1",
+                    [ENGINEERING],
+                )?;
+            }
+            Self::ensure_assistant_in(c, assistant_root, &settings.default_tool)?;
             Ok(fresh)
         })?;
         if fresh {

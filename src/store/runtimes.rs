@@ -327,7 +327,10 @@ pub fn runtime_driver_specs() -> Value {
 }
 
 impl Store {
-    pub(crate) fn ensure_builtin_runtimes_in(c: &Connection) -> Result<()> {
+    /// Test-only seeding of the two historical built-in runtimes. Production desks create
+    /// runtimes during onboarding; nothing re-creates rows behind the operator's back.
+    #[cfg(test)]
+    pub(crate) fn seed_builtin_runtimes_in(c: &Connection) -> Result<()> {
         let now = now_ms();
         for (id, name, driver) in [
             ("copilot", "GitHub Copilot CLI", "copilot"),
@@ -357,15 +360,18 @@ impl Store {
         Ok(self.runtimes()?.iter().map(RuntimeRow::to_public_json).collect())
     }
 
+    pub(crate) fn runtime_in(c: &Connection, id: &str) -> Result<RuntimeRow> {
+        c.query_row(
+            &format!("SELECT {RUNTIME_COLS} FROM runtimes WHERE id=?1"),
+            [id],
+            runtime_row,
+        )
+        .optional()?
+        .ok_or_else(|| not_found(format!("No runtime {id}")))
+    }
+
     pub fn runtime(&self, id: &str) -> Result<RuntimeRow> {
-        self.db()
-            .query_row(
-                &format!("SELECT {RUNTIME_COLS} FROM runtimes WHERE id=?1"),
-                [id],
-                runtime_row,
-            )
-            .optional()?
-            .ok_or_else(|| not_found(format!("No runtime {id}")))
+        Self::runtime_in(&self.db(), id)
     }
 
     /// Resolve the runtime a run will launch. A row that no longer exists is a configuration
@@ -419,7 +425,7 @@ impl Store {
             .and_then(|s| serde_json::from_str::<ModelTiers>(&s).ok())
     }
 
-    pub fn create_runtime(&self, body: &Value, actor: &str) -> Result<RuntimeRow> {
+    pub(crate) fn create_runtime_in(c: &Connection, body: &Value, actor: &str) -> Result<String> {
         let name = req_str(body, "name")?;
         if name.chars().count() > 80 || name.chars().any(|c| c.is_control()) {
             return Err(bad("Runtime name must be 1-80 printable characters"));
@@ -428,30 +434,32 @@ impl Store {
         let config = validate_runtime_config(driver, body.get("config").unwrap_or(&json!({})), None)?;
         let tiers = validate_tiers(body.get("tiers"))?;
         let now = now_ms();
-        let id = self.tx(|c| {
-            let base = slugify_runtime(name);
-            let mut candidate = base.clone();
-            let mut n = 2usize;
-            while c.query_row("SELECT EXISTS(SELECT 1 FROM runtimes WHERE id=?1)", [&candidate], |r| r.get::<_, bool>(0))? {
-                candidate = format!("{base}-{n}");
-                n += 1;
-            }
-            c.execute(
-                "INSERT INTO runtimes(id,name,driver,config,tiers,models,status,builtin,created_at,updated_at)
-                 VALUES(?1,?2,?3,?4,?5,'[]','{}',0,?6,?6)",
-                params![
-                    candidate,
-                    name,
-                    driver,
-                    config.to_string(),
-                    serde_json::to_string(&tiers)?,
-                    now
-                ],
-            )
-            .map_err(|_| conflict("RUNTIME_EXISTS", format!("A runtime named \"{name}\" already exists")))?;
-            Self::audit_in(c, actor, "runtime.create", &candidate, &format!("{driver} ({name})"))?;
-            Ok(candidate)
-        })?;
+        let base = slugify_runtime(name);
+        let mut candidate = base.clone();
+        let mut n = 2usize;
+        while c.query_row("SELECT EXISTS(SELECT 1 FROM runtimes WHERE id=?1)", [&candidate], |r| r.get::<_, bool>(0))? {
+            candidate = format!("{base}-{n}");
+            n += 1;
+        }
+        c.execute(
+            "INSERT INTO runtimes(id,name,driver,config,tiers,models,status,builtin,created_at,updated_at)
+             VALUES(?1,?2,?3,?4,?5,'[]','{}',0,?6,?6)",
+            params![
+                candidate,
+                name,
+                driver,
+                config.to_string(),
+                serde_json::to_string(&tiers)?,
+                now
+            ],
+        )
+        .map_err(|_| conflict("RUNTIME_EXISTS", format!("A runtime named \"{name}\" already exists")))?;
+        Self::audit_in(c, actor, "runtime.create", &candidate, &format!("{driver} ({name})"))?;
+        Ok(candidate)
+    }
+
+    pub fn create_runtime(&self, body: &Value, actor: &str) -> Result<RuntimeRow> {
+        let id = self.tx(|c| Self::create_runtime_in(c, body, actor))?;
         self.notify();
         self.runtime(&id)
     }
@@ -510,33 +518,58 @@ impl Store {
         self.runtime(id)
     }
 
-    pub fn delete_runtime(&self, id: &str, actor: &str) -> Result<()> {
+    /// Remove a runtime. Agents (and the default CLI) that still point at it must be moved in the
+    /// same transaction with `reassign = Some(<existing runtime id>)`; the refusal names the
+    /// agents so the operator can decide where they go.
+    pub fn delete_runtime(&self, id: &str, actor: &str, reassign: Option<&str>) -> Result<()> {
         let rt = self.runtime(id)?;
-        if rt.builtin {
-            return Err(bad("Built-in runtimes cannot be removed"));
-        }
+        let reassign = reassign.map(str::trim).filter(|s| !s.is_empty());
         self.tx(|c| {
-            let used_by: Option<String> = c
-                .query_row(
-                    "SELECT name FROM agents WHERE tool=?1 AND archived=0 LIMIT 1",
-                    [id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if let Some(agent_name) = used_by {
+            let mut statement = c.prepare("SELECT name FROM agents WHERE tool=?1 ORDER BY id")?;
+            let agents: Vec<String> = statement
+                .query_map([id], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let mut settings = Self::settings_in(c)?;
+            let is_default = settings.default_tool == id;
+            // Tier overrides are keyed by instance id. They disappear with the instance (or move
+            // with the agents when the operator picks a target).
+            let moved_tiers = settings.runtime_tiers.remove(id);
+            let mut settings_changed = moved_tiers.is_some();
+            if let Some(target) = reassign {
+                if target == id {
+                    return Err(bad("Pick a different runtime to move the agents to"));
+                }
+                Self::runtime_in(c, target)?;
+                if !agents.is_empty() {
+                    c.execute("UPDATE agents SET tool=?2, updated_at=?3 WHERE tool=?1", params![id, target, now_ms()])?;
+                    Self::audit_in(c, actor, "runtime.reassign", id, &format!("{target}: {}", agents.join(", ")))?;
+                }
+                if is_default {
+                    settings.default_tool = target.to_owned();
+                    settings_changed = true;
+                }
+                if let Some(tiers) = moved_tiers {
+                    settings.runtime_tiers.entry(target.to_owned()).or_insert(tiers);
+                }
+            } else if !agents.is_empty() {
                 return Err(conflict(
                     "RUNTIME_IN_USE",
-                    format!("Runtime \"{}\" is still used by agent \"{}\". Switch that agent's CLI first.", rt.name, agent_name),
+                    format!(
+                        "Runtime \"{}\" is still used by {}. Retry with ?reassign=<runtime-id> to move them, or switch those agents in Settings → Runtimes first.",
+                        rt.name,
+                        agents.join(", ")
+                    ),
                 ));
-            }
-            let settings = Self::settings_in(c)?;
-            if settings.default_tool == id {
+            } else if is_default {
                 return Err(conflict(
                     "RUNTIME_IN_USE",
                     format!("Runtime \"{}\" is the default CLI in Settings → Defaults. Pick another default first.", rt.name),
                 ));
             }
             c.execute("DELETE FROM runtimes WHERE id=?1", [id])?;
+            if settings_changed {
+                Self::set_meta_in(c, "settings", &serde_json::to_string(&settings)?)?;
+            }
             Self::audit_in(c, actor, "runtime.delete", id, &rt.name)?;
             Ok(())
         })?;
@@ -611,8 +644,8 @@ mod tests {
         let _ag = s
             .create_agent(&json!({"name": "GPU Coder", "role": "Builds", "tool": r2.id}), "operator")
             .unwrap();
-        assert_eq!(s.delete_runtime(&r2.id, "operator").unwrap_err().code, "RUNTIME_IN_USE");
-        s.delete_runtime(&r1.id, "operator").unwrap();
+        assert_eq!(s.delete_runtime(&r2.id, "operator", None).unwrap_err().code, "RUNTIME_IN_USE");
+        s.delete_runtime(&r1.id, "operator", None).unwrap();
     }
 
     #[test]

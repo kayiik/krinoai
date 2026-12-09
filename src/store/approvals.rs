@@ -952,7 +952,7 @@ mod tests {
 
     fn session(s: &Store, dir: &Path) -> SessionRow {
         if s.agents(false).unwrap().is_empty() {
-            s.create_agent(&json!({"name":"Coder"}), "operator").unwrap();
+            s.ensure_builtins("copilot", &dir.join("assistant")).unwrap();
         }
         s.create_session(NewSession {
             id: None, name: "Approval requester".into(), workspace: dir.to_string_lossy().into(),

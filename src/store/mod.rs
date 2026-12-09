@@ -5,6 +5,7 @@ mod artifacts;
 mod desk;
 mod knowledge;
 mod mail;
+mod onboarding;
 mod questions;
 mod queues;
 mod routine_runs;
@@ -23,6 +24,8 @@ pub use agents::*;
 #[allow(unused_imports)]
 pub use approvals::*;
 pub use artifacts::*;
+#[allow(unused_imports)]
+pub use onboarding::*;
 pub use questions::*;
 pub use queues::*;
 #[allow(unused_imports)]
@@ -220,6 +223,7 @@ CREATE TABLE IF NOT EXISTS runtimes(
   id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, driver TEXT NOT NULL,
   config TEXT NOT NULL DEFAULT '{}', tiers TEXT NOT NULL DEFAULT '{}',
   models TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT '{}',
+  -- "seeded" only (ordering/compatibility): it no longer grants or blocks anything.
   builtin INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 "#;
 
@@ -276,7 +280,26 @@ pub struct Settings {
     pub accent: String,
     /// The agent that runs missions which don't name one.
     pub default_agent: String,
+    /// `pending` until the first-run wizard picks a primary runtime; existing desks are
+    /// migrated to `applied` so they never see the wizard.
+    #[serde(default = "default_onboarding_state")]
+    pub onboarding_state: String,
+    /// `unseeded` | `assistant-only` | `starters`: what the wizard actually created.
+    #[serde(default = "default_agent_seeding")]
+    pub agent_seeding: String,
+    #[serde(default = "default_onboarding_version")]
+    pub onboarding_version: i64,
 }
+
+pub const ONBOARDING_PENDING: &str = "pending";
+pub const ONBOARDING_APPLIED: &str = "applied";
+pub const AGENT_SEEDING_UNSEEDED: &str = "unseeded";
+pub const AGENT_SEEDING_ASSISTANT_ONLY: &str = "assistant-only";
+pub const AGENT_SEEDING_STARTERS: &str = "starters";
+
+fn default_onboarding_state() -> String { ONBOARDING_PENDING.into() }
+fn default_agent_seeding() -> String { AGENT_SEEDING_UNSEEDED.into() }
+fn default_onboarding_version() -> i64 { 1 }
 
 fn default_product_name() -> String { "Krino".into() }
 fn default_home_name() -> String { "Home".into() }
@@ -311,6 +334,9 @@ impl Default for Settings {
             assistant_name: default_assistant_name(),
             accent: default_accent(),
             default_agent: "coder".into(),
+            onboarding_state: default_onboarding_state(),
+            agent_seeding: default_agent_seeding(),
+            onboarding_version: default_onboarding_version(),
         }
     }
 }
@@ -721,6 +747,35 @@ impl Store {
                 )?;
             }
         }
+        // Onboarding is data, not DDL: an install that already has agents keeps them and never
+        // sees the wizard. The guard is written once so a fresh desk whose assistant exists
+        // (but whose operator has not finished setup) stays pending across restarts.
+        let onboarded: Option<String> = tx
+            .query_row("SELECT value FROM meta WHERE key='onboarding_migrated'", [], |r| r.get(0))
+            .optional()?;
+        if onboarded.is_none() {
+            let agents: i64 = tx.query_row("SELECT COUNT(*) FROM agents", [], |r| r.get(0))?;
+            if agents > 0 {
+                let stored: Option<String> = tx
+                    .query_row("SELECT value FROM meta WHERE key='settings'", [], |r| r.get(0))
+                    .optional()?;
+                let mut value: Value = match stored {
+                    Some(raw) => serde_json::from_str(&raw)?,
+                    None => serde_json::to_value(Settings::default())?,
+                };
+                value["onboarding_state"] = json!(ONBOARDING_APPLIED);
+                value["agent_seeding"] = json!(AGENT_SEEDING_STARTERS);
+                value["onboarding_version"] = json!(1);
+                tx.execute(
+                    "INSERT INTO meta(key,value) VALUES('settings',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    params![value.to_string()],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO meta(key,value) VALUES('onboarding_migrated','1') ON CONFLICT(key) DO UPDATE SET value='1'",
+                [],
+            )?;
+        }
         conn.pragma_update(None, "user_version", 8)?;
         tx.commit()?;
         Ok(())
@@ -877,7 +932,15 @@ impl Store {
         if s.max_agents == 0 || s.max_agents > 16 {
             return Err(bad("max_agents must be between 1 and 16"));
         }
-        check_tool(&s.default_tool)?;
+        if patch.get("default_tool").is_some() {
+            Self::runtime_in(&c, &s.default_tool).map_err(|e| {
+                if e.code == "NOT_FOUND" {
+                    bad(format!("Default CLI \"{}\" is not an existing runtime. Pick one in Settings → Runtimes.", s.default_tool))
+                } else {
+                    e
+                }
+            })?;
+        }
         check_permissions(&s.default_permissions)?;
         if patch.get("tier_names").is_some() {
             let mut seen = std::collections::HashSet::new();
@@ -905,8 +968,9 @@ impl Store {
         if let Some(tiers) = &s.model_tiers {
             tiers.validate()?;
         }
-        for (runtime, tiers) in &s.runtime_tiers {
-            check_tool(runtime)?;
+        // `runtime_tiers` is rebuilt from the runtimes table in `settings_in`; every key is a
+        // runtime instance id (not a driver id), so only the tier values need validation here.
+        for tiers in s.runtime_tiers.values() {
             tiers.validate()?;
         }
         if patch.get("default_agent").is_some() {

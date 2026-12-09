@@ -38,7 +38,11 @@
 <nav class="rail" id="rail" aria-label="Main"></nav>
 
 <main id="main" tabindex="-1">
+  <div id="setup-banner" class="setup-banner" hidden></div>
   <div id="view-auth" class="auth" hidden></div>
+  <div id="view-onboarding" class="page onboarding-page" hidden>
+    <div id="onboarding"></div>
+  </div>
 
   <div id="view-inbox" class="page" hidden>
     <div class="page-head">
@@ -699,6 +703,25 @@
       <button type="button" class="btn" data-close>Cancel</button>
       <span class="topbar-spacer"></span>
       <button type="submit" class="btn btn-primary" id="rt-save">Save &amp; test</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="dlg-runtime-move" class="dialog dialog-addon" aria-labelledby="runtime-move-title">
+  <form id="runtime-move-form" class="dialog-body form-grid" novalidate>
+    <div class="dialog-head">
+      <h2 id="runtime-move-title">Move agents to another runtime</h2>
+      <button type="button" class="icon-btn" data-close aria-label="Close"></button>
+    </div>
+    <p class="hint" id="runtime-move-hint"></p>
+    <label class="field">
+      <span>Move to</span>
+      <select name="target"></select>
+    </label>
+    <div class="dialog-foot">
+      <button type="button" class="btn" data-close>Cancel</button>
+      <span class="topbar-spacer"></span>
+      <button type="submit" class="btn btn-primary" id="runtime-move-save">Move and remove</button>
     </div>
   </form>
 </dialog>

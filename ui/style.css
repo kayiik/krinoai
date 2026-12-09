@@ -1500,3 +1500,58 @@ svg.dag { display: block; }
   html { scroll-behavior: auto; }
 }
 
+
+/* ---------- first-run setup ---------- */
+.setup-banner {
+  display: flex; align-items: center; gap: 10px;
+  max-width: 1100px; margin: 12px auto 0; padding: 10px 14px;
+  border: 1px solid var(--accent-border); border-radius: var(--btn-radius);
+  background: var(--soft); color: var(--fg2); font-size: 13.5px;
+}
+.setup-banner[hidden] { display: none; }
+.setup-banner .grow { flex: 1; }
+.onboarding-page { max-width: 880px; margin: 0 auto; }
+.onboarding-steps {
+  display: flex; flex-wrap: wrap; gap: 18px;
+  list-style: none; padding: 0; margin: 0 0 18px;
+  color: var(--muted); font-size: 13px;
+}
+.onboarding-steps li.is-current { color: var(--fg); font-weight: 600; }
+.onboarding-steps li.is-done { color: var(--good); }
+.onboarding-head { display: flex; align-items: center; gap: 12px; margin-bottom: 10px; }
+.onboarding-head .grow { flex: 1; }
+.onboarding-list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 16px; }
+.onboarding-row {
+  display: flex; align-items: center; gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border); border-radius: var(--btn-radius);
+  cursor: pointer;
+}
+.onboarding-row.is-selected {
+  border-color: var(--accent);
+  background: var(--soft);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.onboarding-row > .grow { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+.onboarding-path, .onboarding-version {
+  color: var(--muted); font-size: 12.5px; overflow-wrap: anywhere;
+}
+.onboarding-status {
+  flex: none; padding: 2px 8px; border-radius: 999px;
+  font-size: 11.5px; font-weight: 600;
+  background: var(--surface-2); color: var(--muted);
+}
+.onboarding-status.is-ready { background: var(--run-soft); color: var(--good); }
+.onboarding-status.is-outdated { background: var(--warn-soft); color: var(--warn); }
+.onboarding-status.is-missing { background: var(--surface-2); color: var(--muted); }
+.onboarding-manual { max-width: 640px; margin: 10px 0; }
+.onboarding-check {
+  display: flex; align-items: flex-start; gap: 8px;
+  margin: 10px 0; color: var(--fg2); font-size: 13.5px;
+}
+.onboarding-agents { display: flex; flex-direction: column; gap: 10px; margin: 12px 0; }
+.onboarding-agent-head { display: flex; align-items: flex-start; gap: 10px; cursor: pointer; }
+.onboarding-agent-head .grow { display: flex; flex-direction: column; gap: 2px; }
+.onboarding-agent .form-grid { margin-top: 10px; }
+.onboarding-assistant { display: flex; align-items: center; gap: 12px; margin: 8px 0 18px; }
+.onboarding-assistant .grow { display: flex; flex-direction: column; gap: 2px; flex: 1; }

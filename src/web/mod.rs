@@ -283,6 +283,8 @@ fn router_with_ui_source(app: Shared, source: UiSource) -> Router {
         .route("/api/runtimes", get(list_runtimes).post(create_runtime))
         .route("/api/runtimes/{id}", get(get_runtime).post(update_runtime).delete(delete_runtime))
         .route("/api/runtimes/{id}/test", post(test_runtime))
+        .route("/api/onboarding/scan", get(onboarding_scan))
+        .route("/api/onboarding/apply", post(onboarding_apply))
         .route("/api/harnesses/server/test",post(test_server_harness))
         .route("/api/harnesses/generic/text",post(generic_text))
         .route("/api/artifacts", get(list_artifacts).post(create_artifact))
@@ -707,6 +709,127 @@ async fn get_runtime(State(app): State<Shared>, h: HeaderMap, Path(id): Path<Str
     .await
 }
 
+fn onboarding_templates(
+    settings: &Settings,
+    servers: &[crate::store::RuntimeRow],
+) -> (Vec<Value>, Option<String>) {
+    let opencode = crate::runner::runtime::opencode_status(settings);
+    let copilot = settings.copilot_path.clone().or_else(|| find_copilot().map(|p| p.display().to_string()));
+    let agency = settings.agency_path.clone().or_else(|| find_agency().map(|p| p.display().to_string()));
+    let capabilities = |driver: &str| crate::runner::runtime::driver_capabilities(driver);
+    let cli = |path: Option<String>| {
+        let Some(path) = path else {
+            return (Value::Null, Value::Null, "missing");
+        };
+        if !std::path::Path::new(&path).is_file() {
+            return (json!(path), Value::Null, "missing");
+        }
+        let version = crate::runner::runtime::probe_cli_version(std::path::Path::new(&path));
+        (json!(path), json!(version), "ready")
+    };
+    let mut templates = Vec::new();
+    // A configured server is already a concrete instance; the wizard reuses it instead of
+    // duplicating its URL and credentials.
+    for server in servers.iter().filter(|r| r.driver == "opencode-server") {
+        let status = server.status["status"].as_str().unwrap_or("unknown");
+        templates.push(json!({
+            "driver": "opencode-server",
+            "label": format!("OpenCode Server — {}", server.name),
+            "path": Value::Null,
+            "version": Value::Null,
+            "status": if status == "ready" { "ready" } else { "missing" },
+            "recommended": Value::Null,
+            "auth": {"state": "unknown", "command": "Edit the server URL and credentials in Settings → Runtimes"},
+            "capabilities": capabilities("opencode-server"),
+            "note": server.status["note"].as_str().unwrap_or("Configured server"),
+            "existing_runtime": server.id,
+        }));
+    }
+    let (path, version, status) = (
+        opencode["path"].clone(),
+        opencode["version"].clone(),
+        opencode["status"].as_str().unwrap_or("missing"),
+    );
+    templates.push(json!({
+        "driver": "opencode-acp",
+        "label": "OpenCode (local ACP)",
+        "path": path,
+        "version": version,
+        "status": status,
+        "recommended": opencode["recommended"],
+        "auth": {"state": "unknown", "command": "opencode auth login"},
+        "capabilities": capabilities("opencode-acp"),
+        "note": opencode["note"],
+    }));
+    let (path, version, status) = cli(copilot);
+    templates.push(json!({
+        "driver": "copilot",
+        "label": "GitHub Copilot CLI",
+        "path": path,
+        "version": version,
+        "status": status,
+        "recommended": Value::Null,
+        "auth": {"state": "unknown", "command": "Sign in with the Copilot CLI (/login)"},
+        "capabilities": capabilities("copilot"),
+    }));
+    let (path, version, status) = cli(agency);
+    templates.push(json!({
+        "driver": "agency",
+        "label": "Agency",
+        "path": path,
+        "version": version,
+        "status": status,
+        "recommended": Value::Null,
+        "auth": {"state": "unknown", "command": "Sign in to Agency"},
+        "capabilities": capabilities("agency"),
+    }));
+    templates.push(json!({
+        "driver": "custom-acp",
+        "label": "Custom ACP CLI",
+        "path": Value::Null,
+        "version": Value::Null,
+        "status": "missing",
+        "recommended": Value::Null,
+        "auth": {"state": "unknown", "command": "Configure the CLI's own credentials"},
+        "capabilities": capabilities("custom-acp"),
+        "note": "Point at any local CLI that speaks the Agent Client Protocol.",
+    }));
+    let recommended = templates
+        .iter()
+        .find(|template| template["status"] == "ready")
+        .and_then(|template| template["driver"].as_str())
+        .map(str::to_owned);
+    (templates, recommended)
+}
+
+async fn onboarding_scan(State(app): State<Shared>, h: HeaderMap) -> ApiResult {
+    operator(&app, &h)?;
+    let a = app.clone();
+    blocking(move || {
+        let settings = a.store.settings()?;
+        let (templates, recommended) = onboarding_templates(&settings, &a.store.runtimes()?);
+        Ok(Json(json!({
+            "templates": templates,
+            "recommended_primary": recommended,
+            "onboarding_state": settings.onboarding_state,
+            "agent_seeding": settings.agent_seeding,
+        })))
+    })
+    .await
+}
+
+async fn onboarding_apply(State(app): State<Shared>, h: HeaderMap, Json(body): Json<Value>) -> ApiResult {
+    operator(&app, &h)?;
+    direct_operator()?;
+    let a = app.clone();
+    blocking(move || {
+        let onboarding = a.store.apply_onboarding(&body, "operator")?;
+        let settings = settings_payload(&a.store.settings()?)?;
+        Ok(Json(json!({"onboarding": onboarding, "settings": settings})))
+    })
+    .await
+}
+
 async fn create_runtime(State(app): State<Shared>, h: HeaderMap, Json(body): Json<Value>) -> ApiResult {
     operator(&app, &h)?;
     direct_operator()?;
@@ -747,12 +870,18 @@ async fn update_runtime(State(app): State<Shared>, h: HeaderMap, Path(id): Path<
     .await
 }
 
-async fn delete_runtime(State(app): State<Shared>, h: HeaderMap, Path(id): Path<String>) -> ApiResult {
+async fn delete_runtime(
+    State(app): State<Shared>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
     operator(&app, &h)?;
     direct_operator()?;
+    let reassign = q.get("reassign").cloned();
     let a = app.clone();
     blocking(move || {
-        a.store.delete_runtime(&id, "operator")?;
+        a.store.delete_runtime(&id, "operator", reassign.as_deref())?;
         Ok(Json(json!({"ok": true, "deleted": id})))
     })
     .await

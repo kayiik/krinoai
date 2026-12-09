@@ -239,9 +239,9 @@ async fn serve(
     if patch.as_object().is_some_and(|o| !o.is_empty()) {
         store.update_settings(&patch)?;
     }
-    let settings = store.settings()?;
-    let coder_tool = if settings.agency_path.is_some() || runner::find_agency().is_some() { "agency" } else { "copilot" };
-    store.ensure_builtins(coder_tool, &root.join("assistant"))?;
+    // The wizard creates the primary runtime; before that the assistant exists but points at
+    // the placeholder default. Nothing here chooses a CLI on the operator's behalf.
+    store.ensure_assistant(&root.join("assistant"))?;
     let tokens = Arc::new(app::Tokens::default());
     let listener = tokio::net::TcpListener::bind((bind, port))
         .await
