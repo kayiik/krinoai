@@ -310,11 +310,14 @@ purpose is tests. Split it:
 
 Changes:
 
-1. Add a launch-time helper `resolve_runtime(agent, settings) -> Result<RuntimeRow>`
-   that errors with `RUNTIME_MISSING` instead of falling back.
-2. Replace every literal comparison with `runtime.driver`.
-3. Thread `&RuntimeRow` into `harness_for`, profile building, and executable
-   resolution. Keep `ensure_builtin_runtimes_in` unchanged in this stage.
+1. Add a launch-time helper `Store::launch_runtime(id) -> Result<RuntimeRow>`
+   that resolves the row and maps `NOT_FOUND` to `RUNTIME_MISSING` instead of
+   falling back.
+2. Replace every literal comparison with `runtime.driver`; profiles, harnesses
+   and executable resolution receive the driver, never the runtime id.
+3. Thread the driver into `profile_for`, profile building, and harness
+   selection. `RuntimeRow` itself already reaches executable resolution and
+   `driver_capabilities`.
 4. Keep instance ids `copilot` and `agency` resolving exactly as today, so the
    existing DB, agents and tests are untouched.
 

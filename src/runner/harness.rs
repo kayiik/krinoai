@@ -65,8 +65,8 @@ pub(super) fn workflow_command_representable(cmd: &Command) -> bool {
 struct CopilotHarness<'a>(&'a Path);
 struct AgencyHarness<'a>(&'a Path);
 
-pub(super) fn native<'a>(tool: &str, exe: &'a Path) -> Result<Box<dyn Harness + 'a>> {
-    match tool {
+pub(super) fn native<'a>(driver: &str, exe: &'a Path) -> Result<Box<dyn Harness + 'a>> {
+    match driver {
         "copilot" => Ok(Box::new(CopilotHarness(exe))),
         "agency" => Ok(Box::new(AgencyHarness(exe))),
         _ => Err(bad("Unsupported native session harness")),

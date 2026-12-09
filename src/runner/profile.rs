@@ -147,49 +147,49 @@ fn env_list(name: &str, extra: Vec<String>) -> Option<(String, String)> {
     Some((name.to_owned(), all.join(",")))
 }
 
-/// What a run of `agent` with CLI `tool` gets. With `write`, the profile is (re)written to
+/// What a run of `agent` with CLI driver `driver` gets. With `write`, the profile is (re)written to
 /// a launch-owned `<state>/run/<uuid>/profile/` first; the agent page's preview doesn't write. `resumed`: the run
 /// continues a conversation, which doesn't get `--plugin-dir` plugins back, so their skills come
 /// through COPILOT_SKILLS_DIRS instead.
 #[cfg(test)]
-pub fn prepare(store: &Store, agent: &AgentRow, tool: &str, names: &Names, write: bool, resumed: bool) -> Result<Launch> {
-    let agency_loads = if tool == "agency" { addons::agency_plugin_names() } else { Default::default() };
-    prepare_with(store, agent, tool, names, write, resumed, &agency_loads)
+pub fn prepare(store: &Store, agent: &AgentRow, driver: &str, names: &Names, write: bool, resumed: bool) -> Result<Launch> {
+    let agency_loads = if driver == "agency" { addons::agency_plugin_names() } else { Default::default() };
+    prepare_with(store, agent, driver, names, write, resumed, &agency_loads)
 }
 
 /// `prepare`, given the plugins Agency loads by itself.
 #[allow(clippy::too_many_arguments)]
 #[cfg(test)]
-fn prepare_with(store: &Store, agent: &AgentRow, tool: &str, names: &Names, write: bool, resumed: bool, agency_loads: &std::collections::HashSet<String>) -> Result<Launch> {
+fn prepare_with(store: &Store, agent: &AgentRow, driver: &str, names: &Names, write: bool, resumed: bool, agency_loads: &std::collections::HashSet<String>) -> Result<Launch> {
     let input=Store::profile_inputs_in(&store.db(),agent)?;
     let dir=if write {store.root.join("run").join(new_uuid()).join("profile")}
         else {store.root.join("profiles").join(&agent.id)};
-    prepare_checked(&dir,input,tool,names,write,resumed,agency_loads)
+    prepare_checked(&dir,input,driver,names,write,resumed,agency_loads)
 }
 
-pub(crate) fn preview_snapshot(root: &std::path::Path, input: ProfileInputs, tool: &str, names: &Names) -> Result<Launch> {
-    let loads = if tool == "agency" { addons::agency_plugin_names() } else { Default::default() };
-    prepare_checked(&root.join("profiles").join(&input.agent.id),input,tool,names,false,false,&loads)
+pub(crate) fn preview_snapshot(root: &std::path::Path, input: ProfileInputs, driver: &str, names: &Names) -> Result<Launch> {
+    let loads = if driver == "agency" { addons::agency_plugin_names() } else { Default::default() };
+    prepare_checked(&root.join("profiles").join(&input.agent.id),input,driver,names,false,false,&loads)
 }
 
-fn prepare_checked(dir: &std::path::Path, mut input: ProfileInputs, tool: &str, names: &Names, write: bool, resumed: bool,
+fn prepare_checked(dir: &std::path::Path, mut input: ProfileInputs, driver: &str, names: &Names, write: bool, resumed: bool,
     agency_loads: &std::collections::HashSet<String>) -> Result<Launch> {
     let canonical = canonical_dirs(&input.allowed_dirs)?;
     if input.allowed_dirs.iter().any(|dir| !canonical.contains(dir)) {
         return Err(bad("Static directory target changed; reapprove the project or agent allowlist"));
     }
     input.allowed_dirs = canonical;
-    prepare_inputs(dir,&input,tool,names,write,resumed,agency_loads)
+    prepare_inputs(dir,&input,driver,names,write,resumed,agency_loads)
 }
 
-pub(crate) fn prepare_snapshot(root: &std::path::Path, input: &ProfileInputs, tool: &str, names: &Names, resumed: bool) -> Result<Launch> {
-    let agency_loads=if tool=="agency" {addons::agency_plugin_names()} else {Default::default()};
+pub(crate) fn prepare_snapshot(root: &std::path::Path, input: &ProfileInputs, driver: &str, names: &Names, resumed: bool) -> Result<Launch> {
+    let agency_loads=if driver=="agency" {addons::agency_plugin_names()} else {Default::default()};
     let dir=root.join("run").join(new_uuid()).join("profile");
-    prepare_inputs(&dir,input,tool,names,true,resumed,&agency_loads)
+    prepare_inputs(&dir,input,driver,names,true,resumed,&agency_loads)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn prepare_inputs(dir: &std::path::Path, input: &ProfileInputs, tool: &str, names: &Names, write: bool, resumed: bool,
+fn prepare_inputs(dir: &std::path::Path, input: &ProfileInputs, driver: &str, names: &Names, write: bool, resumed: bool,
     agency_loads: &std::collections::HashSet<String>) -> Result<Launch> {
     let agent=&input.agent;
     let attached=&input.attached;
@@ -263,7 +263,7 @@ fn prepare_inputs(dir: &std::path::Path, input: &ProfileInputs, tool: &str, name
         match a.kind.as_str() {
             "plugin" => {
                 let native_name = a.contents["plugin_name"].as_str().unwrap_or(&a.name);
-                let agency_has = tool == "agency" && (agency_loads.contains(&native_name.to_lowercase()) || agency_loads.contains(&a.id));
+                let agency_has = driver == "agency" && (agency_loads.contains(&native_name.to_lowercase()) || agency_loads.contains(&a.id));
                 let agency_owns = agency_has && a.source["from"] == "agency";
                 // Only a plugin imported from Agency is the one Agency loads itself; an add-on of the
                 // same name from elsewhere (your own offshoot) is passed, and the clash is shown.
@@ -323,6 +323,7 @@ fn prepare_inputs(dir: &std::path::Path, input: &ProfileInputs, tool: &str, name
     // Native snapshots already carry validated effective grants; do not resolve their operands again.
     let allowed_dirs = &input.allowed_dirs;
     l.preview = json!({
+        "driver": driver,
         "skills": skills, "agents": subagents, "mcp_servers": servers, "host_tools": host_tools, "policies": policies,
         "disabled_mcp_servers": disabled,
         "flags": flags, "loaded_by_agency": skipped, "conflicts": conflicts, "notes": notes, "profile": dir.to_string_lossy(),

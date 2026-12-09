@@ -83,7 +83,7 @@ pub fn definitions(names: &Names, assistant: bool, host_tools: &[String]) -> Val
         // ---- Krino coordination ----
         tool("state", "Call first. Your mission, dependencies and full child results, decisions, team, project, claims and messages. Give mission to read another mission you own without switching your current work.", obj(&[], json!({"mission":{"type":["integer","string"],"description":"Optional owned mission id or T-n; omitted means current mission"}}))),
         tool("start_session", &start_session,
-            obj(&["workspace"], json!({"workspace": s("Absolute folder you work in"), "name": s("Short name for this conversation"), "tool": s("copilot or agency")}))),
+            obj(&["workspace"], json!({"workspace": s("Absolute folder you work in"), "name": s("Short name for this conversation"), "tool": s("Runtime id, such as copilot, agency, or one listed in Settings → Runtimes")}))),
         tool("delegate", &delegate,
             obj(&["missions"], json!({"missions": {"type": "array", "items": {"type": "object", "required": ["title"], "properties": {
                 "title": s("Short title"), "brief": s("Everything the agent needs: goal, context, constraints"),

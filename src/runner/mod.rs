@@ -605,7 +605,7 @@ impl Runner {
     pub(crate) fn composed_preview(&self, input: ProfileInputs, settings: &Settings, tool: &Option<String>, model: &Option<String>,
         permissions: &Option<String>) -> Result<Value> {
         let (tool, model, permissions) = run_settings(settings, Some(&input.agent), tool, model, permissions)?;
-        let rt = self.store.runtime_or_builtin(&tool)?;
+        let rt = self.store.launch_runtime(&tool)?;
         let driver = rt.driver.as_str();
         let workspace = input.agent.project.clone();
         let launch = profile::preview_snapshot(&self.store.root,input,driver,&settings.names())?;
@@ -911,10 +911,13 @@ impl Runner {
                 } else {
                     p.agent.name.clone()
                 };
+                // Profiles branch on the driver, never on the runtime id: an instance such as
+                // `agency-work` still gets Agency's plugin loading.
+                let driver = self.store.launch_runtime(&input.session.tool)?.driver;
                 profile::prepare_snapshot(
                     &self.store.root,
                     p,
-                    &input.session.tool,
+                    &driver,
                     &names,
                     !input.first_run,
                 )
@@ -965,7 +968,7 @@ impl Runner {
         self.store.check_queue_activation(session)?;
         let s = self.prepare_workspace(&self.store.session(session)?)?;
         let input=self.store.native_launch_inputs(&s)?;
-        let rt = self.store.runtime_or_builtin(&s.tool)?;
+        let rt = self.store.launch_runtime(&s.tool)?;
         match rt.driver.as_str() {
             "opencode-acp" | "custom-acp" => {
                 return self.launch_acp_runtime(&s, &rt, &input, kind, prompt, consumed, attempt);
@@ -1921,7 +1924,7 @@ impl Runner {
         let s = self.prepare_workspace(s)?;
         let id = s.id.clone();
         let input=self.store.native_launch_inputs(&s)?;
-        let rt = self.store.runtime_or_builtin(&s.tool)?;
+        let rt = self.store.launch_runtime(&s.tool)?;
         if !matches!(rt.driver.as_str(), "copilot" | "agency") {
             return Err(bad(format!("Opening an interactive terminal is not supported for {} ({})", rt.name, rt.driver)));
         }
@@ -2109,6 +2112,48 @@ mod tests {
         let coder = r.store.update_agent("coder",&json!({"model":"tier:workhorse"}),"operator").unwrap();
         let preview = r.agent_preview(&coder).unwrap();
         assert!(preview["flags"].as_array().unwrap().windows(2).any(|w| w == ["--model","mai-code-2"]));
+    }
+
+    #[test]
+    fn a_runtime_instance_prepares_its_driver_not_its_id() {
+        let (store, d) = crate::store::test_store();
+        store.ensure_builtins("copilot", &d.path().join("assistant")).unwrap();
+        let rt = store.create_runtime(&json!({"name":"Copilot Work","driver":"copilot"}), "operator").unwrap();
+        assert_eq!(rt.id, "copilot-work");
+        store.update_agent("coder", &json!({"tool": rt.id}), "operator").unwrap();
+        let r = Runner::new(store.clone(), Arc::new(Tokens::default()), 1);
+        let s = store.create_session(NewSession {
+            name: "lead".into(),
+            workspace: d.path().to_string_lossy().to_string(),
+            origin: "launched",
+            tool: rt.id.clone(),
+            permissions: "guarded".into(),
+            agent_id: Some("coder".into()),
+            ..Default::default()
+        }).unwrap();
+        store.take_pending(&s.id).unwrap();
+        let input = store.native_launch_inputs(&s).unwrap();
+        let launch = r.profile_for(&input).unwrap().expect("coder has a profile");
+        // The instance keeps its own id, but everything that branches on CLI behaviour uses
+        // the driver: otherwise a second Copilot runtime would be treated as an unknown CLI.
+        assert_eq!(launch.preview["driver"], json!("copilot"));
+        let preview = r.agent_preview(&store.agent("coder").unwrap()).unwrap();
+        assert_eq!(preview["tool"], json!("copilot-work"));
+        assert_eq!(preview["runtime_driver"], json!("copilot"));
+        assert_eq!(preview["capabilities"]["transport"], json!("copilot-jsonl"));
+    }
+
+    #[test]
+    fn an_agent_whose_runtime_disappeared_fails_with_runtime_missing() {
+        let (store, d) = crate::store::test_store();
+        store.ensure_builtins("copilot", &d.path().join("assistant")).unwrap();
+        store.update_agent("coder", &json!({"tool":"ghost"}), "operator").unwrap();
+        let r = Runner::new(store.clone(), Arc::new(Tokens::default()), 1);
+        let err = r.agent_preview(&store.agent("coder").unwrap()).unwrap_err();
+        assert_eq!(err.code, "RUNTIME_MISSING");
+        assert!(err.message.contains("ghost"), "{}", err.message);
+        // No ephemeral row is created and no built-in CLI is substituted.
+        assert!(store.runtime("ghost").is_err());
     }
 
     #[test]

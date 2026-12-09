@@ -285,7 +285,9 @@ fn call(app: &Shared, bound: &Bound, caller: Option<SessionRow>, name: &str, arg
     let Some(me) = caller else {
         let ws = req_str(args, "workspace")?;
         let tool = match str_arg(args, "tool") {
-            Some(t @ ("copilot" | "agency")) => t.to_owned(),
+            // Any runtime the desk knows can host a wired session; an unknown id keeps the
+            // historical "other" marker instead of inventing a row.
+            Some(t) if store.runtime(t).is_ok() => t.to_owned(),
             _ => "other".to_owned(),
         };
         let s = store.create_session(NewSession {

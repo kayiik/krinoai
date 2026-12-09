@@ -368,8 +368,27 @@ impl Store {
             .ok_or_else(|| not_found(format!("No runtime {id}")))
     }
 
+    /// Resolve the runtime a run will launch. A row that no longer exists is a configuration
+    /// error the operator can fix; there is deliberately no fallback to a built-in driver (I-4),
+    /// because a silent fallback runs work on a CLI the operator did not choose.
+    pub fn launch_runtime(&self, id: &str) -> Result<RuntimeRow> {
+        self.runtime(id).map_err(|e| {
+            if e.code != "NOT_FOUND" {
+                return e;
+            }
+            Error::new(
+                409,
+                "RUNTIME_MISSING",
+                format!("Runtime \"{id}\" no longer exists. Pick another runtime in Settings → Runtimes, then choose it for this agent, mission or routine."),
+            )
+        })
+    }
+
     /// Resolve a runtime by ID, falling back to synthesizing an ephemeral default for built-in
-    /// driver names (useful for unit tests that skip `ensure_builtins`).
+    /// driver names. Tests that skip `ensure_builtins` use this; production resolves through
+    /// [`Store::launch_runtime`], which never substitutes a different CLI.
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn runtime_or_builtin(&self, id: &str) -> Result<RuntimeRow> {
         if let Ok(rt) = self.runtime(id) {
             return Ok(rt);
@@ -594,5 +613,22 @@ mod tests {
             .unwrap();
         assert_eq!(s.delete_runtime(&r2.id, "operator").unwrap_err().code, "RUNTIME_IN_USE");
         s.delete_runtime(&r1.id, "operator").unwrap();
+    }
+
+    #[test]
+    fn launch_runtime_resolves_instances_and_refuses_missing_rows() {
+        let (s, d) = crate::store::test_store();
+        s.ensure_builtins("copilot", &d.path().join("assistant")).unwrap();
+        let rt = s
+            .create_runtime(&json!({"name": "Copilot Work", "driver": "copilot"}), "operator")
+            .unwrap();
+        let row = s.launch_runtime(&rt.id).unwrap();
+        assert_eq!((row.id.as_str(), row.driver.as_str()), ("copilot-work", "copilot"));
+        // Seeded ids keep resolving exactly as before.
+        assert_eq!(s.launch_runtime("copilot").unwrap().driver, "copilot");
+        // A missing row is an actionable error, not a reason to run another CLI.
+        let missing = s.launch_runtime("ghost").unwrap_err();
+        assert_eq!(missing.code, "RUNTIME_MISSING");
+        assert!(missing.message.contains("ghost"));
     }
 }
