@@ -134,6 +134,11 @@ CREATE INDEX IF NOT EXISTS events_session ON events(session_id, id);
 CREATE TABLE IF NOT EXISTS audit(
   id INTEGER PRIMARY KEY, at INTEGER NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL,
   subject TEXT NOT NULL, detail TEXT NOT NULL, prev_hash TEXT NOT NULL, hash TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS mcp_keys(
+  id TEXT PRIMARY KEY, label TEXT NOT NULL, key_hash TEXT NOT NULL UNIQUE,
+  created_at INTEGER NOT NULL, last_used_at INTEGER, revoked_at INTEGER);
+CREATE UNIQUE INDEX IF NOT EXISTS mcp_keys_active_label ON mcp_keys(label COLLATE NOCASE)
+  WHERE revoked_at IS NULL;
 CREATE TABLE IF NOT EXISTS agents(
   id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, role TEXT NOT NULL DEFAULT '',
   instructions TEXT NOT NULL DEFAULT '', tool TEXT NOT NULL, model TEXT, permissions TEXT NOT NULL,
@@ -702,7 +707,21 @@ impl Store {
                 conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind};"))?;
             }
         }
-        conn.pragma_update(None, "user_version", 7)?;
+        // 7 -> 8: the single pre-0.6 operator MCP key becomes a labelled row, so clients wired
+        // against it keep working and can be revoked individually afterwards.
+        let legacy_key: Option<String> = tx
+            .query_row("SELECT value FROM meta WHERE key='operator_mcp_token_hash'", [], |r| r.get(0))
+            .optional()?;
+        if let Some(hash) = legacy_key.filter(|h| !h.is_empty()) {
+            let keys: i64 = tx.query_row("SELECT COUNT(*) FROM mcp_keys", [], |r| r.get(0))?;
+            if keys == 0 {
+                tx.execute(
+                    "INSERT INTO mcp_keys(id,label,key_hash,created_at) VALUES('k-legacy','default',?1,?2)",
+                    params![hash, now_ms()],
+                )?;
+            }
+        }
+        conn.pragma_update(None, "user_version", 8)?;
         tx.commit()?;
         Ok(())
     }

@@ -2,7 +2,7 @@
 //! login throttling, and operator MCP steering keys.
 use crate::{store::Store, util::*};
 use base64::Engine;
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use sha2::{Digest, Sha256};
 use std::{
     sync::Mutex,
@@ -199,33 +199,174 @@ pub fn clear_cookie_header() -> String {
     format!("{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
 }
 
-/// Operator MCP steering key (separate from worker session tokens & access code).
-pub fn generate_operator_mcp_key(store: &Store) -> Result<String> {
+/// One operator MCP key, without its secret.
+#[derive(Clone, Debug, PartialEq)]
+pub struct McpKey {
+    pub id: String,
+    pub label: String,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+}
+
+/// Upper bound on active operator keys: every request verifies against this table, so an
+/// unbounded set would be a cheap denial of service on the desk.
+pub const MAX_OPERATOR_MCP_KEYS: usize = 20;
+
+fn normalize_mcp_key_label(label: &str) -> Result<String> {
+    let label = label.trim().to_ascii_lowercase();
+    let valid = (1..=32).contains(&label.len())
+        && label
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');
+    if !valid {
+        return Err(bad("A key label is 1-32 characters: a-z, 0-9, - or _"));
+    }
+    Ok(label)
+}
+
+/// Mint a labelled operator key. The secret is returned once and never stored: only its hash is.
+pub fn generate_operator_mcp_key(store: &Store, label: &str) -> Result<(String, String)> {
+    let label = normalize_mcp_key_label(label)?;
     let key = format!("krino_mcp_{}", token());
-    store.set_meta("operator_mcp_token_hash", &sha256_hex(&key))?;
-    Ok(key)
+    let id = format!("k-{}", token().chars().take(12).collect::<String>());
+    let db = store.db();
+    let active: i64 = db.query_row("SELECT COUNT(*) FROM mcp_keys WHERE revoked_at IS NULL", [], |r| r.get(0))?;
+    if active as usize >= MAX_OPERATOR_MCP_KEYS {
+        return Err(bad(format!(
+            "At most {MAX_OPERATOR_MCP_KEYS} operator MCP keys can be active; revoke one first"
+        )));
+    }
+    let taken: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM mcp_keys WHERE label=?1 COLLATE NOCASE AND revoked_at IS NULL)",
+        [&label],
+        |r| r.get(0),
+    )?;
+    if taken {
+        return Err(bad(format!(
+            "An active MCP key labelled \"{label}\" already exists; revoke it or pick another label"
+        )));
+    }
+    db.execute(
+        "INSERT INTO mcp_keys(id,label,key_hash,created_at) VALUES(?1,?2,?3,?4)",
+        params![id, label, sha256_hex(&key), now_ms()],
+    )?;
+    Ok((key, id))
+}
+
+pub fn list_operator_mcp_keys(store: &Store) -> Result<Vec<McpKey>> {
+    let db = store.db();
+    let mut st = db.prepare(
+        "SELECT id,label,created_at,last_used_at FROM mcp_keys WHERE revoked_at IS NULL ORDER BY created_at,label",
+    )?;
+    let rows = st.query_map([], |r| {
+        Ok(McpKey {
+            id: r.get(0)?,
+            label: r.get(1)?,
+            created_at: r.get(2)?,
+            last_used_at: r.get(3)?,
+        })
+    })?;
+    Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
 }
 
 pub fn has_operator_mcp_key(store: &Store) -> bool {
-    store
-        .meta("operator_mcp_token_hash")
+    let active: i64 = {
+        let db = store.db();
+        db.query_row("SELECT COUNT(*) FROM mcp_keys WHERE revoked_at IS NULL", [], |r| r.get(0))
+            .unwrap_or(0)
+    };
+    active > 0
+        || store
+            .meta("operator_mcp_token_hash")
+            .ok()
+            .flatten()
+            .is_some_and(|s| !s.is_empty())
+}
+
+/// Verify a presented operator key. Returns the matching key so the caller can attribute the
+/// request to a client label.
+pub fn verify_operator_mcp_key(store: &Store, presented: &str) -> Option<McpKey> {
+    if presented.is_empty() {
+        return None;
+    }
+    let hash = sha256_hex(presented);
+    let found = {
+        let db = store.db();
+        db.query_row(
+            "SELECT id,label,created_at,last_used_at FROM mcp_keys WHERE key_hash=?1 AND revoked_at IS NULL",
+            [&hash],
+            |r| {
+                Ok(McpKey {
+                    id: r.get(0)?,
+                    label: r.get(1)?,
+                    created_at: r.get(2)?,
+                    last_used_at: r.get(3)?,
+                })
+            },
+        )
+        .optional()
         .ok()
         .flatten()
-        .is_some_and(|s| !s.is_empty())
-}
-
-pub fn revoke_operator_mcp_key(store: &Store) -> Result<()> {
-    store.delete_meta("operator_mcp_token_hash")
-}
-
-pub fn verify_operator_mcp_key(store: &Store, presented: &str) -> bool {
-    if presented.is_empty() {
-        return false;
-    }
-    let Ok(Some(expected)) = store.meta("operator_mcp_token_hash") else {
-        return false;
     };
-    crate::app::same_secret(&sha256_hex(presented), &expected)
+    if let Some(key) = found {
+        // Keep the comparison constant-time even though the lookup already matched by hash.
+        let stored: Option<String> = {
+            let db = store.db();
+            db.query_row("SELECT key_hash FROM mcp_keys WHERE id=?1", [&key.id], |r| r.get(0))
+                .optional()
+                .ok()
+                .flatten()
+        };
+        let Some(stored) = stored else { return None };
+        if !crate::app::same_secret(&hash, &stored) {
+            return None;
+        }
+        let now = now_ms();
+        if key.last_used_at.is_none_or(|t| now.saturating_sub(t) > 60_000) {
+            let db = store.db();
+            let _ = db.execute("UPDATE mcp_keys SET last_used_at=?1 WHERE id=?2", params![now, key.id]);
+        }
+        return Some(key);
+    }
+    // One release of grace for databases whose legacy key was never imported.
+    let legacy = store.meta("operator_mcp_token_hash").ok().flatten()?;
+    crate::app::same_secret(&hash, &legacy).then(|| McpKey {
+        id: "legacy".into(),
+        label: "default".into(),
+        created_at: 0,
+        last_used_at: None,
+    })
+}
+
+/// Revoke one key by id or label. Returns false when no active key matches.
+pub fn revoke_operator_mcp_key(store: &Store, id_or_label: &str) -> Result<bool> {
+    let now = now_ms();
+    let revoked = {
+        let db = store.db();
+        db.execute(
+            "UPDATE mcp_keys SET revoked_at=?1 WHERE revoked_at IS NULL AND (id=?2 OR label=?2 COLLATE NOCASE)",
+            params![now, id_or_label],
+        )?
+    };
+    if revoked > 0 {
+        return Ok(true);
+    }
+    if id_or_label.eq_ignore_ascii_case("default") && store.meta("operator_mcp_token_hash")?.is_some() {
+        store.delete_meta("operator_mcp_token_hash")?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Revoke every active key (the operator asked for a clean slate).
+pub fn revoke_all_operator_mcp_keys(store: &Store) -> Result<usize> {
+    let now = now_ms();
+    let revoked = {
+        let db = store.db();
+        db.execute("UPDATE mcp_keys SET revoked_at=?1 WHERE revoked_at IS NULL", params![now])?
+    };
+    store.delete_meta("operator_mcp_token_hash")?;
+    Ok(revoked)
 }
 
 /// Simple login brute-force limiter (5 consecutive failures -> 15s cooldown).
@@ -288,13 +429,62 @@ mod tests {
         revoke_operator_session(&store, &cookie).unwrap();
         assert!(!verify_operator_session(&store, &cookie));
 
-        let k1 = generate_operator_mcp_key(&store).unwrap();
+        let (k1, id1) = generate_operator_mcp_key(&store, "default").unwrap();
+        assert!(id1.starts_with("k-"));
         assert!(has_operator_mcp_key(&store));
-        assert!(verify_operator_mcp_key(&store, &k1));
-        assert!(!verify_operator_mcp_key(&store, "krino_mcp_wrong"));
-        revoke_operator_mcp_key(&store).unwrap();
+        assert_eq!(verify_operator_mcp_key(&store, &k1).map(|k| k.label), Some("default".into()));
+        assert!(verify_operator_mcp_key(&store, "krino_mcp_wrong").is_none());
+        assert!(revoke_operator_mcp_key(&store, "default").unwrap());
         assert!(!has_operator_mcp_key(&store));
-        assert!(!verify_operator_mcp_key(&store, &k1));
+        assert!(verify_operator_mcp_key(&store, &k1).is_none());
+    }
+
+    #[test]
+    fn operator_keys_are_labelled_and_independently_revocable() {
+        let (store, _dir) = crate::store::test_store();
+        let (claude, _) = generate_operator_mcp_key(&store, "laptop-claude").unwrap();
+        let (opencode, opencode_id) = generate_operator_mcp_key(&store, "Desktop_OpenCode").unwrap();
+        assert_eq!(list_operator_mcp_keys(&store).unwrap().len(), 2);
+        // Labels are normalised, so a client name never needs to match a shell quoting rule.
+        assert_eq!(verify_operator_mcp_key(&store, &opencode).unwrap().label, "desktop_opencode");
+
+        assert!(revoke_operator_mcp_key(&store, "laptop-claude").unwrap());
+        assert!(verify_operator_mcp_key(&store, &claude).is_none(), "the revoked key must stop working");
+        assert_eq!(verify_operator_mcp_key(&store, &opencode).unwrap().id, opencode_id, "the other client is untouched");
+        assert!(!revoke_operator_mcp_key(&store, "laptop-claude").unwrap(), "revoking twice is not an error to report");
+        // A revoked label can be reused, which keeps `--label laptop-claude` useful after a rotation.
+        assert!(generate_operator_mcp_key(&store, "Laptop-Claude").is_ok());
+
+        for bad in ["", "has space", "UPPER ok but this is too long for a label!!", "slash/name"] {
+            assert!(generate_operator_mcp_key(&store, bad).is_err(), "{bad:?} must be rejected");
+        }
+        while list_operator_mcp_keys(&store).unwrap().len() < MAX_OPERATOR_MCP_KEYS {
+            let label = format!("k{}", list_operator_mcp_keys(&store).unwrap().len());
+            generate_operator_mcp_key(&store, &label).unwrap();
+        }
+        let err = generate_operator_mcp_key(&store, "one-too-many").unwrap_err();
+        assert!(err.to_string().contains("At most"), "unexpected error: {err}");
+        assert_eq!(revoke_all_operator_mcp_keys(&store).unwrap(), MAX_OPERATOR_MCP_KEYS);
+        assert!(!has_operator_mcp_key(&store));
+    }
+
+    #[test]
+    fn legacy_single_key_is_imported_as_a_labelled_row() {
+        let legacy = "krino_mcp_legacy_secret";
+        let (store, dir) = crate::store::test_store();
+        store.set_meta("operator_mcp_token_hash", &sha256_hex(legacy)).unwrap();
+        assert!(list_operator_mcp_keys(&store).unwrap().is_empty(), "the fixture must start un-migrated");
+        drop(store);
+
+        let reopened = Store::open(&dir.path().join("state")).unwrap();
+        let keys = list_operator_mcp_keys(&reopened).unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].label, "default");
+        assert_eq!(verify_operator_mcp_key(&reopened, legacy).map(|k| k.label), Some("default".into()));
+        // Re-opening must not duplicate the imported row.
+        drop(reopened);
+        let again = Store::open(&dir.path().join("state")).unwrap();
+        assert_eq!(list_operator_mcp_keys(&again).unwrap().len(), 1);
     }
 
     #[test]

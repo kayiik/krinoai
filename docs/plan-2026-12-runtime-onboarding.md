@@ -175,14 +175,19 @@ Add to `SCHEMA` in `src/store/mod.rs` and bump `user_version` 7 → 8.
 ```sql
 CREATE TABLE IF NOT EXISTS mcp_keys(
   id         TEXT PRIMARY KEY,
-  label      TEXT NOT NULL UNIQUE,
-  key_hash   TEXT NOT NULL,
+  label      TEXT NOT NULL,
+  key_hash   TEXT NOT NULL UNIQUE,
   created_at INTEGER NOT NULL,
   last_used_at INTEGER,
   revoked_at INTEGER
 );
-CREATE INDEX IF NOT EXISTS mcp_keys_hash ON mcp_keys(key_hash);
+CREATE UNIQUE INDEX IF NOT EXISTS mcp_keys_active_label
+  ON mcp_keys(label COLLATE NOCASE) WHERE revoked_at IS NULL;
 ```
+
+The uniqueness rule is a partial index, not a column constraint: a revoked label can be
+reused, so `--label laptop-claude` keeps working after a rotation, while two *active*
+keys can never share a label.
 
 Migration rule (idempotent, inside `migrate()`):
 
@@ -223,7 +228,7 @@ Behaviour:
 krino mcp-key --label laptop-claude     # create; prints key once + snippet
 krino mcp-key --list                    # id, label, created, last used
 krino mcp-key --revoke laptop-claude    # by label or id
-krino mcp-key --revoke --all            # explicit, confirms in prompt
+krino mcp-key --revoke-all              # explicit
 ```
 
 Bare `krino mcp-key` keeps working as `--label default` when no keys exist, and
@@ -231,13 +236,14 @@ errors with a helpful message if keys already exist.
 
 ### B4. Attribution
 
-`Bound::Operator` lives in `src/app.rs:10` and currently carries no payload; note
-`src/mcp/mod.rs:235` compares it with `==` (`if *bound == Bound::Operator`), so
-adding a key id means converting that comparison to a `match`. Audit rows use
-`operator:<label>` as actor.
+`Bound::Operator` now carries the key id and label (`app.rs:11`). Attribution is recorded
+at the MCP boundary: `mcp::call` writes `operator:<label>` / `mcp.api` for every non-GET
+operator call. The web handlers still report actor `operator`, so a full per-key actor
+inside every route is a later refactor — this keeps M1 small while making "which client
+did that" answerable from the hash-chained audit log.
 
-Acceptance: two keys, two clients; revoking one leaves the other working; audit
-shows the labels.
+Acceptance: two keys, two clients; revoking one leaves the other working; the audit log
+shows `operator:<label>` for mutations made through each key.
 
 ### B5. `krino wire` generalization (D-5)
 

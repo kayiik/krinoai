@@ -994,13 +994,33 @@ function renderMcpKeyStatus() {
   const statusEl = $('#mcp-key-status');
   const genBtn = $('#btn-mcp-key-gen');
   const revBtn = $('#btn-mcp-key-revoke');
+  const listEl = $('#mcp-key-list');
   if (!statusEl) return;
-  const info = st.mcpKey || { configured: false, endpoint: `${location.origin}/mcp` };
-  statusEl.textContent = info.configured
-    ? `Endpoint: ${info.endpoint} · Key active (rotate to issue a new key)`
+  const info = st.mcpKey || { configured: false, endpoint: `${location.origin}/mcp`, keys: [] };
+  const keys = Array.isArray(info.keys) ? info.keys : [];
+  const plural = keys.length === 1 ? '' : 's';
+  statusEl.textContent = keys.length
+    ? `Endpoint: ${info.endpoint} · ${keys.length} active key${plural}`
     : `Endpoint: ${info.endpoint} · Not enabled yet`;
-  if (genBtn) genBtn.textContent = info.configured ? 'Rotate MCP key' : 'Generate MCP key';
-  if (revBtn) revBtn.hidden = !info.configured;
+  if (genBtn) genBtn.textContent = keys.length ? 'Add MCP key' : 'Generate MCP key';
+  // Revoking everything is a deliberate act: with several keys, revoke them one by one.
+  if (revBtn) revBtn.hidden = keys.length !== 1;
+  if (!listEl) return;
+  listEl.replaceChildren(...keys.map((k) => {
+    const row = document.createElement('div');
+    row.style.cssText = 'display:flex;align-items:center;gap:8px;justify-content:space-between;padding:4px 0;border-top:1px solid var(--line, #2a2a2a)';
+    const text = document.createElement('span');
+    text.className = 'mono';
+    const used = k.last_used_at ? new Date(k.last_used_at).toLocaleString() : 'never used';
+    text.textContent = `${k.label} · ${used}`;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'btn btn-sm btn-ghost';
+    btn.textContent = 'Revoke';
+    btn.dataset.mcpKeyLabel = k.label;
+    row.append(text, btn);
+    return row;
+  }));
 }
 
 export function enterSettings(tab) {
@@ -1539,18 +1559,33 @@ export function setupSettings() {
     if (res) { auth.cookie = true; form.reset(); }
   });
   $('#btn-mcp-key-gen')?.addEventListener('click', async (e) => {
-    const res = await act(e.currentTarget, () => api('POST', '/api/mcp/key', {}), 'MCP steering key generated (copy it now)');
+    const label = String($('#mcp-key-label')?.value || '').trim();
+    const res = await act(e.currentTarget, () => api('POST', '/api/mcp/key', label ? { label } : {}), 'MCP key created - copy it now');
     if (res?.snippet) {
-      st.mcpKey = { configured: true, endpoint: res.endpoint };
+      const info = await api('GET', '/api/mcp/key').catch(() => null);
+      st.mcpKey = info || { configured: true, endpoint: res.endpoint, keys: [] };
       const pre = $('#mcp-key-snippet');
       if (pre) { pre.textContent = JSON.stringify(res.snippet, null, 2); pre.hidden = false; }
+      const field = $('#mcp-key-label');
+      if (field) field.value = '';
       renderMcpKeyStatus();
     }
   });
+  $('#mcp-key-list')?.addEventListener('click', async (e) => {
+    const btn = e.target.closest('[data-mcp-key-label]');
+    if (!btn) return;
+    const label = btn.dataset.mcpKeyLabel;
+    const res = await act(btn, () => api('DELETE', `/api/mcp/key?label=${encodeURIComponent(label)}`), `MCP key "${label}" revoked`);
+    if (!res) return;
+    st.mcpKey = await api('GET', '/api/mcp/key').catch(() => st.mcpKey);
+    renderMcpKeyStatus();
+  });
   $('#btn-mcp-key-revoke')?.addEventListener('click', async (e) => {
-    const res = await act(e.currentTarget, () => api('DELETE', '/api/mcp/key'), 'MCP steering key revoked');
+    const only = (st.mcpKey?.keys || [])[0];
+    const path = only ? `/api/mcp/key?label=${encodeURIComponent(only.label)}` : '/api/mcp/key';
+    const res = await act(e.currentTarget, () => api('DELETE', path), 'MCP key revoked');
     if (res) {
-      st.mcpKey = { configured: false, endpoint: st.mcpKey?.endpoint || `${location.origin}/mcp` };
+      st.mcpKey = await api('GET', '/api/mcp/key').catch(() => null);
       const pre = $('#mcp-key-snippet');
       if (pre) { pre.textContent = ''; pre.hidden = true; }
       renderMcpKeyStatus();

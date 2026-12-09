@@ -30,7 +30,7 @@ fn is_assistant_conversation(app: &App, s: &SessionRow) -> bool {
 fn assistant_bound(app: &App, bound: &Bound) -> bool {
     match bound {
         Bound::Session(id) | Bound::Native { session:id, .. } => app.store.session(id).is_ok_and(|s| is_assistant_conversation(app, &s)),
-        Bound::Operator => true,
+        Bound::Operator { .. } => true,
         Bound::Wire => false,
     }
 }
@@ -39,7 +39,7 @@ fn bound_host_tools(app: &App, bound: &Bound) -> Vec<String> {
     match bound {
         Bound::Session(id) | Bound::Native { session:id, .. } => app.store.session(id).and_then(|s| app.store.session_host_tools(&s)).unwrap_or_default(),
         Bound::Wire => HOST_TOOLS.iter().map(|t| (*t).to_owned()).collect(),
-        Bound::Operator => vec![],
+        Bound::Operator { .. } => vec![],
     }
 }
 
@@ -232,7 +232,7 @@ fn check_schedule_env(spec: &Value) -> Result<()> {
 /// Admission is read-only. Only a new wire registration or operator steering call has no caller session.
 fn admit(app: &Shared, bound: &Bound, name: &str, args: &Value) -> Result<Option<SessionRow>> {
     let store = &app.store;
-    if *bound == Bound::Operator {
+    if matches!(bound, Bound::Operator { .. }) {
         if name == "api" {
             return Ok(None);
         }
@@ -257,7 +257,7 @@ fn admit(app: &Shared, bound: &Bound, name: &str, args: &Value) -> Result<Option
             }
             id
         }
-        Bound::Operator => unreachable!(),
+        Bound::Operator { .. } => unreachable!(),
     };
     let me = store.session(caller)?;
     if me.state == "stopped" {
@@ -268,12 +268,19 @@ fn admit(app: &Shared, bound: &Bound, name: &str, args: &Value) -> Result<Option
 
 fn call(app: &Shared, bound: &Bound, caller: Option<SessionRow>, name: &str, args: &Value, settings: &Settings) -> Result<(Option<String>, Out)> {
     let store = &app.store;
-    if *bound == Bound::Operator && name == "api" {
-        let method = req_str(args, "method")?;
-        let path = req_str(args, "path")?;
-        let body = args.get("body").filter(|v| !v.is_null());
-        let (status, resp) = crate::web::operator_call(app, method, path, body)?;
-        return Ok((None, Out::Json(json!({"status": status, "body": resp}))));
+    if let Bound::Operator { label, .. } = bound {
+        if name == "api" {
+            let method = req_str(args, "method")?;
+            let path = req_str(args, "path")?;
+            let body = args.get("body").filter(|v| !v.is_null());
+            let (status, resp) = crate::web::operator_call(app, method, path, body)?;
+            // Mutations carry the client label into the hash-chained audit log, so two CLIs
+            // sharing one desk can be told apart after the fact.
+            if !method.eq_ignore_ascii_case("GET") {
+                let _ = store.audit(&format!("operator:{label}"), "mcp.api", path, "Operator API call over MCP");
+            }
+            return Ok((None, Out::Json(json!({"status": status, "body": resp}))));
+        }
     }
     let Some(me) = caller else {
         let ws = req_str(args, "workspace")?;

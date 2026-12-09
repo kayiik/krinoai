@@ -269,7 +269,9 @@
           <button type="button" class="btn btn-sm btn-ghost" id="btn-mcp-key-revoke" hidden>Revoke</button>
         </div>
         <p class="hint">Expose Krino’s Streamable HTTP MCP endpoint so external agents (Copilot CLI, Claude Code, OpenCode, Cursor) can inspect the desk, create/manage missions, and steer live conversations.</p>
+        <label class="field" style="max-width:300px"><span>Key label <small>which client is this for?</small></span><input id="mcp-key-label" maxlength="32" placeholder="default" autocomplete="off"></label>
         <p class="hint mono" id="mcp-key-status"></p>
+        <div id="mcp-key-list"></div>
         <pre id="mcp-key-snippet" class="mono" style="margin-top:8px;padding:10px;overflow:auto" hidden></pre>
       </section>
       <section class="card panel" aria-labelledby="h-technical">

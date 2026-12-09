@@ -14,6 +14,7 @@ mod worktree;
 
 use clap::{Parser, Subcommand};
 use std::{net::IpAddr, path::PathBuf, sync::Arc};
+use util::{bad, rfc3339};
 
 #[derive(Parser)]
 #[command(version, about = "Coordinate several agentic CLI sessions: hand out work, answer what needs you, follow everything in one place")]
@@ -74,24 +75,40 @@ enum Commands {
         #[arg(long, default_value = "127.0.0.1")]
         bind: String,
     },
-    /// Generate, rotate, or revoke an operator MCP key so external agents can steer Krino over /mcp.
+    /// Create, list, or revoke labelled operator MCP keys so external clients can steer Krino over /mcp.
     McpKey {
         #[arg(long)]
         state: Option<PathBuf>,
         #[arg(long, default_value_t = 7878)]
         port: u16,
-        /// Revoke the existing operator MCP key instead of generating a new one.
+        /// Label for the new key: which client is this for? (a-z, 0-9, - or _; 1-32 chars)
         #[arg(long)]
-        revoke: bool,
+        label: Option<String>,
+        /// List active keys with creation and last-use times; never prints secrets.
+        #[arg(long)]
+        list: bool,
+        /// Revoke one key by label or id. With no value, revokes the key labelled "default".
+        #[arg(long, num_args = 0..=1, default_missing_value = "")]
+        revoke: Option<String>,
+        /// Revoke every operator MCP key.
+        #[arg(long)]
+        revoke_all: bool,
     },
-    /// Add (or with --remove, remove) Krino in the Copilot CLI's MCP config for sessions you start yourself.
+    /// Add Krino to an MCP client's config as a worker (default: Copilot CLI).
     Wire {
         #[arg(long)]
         state: Option<PathBuf>,
         #[arg(long, default_value_t = 7878)]
         port: u16,
+        /// Remove the Krino entry and revoke the worker credential.
         #[arg(long)]
         remove: bool,
+        /// Print the worker token and a paste-ready snippet; writes no files.
+        #[arg(long)]
+        print: bool,
+        /// Write to this JSON MCP config instead of Copilot's (a file with an `mcpServers` object).
+        #[arg(long)]
+        client: Option<PathBuf>,
     },
     /// Show whether Krino is running and where its state is.
     Status {
@@ -310,17 +327,55 @@ fn setup_access_code(state: Option<PathBuf>, access_code: Option<String>) -> uti
     Ok(())
 }
 
-fn manage_mcp_key(state: Option<PathBuf>, port: u16, revoke: bool) -> util::Result<()> {
+fn manage_mcp_key(
+    state: Option<PathBuf>,
+    port: u16,
+    label: Option<String>,
+    list: bool,
+    revoke: Option<String>,
+    revoke_all: bool,
+) -> util::Result<()> {
     let root = compat::startup_state(state)?;
     let root = std::path::absolute(root)?;
     std::fs::create_dir_all(&root)?;
     let store = open_state(&root)?;
-    if revoke {
-        auth::revoke_operator_mcp_key(&store)?;
-        println!("Revoked operator MCP steering key.");
+    if list {
+        let keys = auth::list_operator_mcp_keys(&store)?;
+        if keys.is_empty() {
+            println!("No active operator MCP keys. Create one with `krino mcp-key --label <client>`.");
+            return Ok(());
+        }
+        println!("{:<24} {:<14} {:<26} {}", "LABEL", "ID", "CREATED", "LAST USED");
+        for k in keys {
+            let created = rfc3339(k.created_at);
+            let used = k.last_used_at.map(rfc3339).unwrap_or_else(|| "never".into());
+            println!("{:<24} {:<14} {:<26} {}", k.label, k.id, created, used);
+        }
         return Ok(());
     }
-    let key = auth::generate_operator_mcp_key(&store)?;
+    if revoke_all {
+        let revoked = auth::revoke_all_operator_mcp_keys(&store)?;
+        let detail = format!("CLI revoked {revoked} operator MCP key(s)");
+        store.audit("operator", "mcp.key.revoke", "mcp", &detail)?;
+        println!("Revoked {revoked} operator MCP key(s).");
+        return Ok(());
+    }
+    if let Some(target) = revoke {
+        let target = if target.trim().is_empty() { "default".to_owned() } else { target };
+        if !auth::revoke_operator_mcp_key(&store, &target)? {
+            return Err(bad(format!(
+                "No active MCP key labelled or named \"{target}\". Run `krino mcp-key --list`."
+            )));
+        }
+        let detail = format!("CLI revoked operator MCP key \"{target}\"");
+        store.audit("operator", "mcp.key.revoke", "mcp", &detail)?;
+        println!("Revoked operator MCP key \"{target}\".");
+        return Ok(());
+    }
+    let label = label.unwrap_or_else(|| "default".to_owned());
+    let (key, id) = auth::generate_operator_mcp_key(&store, &label)?;
+    let detail = format!("CLI created operator MCP key \"{label}\" ({id})");
+    store.audit("operator", "mcp.key.create", "mcp", &detail)?;
     let snippet = serde_json::json!({
         "mcpServers": {
             "krino": {
@@ -330,7 +385,7 @@ fn manage_mcp_key(state: Option<PathBuf>, port: u16, revoke: bool) -> util::Resu
             }
         }
     });
-    println!("Generated operator MCP steering key (shown once — save it in your MCP client):\n{key}\n");
+    println!("Created operator MCP key \"{label}\" ({id}). It is shown once — save it in your MCP client:\n{key}\n");
     println!("MCP client config snippet:\n{}", serde_json::to_string_pretty(&snippet)?);
     Ok(())
 }
@@ -361,11 +416,24 @@ async fn main() {
         }
         Commands::Setup { state, access_code } => setup_access_code(state, access_code),
         Commands::Service { action, state, port, bind } => service::run(&action, state, port, &bind).map(|msg| println!("{msg}")),
-        Commands::McpKey { state, port, revoke } => manage_mcp_key(state, port, revoke),
-        Commands::Wire { state, port, remove } => (|| {
+        Commands::McpKey { state, port, label, list, revoke, revoke_all } => {
+            manage_mcp_key(state, port, label, list, revoke, revoke_all)
+        }
+        Commands::Wire { state, port, remove, print, client } => (|| {
+            if print && remove {
+                return Err(bad("--print and --remove do different things; pick one"));
+            }
             let root = compat::startup_state(state)?;
             let store = open_state(&root)?;
-            println!("{}", wire::wire(&store, port, remove, &wire::copilot_home()?)?);
+            if print {
+                eprintln!("This prints a credential. Do not paste it into a ticket, a commit or a chat.");
+                println!("{}", wire::print_wire(&store, port)?);
+                return Ok(());
+            }
+            match client {
+                Some(path) => println!("{}", wire::wire_file(&store, port, remove, &path)?),
+                None => println!("{}", wire::wire(&store, port, remove, &wire::copilot_home()?)?),
+            }
             Ok(())
         })(),
         Commands::Status { state, port } => (|| {

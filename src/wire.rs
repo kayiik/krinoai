@@ -25,8 +25,39 @@ pub fn wire_token(store: &Store) -> Result<String> {
 }
 
 pub fn wire(store: &Store, port: u16, remove: bool, config_dir: &Path) -> Result<String> {
-    let path = config_dir.join("mcp-config.json");
-    let original = match std::fs::read(&path) {
+    wire_file(store, port, remove, &config_dir.join("mcp-config.json"))
+}
+
+/// The paste-ready entry for the worker (wire) grant, shared by `wire` and `wire --print`.
+pub fn snippet(port: u16, token: &str) -> Value {
+    json!({"mcpServers": {"krino": {
+        "type": "http", "url": format!("http://127.0.0.1:{port}/mcp"),
+        "headers": {"Authorization": format!("Bearer {token}")}, "tools": ["*"]}}})
+}
+
+/// Print the worker credential and snippet without touching any config file.
+pub fn print_wire(store: &Store, port: u16) -> Result<String> {
+    let t = wire_token(store)?;
+    Ok(format!(
+        "Wire token for `krino wire` (a credential: treat it like a password):\n{t}\n\n\
+         Paste this into the MCP client you want to join as a worker:\n{}\n\n\
+         JSON-with-`mcpServers` clients can also run: krino wire --client <path>\n",
+        serde_json::to_string_pretty(&snippet(port, &t))?
+    ))
+}
+
+/// Add or remove Krino in an arbitrary JSON MCP config (`mcpServers` shape), not just Copilot's.
+pub fn wire_file(store: &Store, port: u16, remove: bool, path: &Path) -> Result<String> {
+    let config_dir = path
+        .parent()
+        .ok_or_else(|| bad(format!("{} has no parent folder", path.display())))?;
+    if !remove && !path.exists() && !config_dir.is_dir() {
+        return Err(bad(format!(
+            "{} does not exist. Create the folder first, or point --client at an existing MCP config.",
+            path.display()
+        )));
+    }
+    let original = match std::fs::read(path) {
         Ok(bytes) => Some(bytes),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(internal(format!("Cannot read {} ({e}); not changing it", path.display()))),
@@ -50,21 +81,22 @@ pub fn wire(store: &Store, port: u16, remove: bool, config_dir: &Path) -> Result
         format!("Removed the Krino MCP server from {} and revoked its credential.", path.display())
     } else {
         let t = wire_token(store)?;
-        servers.insert(
-            MCP_NAME.into(),
-            json!({"type": "http", "url": format!("http://127.0.0.1:{port}/mcp"),
-                "headers": {"Authorization": format!("Bearer {t}")}, "tools": ["*"]}),
-        );
+        servers.insert(MCP_NAME.into(), snippet(port, &t)["mcpServers"][MCP_NAME].clone());
         format!(
-            "Added the Krino MCP server to {}. Copilot sessions you start yourself can now call krino-start_session while `krino serve --port {port}` runs.",
+            "Added the Krino MCP server to {} with the worker credential. \
+             Sessions you start yourself in that client can call krino-start_session while `krino serve --port {port}` runs.",
             path.display()
         )
     };
     std::fs::create_dir_all(config_dir)?;
     if let Some(bytes) = &original {
-        std::fs::write(config_dir.join("mcp-config.json.krino-backup"), bytes)?;
+        let backup = path.with_file_name(format!(
+            "{}.krino-backup",
+            path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "config".into())
+        ));
+        std::fs::write(backup, bytes)?;
     }
-    std::fs::write(&path, serde_json::to_string_pretty(&cfg)? + "\n")?;
+    std::fs::write(path, serde_json::to_string_pretty(&cfg)? + "\n")?;
     Ok(message)
 }
 
@@ -125,6 +157,40 @@ mod tests {
         for invalid in ["{broken", "[]", "null", "", "  ", r#"{"mcpServers":null}"#, r#"{"mcpServers":[]}"#] {
             check_refused_config(invalid.as_bytes(), false);
         }
+    }
+
+    #[test]
+    fn print_shows_the_worker_grant_without_writing_configs() {
+        let (s, d) = crate::store::test_store();
+        let out = print_wire(&s, 7878).unwrap();
+        assert!(out.contains("127.0.0.1:7878/mcp"));
+        assert!(out.contains("Bearer "));
+        assert!(out.contains(&wire_token(&s).unwrap()));
+        // Printing is a read: no config file appears anywhere.
+        assert!(!d.path().join("mcp-config.json").exists());
+        assert!(!d.path().join(".copilot").exists());
+        // The token is stable, so printing twice and pasting once stays idempotent.
+        assert!(print_wire(&s, 7878).unwrap().contains(&wire_token(&s).unwrap()));
+    }
+
+    #[test]
+    fn wire_can_target_another_clients_json_config() {
+        let (s, d) = crate::store::test_store();
+        let path = d.path().join("claude").join("mcp.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{"mcpServers":{"other":{"command":"x"}}}"#).unwrap();
+        wire_file(&s, 7879, false, &path).unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(v["mcpServers"]["other"]["command"], "x", "other servers survive");
+        assert!(v["mcpServers"]["krino"]["headers"]["Authorization"].as_str().unwrap().starts_with("Bearer "));
+        assert!(path.with_file_name("mcp.json.krino-backup").is_file());
+        wire_file(&s, 7879, true, &path).unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(v["mcpServers"].get("krino").is_none());
+        assert_eq!(v["mcpServers"]["other"]["command"], "x");
+        // A typo path must not silently create a folder tree.
+        let missing = d.path().join("nope").join("mcp.json");
+        assert!(wire_file(&s, 7879, false, &missing).is_err());
     }
 
     #[test]

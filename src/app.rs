@@ -15,7 +15,8 @@ pub enum Bound {
     /// The token written into the agent CLI's own MCP config by `krino wire`.
     Wire,
     /// Operator-issued MCP steering key allowing external agents to steer Krino via MCP.
-    Operator,
+    /// The key id and label identify which client acted, without carrying the secret.
+    Operator { key_id: String, label: String },
 }
 
 #[derive(Default)]
@@ -124,7 +125,7 @@ impl Tokens {
             let mut state = handle.0.state.lock().unwrap();
             let belongs = match &state.bound {
                 Bound::Session(id) | Bound::Native { session: id, .. } => id == session,
-                Bound::Wire | Bound::Operator => false,
+                Bound::Wire | Bound::Operator { .. } => false,
             };
             if belongs {
                 state.closed = true;

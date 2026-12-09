@@ -461,18 +461,36 @@ fn mcp_endpoint_url(h: &HeaderMap, port: u16) -> String {
 async fn get_mcp_key(State(app): State<Shared>, h: HeaderMap) -> ApiResult {
     operator(&app, &h)?;
     let endpoint = mcp_endpoint_url(&h, app.port);
-    let configured = crate::auth::has_operator_mcp_key(&app.store);
-    Ok(Json(json!({"configured": configured, "endpoint": endpoint})))
+    let keys: Vec<Value> = crate::auth::list_operator_mcp_keys(&app.store)?
+        .into_iter()
+        .map(|k| {
+            json!({"id": k.id, "label": k.label, "created_at": k.created_at, "last_used_at": k.last_used_at})
+        })
+        .collect();
+    Ok(Json(json!({
+        "configured": crate::auth::has_operator_mcp_key(&app.store) || !keys.is_empty(),
+        "endpoint": endpoint,
+        "keys": keys,
+        "max_keys": crate::auth::MAX_OPERATOR_MCP_KEYS,
+    })))
 }
 
-async fn create_mcp_key(State(app): State<Shared>, h: HeaderMap) -> ApiResult {
+async fn create_mcp_key(State(app): State<Shared>, h: HeaderMap, body: Option<Json<Value>>) -> ApiResult {
     operator(&app, &h)?;
     direct_operator()?;
     let endpoint = mcp_endpoint_url(&h, app.port);
+    let label = body
+        .as_ref()
+        .and_then(|Json(v)| v.get("label"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("default")
+        .to_owned();
     let a = app.clone();
     blocking(move || {
-        let key = crate::auth::generate_operator_mcp_key(&a.store)?;
-        a.store.audit("operator", "mcp.key.rotate", "mcp", "Operator generated MCP steering key")?;
+        let (key, id) = crate::auth::generate_operator_mcp_key(&a.store, &label)?;
+        let detail = format!("Operator created operator MCP key \"{label}\" ({id})");
+        a.store.audit("operator", "mcp.key.create", "mcp", &detail)?;
         let snippet = json!({
             "mcpServers": {
                 "krino": {
@@ -482,19 +500,37 @@ async fn create_mcp_key(State(app): State<Shared>, h: HeaderMap) -> ApiResult {
                 }
             }
         });
-        Ok(Json(json!({"ok": true, "configured": true, "key": key, "endpoint": endpoint, "snippet": snippet})))
+        Ok(Json(json!({"ok": true, "configured": true, "id": id, "label": label,
+            "key": key, "endpoint": endpoint, "snippet": snippet})))
     })
     .await
 }
 
-async fn delete_mcp_key(State(app): State<Shared>, h: HeaderMap) -> ApiResult {
+async fn delete_mcp_key(
+    State(app): State<Shared>,
+    h: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
     operator(&app, &h)?;
     direct_operator()?;
+    let all = q.get("all").is_some_and(|v| matches!(v.as_str(), "" | "1" | "true" | "yes"));
+    let target = q.get("label").cloned();
     let a = app.clone();
     blocking(move || {
-        crate::auth::revoke_operator_mcp_key(&a.store)?;
-        a.store.audit("operator", "mcp.key.revoke", "mcp", "Operator revoked MCP steering key")?;
-        Ok(Json(json!({"ok": true, "configured": false})))
+        if all {
+            let revoked = crate::auth::revoke_all_operator_mcp_keys(&a.store)?;
+            let detail = format!("Operator revoked {revoked} operator MCP key(s)");
+            a.store.audit("operator", "mcp.key.revoke", "mcp", &detail)?;
+            return Ok(Json(json!({"ok": true, "revoked": revoked, "configured": false})));
+        }
+        let target = target.unwrap_or_else(|| "default".into());
+        if !crate::auth::revoke_operator_mcp_key(&a.store, &target)? {
+            return Err(not_found(format!("No active MCP key labelled or named \"{target}\"")));
+        }
+        let detail = format!("Operator revoked operator MCP key \"{target}\"");
+        a.store.audit("operator", "mcp.key.revoke", "mcp", &detail)?;
+        let left = crate::auth::list_operator_mcp_keys(&a.store)?.len();
+        Ok(Json(json!({"ok": true, "revoked": 1, "configured": left > 0})))
     })
     .await
 }
@@ -511,20 +547,21 @@ async fn mcp(State(app): State<Shared>, h: HeaderMap, body: Bytes) -> Response {
     let is_loopback = loopback_host(&h, app.port);
     // Operator MCP steering key works on loopback AND on non-loopback `--bind` servers so remote
     // agents (Claude Code, OpenCode, Cursor, etc.) can steer Krino over HTTP/HTTPS.
-    if crate::auth::verify_operator_mcp_key(&app.store, presented) {
+    if let Some(key) = crate::auth::verify_operator_mcp_key(&app.store, presented) {
         if !allowed_host(&h, app.port) {
             return (StatusCode::FORBIDDEN, "Krino answers only on 127.0.0.1").into_response();
         }
+        let bound = Bound::Operator { key_id: key.id, label: key.label };
         let request = serde_json::from_slice::<Value>(&body);
         return mcp_response(None, move || {
             let Ok(request) = request else {
                 return Some(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "Parse error"}}));
             };
             if let Value::Array(batch) = request {
-                let replies: Vec<Value> = batch.into_iter().filter_map(|r| crate::mcp::handle(&app, Bound::Operator, r)).collect();
+                let replies: Vec<Value> = batch.into_iter().filter_map(|r| crate::mcp::handle(&app, bound.clone(), r)).collect();
                 if replies.is_empty() { None } else { Some(Value::Array(replies)) }
             } else {
-                crate::mcp::handle(&app, Bound::Operator, request)
+                crate::mcp::handle(&app, bound, request)
             }
         })
         .await;
@@ -4651,7 +4688,7 @@ mod admission_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn operator_mcp_key_allows_external_agent_steering_over_mcp() {
         let (app, _dir) = app();
-        let key = crate::auth::generate_operator_mcp_key(&app.store).unwrap();
+        let (key, _) = crate::auth::generate_operator_mcp_key(&app.store, "test-client").unwrap();
         // 1. tools/list exposes `api` steering tool even over remote-bound host.
         let list_req = axum::http::Request::builder()
             .method("POST")
