@@ -62,8 +62,8 @@ Vocabulary mapping between UI and storage/API:
 ## CLI adapters & AG-UI stream
 
 Conversation adapters (`src/store/runtimes.rs`, `src/runner/harness.rs`, `src/runner/acp.rs`, `src/runner/opencode_server.rs`, `src/runner/runtime.rs`):
-- Every CLI or remote server is a first-class row in `runtimes` with its own `id`, display `name`, `driver`, credentials (`none`, `basic`, or `bearer` via stored secret or arbitrary `secret_env`), discovered live `models`, and per-runtime `tiers` (`fast` / `workhorse` / `frontier`).
-- **`copilot`** (default): launches GitHub Copilot CLI (`copilot --session-id <id> -p <prompt> --output-format json ...`).
+- Every CLI or remote server is a first-class **instance** row in `runtimes` with its own `id`, display `name`, `driver`, credentials (`none`, `basic`, or `bearer` via stored secret or arbitrary `secret_env`), discovered live `models`, and per-runtime `tiers` (`fast` / `workhorse` / `frontier`). Agents store the instance id, never the driver name. Onboarding or Settings creates the first row; `builtin` only means the row was seeded, and no launch path falls back to another CLI (a missing row is `RUNTIME_MISSING`).
+- **`copilot`**: launches GitHub Copilot CLI (`copilot --session-id <id> -p <prompt> --output-format json ...`).
 - **`agency`** (optional): launches Copilot through Agency (`agency copilot ...`) when installed and selected.
 - **`opencode-acp`** & **`custom-acp`**: spawns a local `opencode acp` (with isolated config under `<state>/runtimes/opencode/` and `"permission": "allow"`) or any user-defined ACP CLI over NDJSON stdio with live `_session/steering`.
 - **`opencode-server`** (multi-instance bring-your-own servers): register any number of user-managed `opencode serve` instances over loopback `http://` or remote `https://`. Testing fetches live models (`GET /config/providers`), SSE `/event` streams into AG-UI with live steering (`prompt_async`) and abort (`/abort`), diffs pull outbound into Krino's **Artifact Store**, and missions complete cleanly without requiring inbound MCP callbacks.
@@ -88,10 +88,12 @@ with a session-scoped bearer token:
   `create_session`, `list_sessions`, `get_session`, `get_session_output`, `delete_session`,
   `list_schedules`, `set_schedule`, `remove_schedule`.
 - **Steering tool (`api`):** exposed to the built-in Krino assistant AND to external agents
-  authenticated with an operator-issued MCP key (`krino mcp-key` or **Settings → Advanced → Steer
-  Krino via MCP**, `Bound::Operator`). Proxies operator HTTP API calls under server-enforced
-  authority rules (auth/key management remains operator-only; never grantable to regular worker
-  agents).
+  authenticated with a labelled, per-client operator MCP key (`krino mcp-key --label <client>` or
+  **Settings → Advanced → Steer Krino via MCP**, `Bound::Operator`). Keys are stored as hashes,
+  revocable one at a time, and audit rows identify the client as `operator:<label>`. Proxies
+  operator HTTP API calls under server-enforced authority rules (auth/key management remains
+  operator-only; never grantable to regular worker agents). `krino wire` issues a separate worker
+  grant for `krino-start_session` and writes it to Copilot's config or any JSON MCP config.
 
 ## Security and trust boundaries
 

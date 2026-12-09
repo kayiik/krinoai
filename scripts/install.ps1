@@ -2,7 +2,7 @@
 .SYNOPSIS
   Install Krino for Windows from a GitHub Release archive (or a local .zip file).
 .PARAMETER Version
-  Release tag to install (e.g. "v0.5.0") or "latest". Defaults to $env:KRINO_VERSION or "latest".
+  Release tag to install (e.g. "v0.7.0") or "latest". Defaults to $env:KRINO_VERSION or "latest".
 .PARAMETER Repo
   GitHub repository in "owner/repo" form. Defaults to $env:KRINO_REPO or "kayiik/krinoai".
 .PARAMETER InstallDir

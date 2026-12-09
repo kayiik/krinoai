@@ -1,6 +1,6 @@
 [package]
 name = "krino"
-version = "0.5.0"
+version = "0.7.0"
 edition = "2021"
 # runner/process.rs uses Child::main_thread_handle (windows_process_extensions_main_thread_handle),
 # stable since 1.100. Declaring it here turns a cryptic E0658 into a clear MSRV error.

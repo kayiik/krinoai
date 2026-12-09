@@ -9,7 +9,7 @@ on:
       tag:
         description: "Release tag"
         required: true
-        default: "v0.5.0"
+        default: "v0.7.0"
 
 permissions:
   contents: write
@@ -51,6 +51,15 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Check the tag matches Cargo.toml
+        shell: bash
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [ "v$version" != "${{ needs.resolve.outputs.tag }}" ]; then
+            echo "Tag ${{ needs.resolve.outputs.tag }} does not match Cargo.toml version v$version" >&2
+            exit 1
+          fi
 
       - uses: dtolnay/rust-toolchain@stable
         with:

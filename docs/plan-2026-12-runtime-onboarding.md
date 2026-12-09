@@ -1,6 +1,7 @@
 # Plan — Runtime model, onboarding, and access (2026-12)
 
-Status: accepted design, not yet implemented.
+Status: implemented on `plan/runtime-onboarding` (v0.7.0); release tagging is
+the remaining PR step.
 Scope: `kayiik/krinoai` v0.5.0 → v0.7.0.
 Author: session with the operator (`gafar`), 2026-12-08.
 

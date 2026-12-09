@@ -12,8 +12,8 @@ The core is domain-agnostic: capabilities, skills, and tool integrations come fr
 ## Requirements
 
 - Windows, macOS, or Linux
-- GitHub Copilot CLI installed and authenticated (`copilot --version`; Agency is optional)
-- Rust 1.85+ via [rustup](https://rustup.rs) (only when installing or building from source)
+- One supported agent runtime, installed and signed in: OpenCode (`opencode`), GitHub Copilot CLI (`copilot --version`), Agency, or an OpenCode Server. The desk opens and the wizard runs without any CLI; missions need a worker runtime.
+- Rust 1.100+ via [rustup](https://rustup.rs) (only when installing or building from source)
 
 ## Install
 
@@ -34,7 +34,7 @@ curl -fsSL https://raw.githubusercontent.com/kayiik/krinoai/main/scripts/install
 Installers download the matching archive (`krino-windows-x86_64.zip`, `krino-macos-arm64.tar.gz`,
 `krino-macos-x86_64.tar.gz`, or `krino-linux-x86_64.tar.gz`), verify its SHA-256 against
 `SHA256SUMS.txt` when present, and install `krino` to `%LOCALAPPDATA%\Programs\Krino` (Windows) or
-`~/.local/bin` (macOS/Linux). Override defaults with `KRINO_VERSION` (e.g. `v0.5.0`),
+`~/.local/bin` (macOS/Linux). Override defaults with `KRINO_VERSION` (e.g. `v0.7.0`),
 `KRINO_INSTALL_DIR`, `KRINO_REPO`, or `KRINO_ARCHIVE` (for installing a local archive).
 
 ### Option 2: Install onto `PATH` with Cargo
@@ -108,8 +108,14 @@ KRINO_ACCESS_CODE="choose-a-strong-passcode" docker compose -f deploy/compose.ya
    krino serve --open
    ```
 
-   Or install Krino as an always-on native background service (Windows Task Scheduler, Linux
-   `systemd --user`, or macOS `launchd`) that survives reboots and restarts on failure:
+   Finish the setup wizard and sign in to the CLIs you plan to use (for example
+   `opencode auth login` or the Copilot CLI login). Do this **before** the service
+   handover: the Windows service runs as S4U without a desktop, so a CLI login that
+   needs a browser cannot finish there.
+
+3. Optional: install Krino as an always-on native background service (Windows Task
+   Scheduler, Linux `systemd --user`, or macOS `launchd`) that survives reboots and
+   restarts on failure:
 
    ```sh
    krino service install
@@ -132,23 +138,26 @@ added later from **Agents**. Every agent is bound to a runtime instance you can 
 krino setup [--state <dir>] [--access-code <code>]
 krino serve [--state <dir>] [--bind 127.0.0.1] [--port 7878] [--access-code <code>] [--open]
 krino service install|uninstall|start|stop|status [--state <dir>] [--bind 127.0.0.1] [--port 7878]
-krino mcp-key [--state <dir>] [--port 7878] [--revoke]   # external agent steering over /mcp
+krino mcp-key [--label <client>] [--list] [--revoke <label>] [--revoke-all]  # per-client operator keys for /mcp
 krino status [--state <dir>] [--port 7878]
 krino chat ["<message>"]            # talk to the built-in Krino assistant
-krino wire [--remove]               # add or remove Krino in ~/.copilot/mcp-config.json
+krino wire [--remove] [--print] [--client <path>]  # worker access in Copilot's config or another MCP client
 ```
 
 ### Steering Krino from external agents (MCP)
 
 Krino exposes a Streamable HTTP JSON-RPC 2.0 MCP endpoint at `POST /mcp`:
 
-- **External steering agents** (Claude Code, OpenCode, Copilot CLI, Cursor): generate an operator
-  MCP key in **Settings → Advanced → Steer Krino via MCP** or via `krino mcp-key`. Authenticate
-  with `Authorization: Bearer krino_mcp_...` to call the `api` tool and inspect the desk, create
-  or steer missions, manage agents/workflows, and read artifacts (works over loopback or remote
-  HTTPS when `--bind 0.0.0.0` is used).
-- **Local worker collaboration (`krino wire`)**: lets local Copilot sessions join Krino as wired
-  teammates using `krino-start_session`.
+- **External steering agents** (Claude Code, OpenCode, Copilot CLI, Cursor): create a labelled
+  operator MCP key per client in **Settings → Advanced → Steer Krino via MCP** or with
+  `krino mcp-key --label <client>`. Keys are stored as hashes, shown once, and revoked one at a
+  time (`krino mcp-key --revoke <label>`); audit rows name the client. Authenticate with
+  `Authorization: Bearer krino_mcp_...` to call the `api` tool and inspect the desk, create or
+  steer missions, manage agents/workflows, and read artifacts (works over loopback or remote HTTPS
+  when `--bind 0.0.0.0` is used).
+- **Local worker collaboration (`krino wire`)**: lets local sessions join Krino as wired teammates
+  using `krino-start_session`. It writes Copilot's MCP config by default, `--client <path>` writes
+  another JSON `mcpServers` config, and `--print` shows a paste-ready entry without writing files.
 
 ### Upgrade and uninstall
 
@@ -159,10 +168,13 @@ Krino exposes a Streamable HTTP JSON-RPC 2.0 MCP endpoint at `POST /mcp`:
 
 ## Core concepts
 
+- **Runtime instances** — one row per installed CLI or OpenCode server, with its own models, tiers
+  and credentials. Agents bind to an instance id; two Copilot installs or two OpenCode servers can
+  coexist, and a missing runtime fails closed instead of falling back to another CLI.
 - **Agents** — reusable teammates with a role, instructions, CLI adapter, model, permission mode
   (`guarded`, `autopilot`, `read-only`), execution mode (`fresh` or `standing` project queue), and
-  attached add-ons. Starter agents are **Coder**, **Writer**, **Analyst**, and the built-in
-  **Krino assistant**.
+  attached add-ons. The built-in **Krino assistant** always exists; **Coder**, **Writer** and
+  **Analyst** are optional starter cards in the setup wizard.
 - **Missions & Conversations** — bounded outcomes with a `done_when` condition. Agents can delegate
   subtasks (`krino-delegate`), share project memory (`krino-remember` / `krino-recall`), coordinate
   through project channels and direct messages (`krino-message`), and claim shared resources.
@@ -236,6 +248,9 @@ Optional Playwright DOM suites (`tests/dom_workbench.py`, `tests/dom_studio.py`)
 ## Reference
 
 - [`docs/architecture.md`](docs/architecture.md) — system architecture, SQLite state, MCP tools, and security model
+- [`docs/install.md`](docs/install.md) — install, the first 10 minutes, service handover, and the Windows Defender note
+- [`docs/onboarding.md`](docs/onboarding.md) — the setup wizard, runtime instances, and the onboarding API
+- [`docs/mcp-access.md`](docs/mcp-access.md) — per-client operator keys and worker wiring
 - [`docs/addons-and-packs.md`](docs/addons-and-packs.md) — built-in packs, add-on manifests, and authoring custom packs/add-ons
 - [`docs/automation.md`](docs/automation.md) — routines, standing queues, workflows, approvals, watches, and team messaging
 - [`docs/development.md`](docs/development.md) — local UI dev, test suites, packaging, and releases

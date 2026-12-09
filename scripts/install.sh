@@ -2,7 +2,7 @@
 # Install Krino for macOS or Linux from a GitHub Release archive (or a local .tar.gz file).
 #
 # Environment overrides:
-#   KRINO_VERSION      Release tag (e.g. "v0.5.0") or "latest" (default: latest)
+#   KRINO_VERSION      Release tag (e.g. "v0.7.0") or "latest" (default: latest)
 #   KRINO_REPO         GitHub repo "owner/repo" (default: kayiik/krinoai)
 #   KRINO_INSTALL_DIR  Destination folder for krino (default: $HOME/.local/bin)
 #   KRINO_ARCHIVE      Optional local .tar.gz archive path (skips network download)

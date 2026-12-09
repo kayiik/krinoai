@@ -2,7 +2,7 @@
 
 ## Building from source
 
-Requirements: Rust 1.85+ (`Cargo.toml` uses Rust 2021 edition), Git, and Python 3.10+ for
+Requirements: Rust 1.100+ (`Cargo.toml` uses Rust 2021 edition), Git, and Python 3.10+ for
 integration test scripts.
 
 ```powershell
@@ -107,3 +107,17 @@ Require an authenticated GitHub Copilot CLI (and optionally Agency):
   `workflow_dispatch`) builds Windows (`x86_64`), macOS (`arm64` and `x86_64`), and Linux (`x86_64`)
   release archives plus `SHA256SUMS.txt`, publishes them to GitHub Releases, and pushes multi-arch
   (`linux/amd64`, `linux/arm64`) Docker images to `ghcr.io/${{ github.repository }}`.
+
+### Release checklist
+
+1. Run the suites in the table above on the release commit.
+2. Bump `version` in `Cargo.toml` and `Cargo.lock`, and update the `workflow_dispatch` default tag
+   in `.github/workflows/release.yml`.
+3. Commit, tag `v<version>` and push the tag; the workflow builds both platform archives and the
+   Docker image.
+4. Verify `SHA256SUMS.txt` and install the archive on a clean machine (the one-line installer
+   exercises the same path users take).
+5. Authenticode-sign the Windows binary when a certificate is available. Until then, the unsigned
+   binary plus the logon task can be flagged as `Behavior:Win32/Persistence.A!ml`; keep the Defender
+   guidance in [`install.md`](install.md) current and submit the release binary to Microsoft as a
+   false positive.

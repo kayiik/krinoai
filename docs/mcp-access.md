@@ -21,7 +21,7 @@ An operator key cannot call worker tools, and a worker token cannot call the ope
 krino mcp-key --label laptop-claude     # create; the secret is printed once
 krino mcp-key --list                    # label, id, created, last used — never secrets
 krino mcp-key --revoke laptop-claude    # by label or id
-krino mcp-key --revoke --all            # explicit clean slate
+krino mcp-key --revoke-all             # explicit clean slate
 ```
 
 Rules worth knowing:
