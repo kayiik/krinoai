@@ -19,11 +19,9 @@ mod github;
 mod mcp;
 mod relay;
 mod runner;
-mod service;
 mod store;
 mod util;
 mod web;
-mod wire;
 mod worktree;
 
 use clap::{Parser, Subcommand};

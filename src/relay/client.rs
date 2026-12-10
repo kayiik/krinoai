@@ -20,7 +20,6 @@ use crate::{
 };
 use serde_json::{json, Value};
 use std::{
-    io::{BufRead, BufReader},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,

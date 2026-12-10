@@ -10,7 +10,7 @@ mod script;
 pub mod profile;
 pub mod prompts;
 
-use crate::{app::{TokenHandle, Tokens}, store::*, util::*, worktree};
+use crate::{app::{TokenHandle, Tokens}, relay::{client as relay_client, protocol::{RelayLeaseDelivery, RelayProfileFile, RelayRunRequest}}, store::*, util::*, worktree};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
@@ -1080,6 +1080,9 @@ impl Runner {
             "opencode-server" => {
                 return self.launch_opencode_server(&s, &rt, &input, kind, prompt, consumed, attempt);
             }
+            "relay" => {
+                return self.launch_relay(&s, &rt, &input, kind, prompt, consumed, attempt);
+            }
             _ => {}
         }
         let settings = &input.settings;
@@ -1668,6 +1671,325 @@ impl Runner {
         Ok(())
     }
 
+    /// Launch one turn on a relay host, cloned from
+    /// [`launch_opencode_server`] (`launch_opencode_server`): same
+    /// mission prompt shape, same start_run / attach_live /
+    /// set_live_control / finish flow, same diff-as-artifact +
+    /// auto-report tail. Differences, all deliberate:
+    /// - the run is *dispatched* synchronously here (POST /runs)
+    ///   so a relay that cannot take the launch fails fast, before
+    ///   the thread starts streaming events;
+    /// - the child runs with exactly the leased argv/env/flags, and
+    ///   the relay returns the sha256 of every profile file it
+    ///   wrote, recorded via `record_prepared_native_run`;
+    /// - a GitHub token, when the run works through a connection,
+    ///   is minted fresh per lease by `github_token_for_lease`
+    ///   (never the shared cache, never OAuth in v1) and travels
+    ///   only inside the lease delivery;
+    /// - zero-MCP first cut: no krino-state/krino-report during the
+    ///   turn (the relay MCP proxy is the follow-up slice).
+    fn launch_relay(
+        self: &Arc<Self>,
+        s: &SessionRow,
+        rt: &crate::store::RuntimeRow,
+        input: &NativeLaunchInputs,
+        kind: &str,
+        prompt: &str,
+        consumed: Option<&PendingPrompt>,
+        attempt: &mut LaunchAttempt,
+    ) -> Result<()> {
+        let endpoint = relay_client::RelayEndpoint::from_runtime(rt, Some(&self.store))?;
+        let remote_dir = s
+            .remote_workdir
+            .clone()
+            .or_else(|| self.store.workspace_remote_dir(s.workspace_id, &rt.id).ok().flatten())
+            .or_else(|| endpoint.default_workdir.clone());
+        if let Some(dir) = &remote_dir {
+            let _ = self.store.set_remote_workdir(&s.id, dir);
+        }
+        let first_run = input.first_run;
+        let kind = consumed.map_or(kind, |p| if first_run { "start" } else { p.kind.as_str() });
+        let mut prompt_text = if kind == "start" {
+            if let Some(task) = &input.task {
+                let mut parts = vec![format!("Mission {}: {}", task.code(), task.title)];
+                if let Some(dir) = &remote_dir {
+                    parts.push(format!("Working directory: {dir}"));
+                }
+                if !task.brief.trim().is_empty() {
+                    parts.push(task.brief.trim().to_owned());
+                }
+                if let Some(dw) = task.done_when.as_deref().filter(|d| !d.trim().is_empty()) {
+                    parts.push(format!("Done when: {}", dw.trim()));
+                }
+                parts.push("Work directly in the working directory above with your own tools, then reply with your final result and evidence.".into());
+                parts.join("\n\n")
+            } else {
+                consumed.map(|p| p.prompt.clone()).unwrap_or_else(|| prompt.to_owned())
+            }
+        } else {
+            consumed.map(|p| p.prompt.clone()).unwrap_or_else(|| prompt.to_owned())
+        };
+        // Include upstream deliverables inline for relay hosts that don't share local disks.
+        if let Some(task) = &input.task {
+            if let Ok(items) = self.store.upstream_artifacts(task.id) {
+                if !items.is_empty() {
+                    let note = Self::format_deliverables_note(&[], &items);
+                    prompt_text.push_str("\n\n");
+                    prompt_text.push_str(&note);
+                }
+            }
+        }
+        // Zero-MCP first cut: there is no separate system channel
+        // on the relay, so the agent's system prompt is inlined at
+        // the top of the turn prompt (the profile files carry the
+        // same instructions for CLIs that read them).
+        if let Some(p) = &input.profile {
+            let mut body = format!("# {}\n\n{}\n", p.agent.name, p.agent.role);
+            if !p.agent.instructions.trim().is_empty() {
+                body.push_str("\n## Instructions\n\n");
+                body.push_str(&p.agent.instructions);
+                body.push('\n');
+            }
+            prompt_text = format!("{body}\n\n{prompt_text}");
+        }
+        let settings = &input.settings;
+        let grants = &input.grants;
+        let publish = consumed.map_or(false, |p| p.publish);
+        let launch = self.profile_for(input)?;
+        let engineering = launch.as_ref().is_none_or(|l| l.engineering);
+        let grant_args = launch_grant_args(s, settings, grants, publish, engineering)?;
+        // Profile files travel in the lease (content + sha256); the
+        // relay writes them, hashes what it wrote, and returns the
+        // hashes for the prepared-run record. No MCP config is sent:
+        // zero-MCP first cut.
+        let mut profile_files = Vec::new();
+        if let Some(launch) = &launch {
+            for (i, path) in launch.files.iter().enumerate() {
+                let content = std::fs::read_to_string(path).unwrap_or_default();
+                let base = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| format!("profile-{i}"));
+                let name = if profile_files.iter().any(|f: &RelayProfileFile| f.path == base) {
+                    format!("{i}-{base}")
+                } else {
+                    base
+                };
+                if content.is_empty() {
+                    continue;
+                }
+                profile_files.push(RelayProfileFile::new(name, content)?);
+            }
+        }
+        let cli = rt.config["cli"]
+            .as_str()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .ok_or_else(|| bad(format!("Relay runtime \"{}\" needs a \"cli\" (the agent command on the relay host)", rt.name)))?
+            .to_owned();
+        let mut argv = vec![cli];
+        argv.extend(grant_args.iter().cloned());
+        // Session env, operator-made or agent-allowed only — exactly
+        // like the native path. GH_* can never come from spec.env.
+        let mut run_env: Vec<(String, String)> = Vec::new();
+        let operator_made = input.schedule.as_ref().is_some_and(|sc| sc.made_by.as_deref() == Some("operator"));
+        if let Some(env) = s.env.as_deref().filter(|_| s.schedule_id.is_none() || input.schedule.is_some()).and_then(|e| serde_json::from_str::<Value>(e).ok()) {
+            for (k, v) in env.as_object().into_iter().flatten() {
+                if let (Some(v), true) = (v.as_str(), operator_made || crate::store::agent_env_allowed(k)) {
+                    run_env.push((k.clone(), v.to_owned()));
+                }
+            }
+        }
+        let log_dir = self.store.root.join("logs").join(&s.id);
+        std::fs::create_dir_all(&log_dir)?;
+        let log_path = log_dir.join(format!("{}.relay.jsonl", now_ms()));
+        let recorded = s.permissions.as_str();
+        let run_id = self.store.start_run(&s.id, kind, &prompt_text, recorded, &log_path.to_string_lossy(), consumed)?;
+        attempt.record_run(run_id);
+        // JIT GitHub token brokering: dispatch-time re-validation +
+        // fresh mint per lease. Any failure blocks the dispatch
+        // (the step stays blocked, the run is rejected, no token
+        // is minted and nothing is sent to the relay).
+        let mut lease_token: Option<String> = None;
+        let mut lease_delivery: Option<RelayLeaseDelivery> = None;
+        if let Some(conn_id) = &input.connection_id {
+            let conn = self.store.connection(conn_id)?;
+            let agent_id = input
+                .task
+                .as_ref()
+                .and_then(|t| t.agent_id.as_deref())
+                .or(s.agent_id.as_deref());
+            let workspace_id = input.task.as_ref().map_or(s.workspace_id, |t| t.workspace_id);
+            let workflow_ctx: Option<(String, i64, bool)> = match &s.workflow {
+                Some(wid) => {
+                    let wf = self.store.workflow(wid)?;
+                    Some((wid.clone(), s.workflow_revision, wf.definition.has_scripts()))
+                }
+                None => None,
+            };
+            let workflow_ref = workflow_ctx.as_ref().map(|(w, r, h)| (w.as_str(), *r, *h));
+            let (gh_token, expires) = match self.store.github_token_for_lease(
+                conn_id,
+                &conn.repos,
+                agent_id,
+                workspace_id,
+                workflow_ref,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    return Err(self.reject_startup(run_id, e, std::path::Path::new(&endpoint.url)));
+                }
+            };
+            let token = self.store.mint_relay_lease(
+                run_id,
+                "agent",
+                agent_id.map(str::to_owned),
+                conn_id,
+                workspace_id,
+                conn.repos.clone(),
+                grant_args.clone(),
+                grants.allowed_dirs.clone(),
+                expires,
+            )?;
+            lease_delivery = Some(RelayLeaseDelivery {
+                lease_token: token.clone(),
+                github_token: gh_token,
+                connection_id: conn_id.clone(),
+                repos: conn.repos.clone(),
+                flags: grant_args.clone(),
+                allowed_dirs: grants.allowed_dirs.clone(),
+            });
+            lease_token = Some(token);
+        }
+        let cwd = remote_dir.clone().unwrap_or_else(|| s.workspace.clone());
+        let request = RelayRunRequest {
+            run_id,
+            session_id: s.id.clone(),
+            cwd,
+            argv,
+            env: run_env,
+            profile_files,
+            prompt: prompt_text.clone(),
+            model: s.model.clone(),
+            flags: grant_args.clone(),
+            allowed_dirs: grants.allowed_dirs.clone(),
+            lease: lease_delivery,
+        };
+        let dispatched = match relay_client::dispatch_run(&endpoint, &request) {
+            Ok(d) => d,
+            Err(e) => {
+                if let Some(t) = &lease_token {
+                    self.store.drop_relay_lease(t);
+                }
+                return Err(self.reject_startup(run_id, e, std::path::Path::new(&endpoint.url)));
+            }
+        };
+        let prepared = json!({"ceilings": input.ceilings, "runtime": rt.id, "driver": "relay", "relay": endpoint.url,
+            "relay_run_id": dispatched.relay_run_id, "permissions": recorded, "allow_publish": false, "interactive": false,
+            "files": dispatched.file_hashes.iter().map(|f| json!({"path": f.path, "sha256": f.sha256})).collect::<Vec<_>>(),
+            "lease_digest": lease_token.as_ref().map(|t| sha256_hex(t))});
+        if let Err(e) = self.store.record_prepared_native_run(run_id, &prepared) {
+            if let Some(t) = &lease_token {
+                self.store.drop_relay_lease(t);
+            }
+            return Err(self.reject_startup(run_id, e, std::path::Path::new(&endpoint.url)));
+        }
+        let deadline = input.schedule.as_ref().and_then(|sc| sc.max_minutes()).map(|m| now_ms() + m * 60_000);
+        if let Err(e) = self.attach_live(&s.id, run_id, deadline) {
+            if let Some(t) = &lease_token {
+                self.store.drop_relay_lease(t);
+            }
+            return Err(self.reject_startup(run_id, e, std::path::Path::new(&endpoint.url)));
+        }
+        let _ = self.store.add_event(Some(&s.id), Some(run_id), json!({"type": "CUSTOM", "name": "krino.prompt",
+            "value": {"kind": kind, "text": prompt_text, "permissions": recorded}}));
+        let _ = self.store.set_activity(&s.id, &format!("Sending to {} ({kind})", rt.name));
+        let _ = self.store.audit("krino", &format!("run.{kind}"), &s.id, &format!("run {run_id} ({})", rt.id));
+
+        let me = self.clone();
+        let sid = s.id.clone();
+        let workspace_id = s.workspace_id;
+        let task_id = s.task_id;
+        let rt_id = rt.id.clone();
+        let relay_run_id = dispatched.relay_run_id.clone();
+        let remote_dir_for_turn = remote_dir.clone();
+        std::thread::spawn(move || {
+            let outcome = relay_client::run_relay_turn(
+                relay_client::RelayTurnRequest {
+                    endpoint: &endpoint,
+                    krino_session: &sid,
+                    run_id,
+                    relay_run_id: &relay_run_id,
+                    directory: remote_dir_for_turn.as_deref(),
+                },
+                |ctrl| me.set_live_control(&sid, run_id, ctrl),
+                |ext| { let _ = me.store.set_external_session_id(&sid, ext); },
+                |events, activity| {
+                    for e in events {
+                        let _ = me.store.add_event(Some(&sid), Some(run_id), e);
+                    }
+                    if let Some(a) = activity {
+                        let _ = me.store.set_activity(&sid, &a);
+                    }
+                },
+            );
+            let (code, err_text) = match outcome {
+                Ok(out) => {
+                    // Persist any relay diff as a Krino Artifact deliverable.
+                    let mut refs: Vec<Value> = Vec::new();
+                    if let Some(patch) = out.diff_patch.as_deref().filter(|p| !p.trim().is_empty()) {
+                        let name = task_id.map(|id| format!("T-{id}.patch")).unwrap_or_else(|| format!("{sid}.patch"));
+                        if let Ok(art) = me.store.save_artifact(
+                            workspace_id,
+                            task_id,
+                            Some(&sid),
+                            &name,
+                            "patch",
+                            "text/x-diff",
+                            patch.as_bytes(),
+                            &rt_id,
+                        ) {
+                            refs.push(json!({"kind": "file", "label": format!("Patch artifact {}", art.id), "value": art.name}));
+                        }
+                    }
+                    // Outbound-only zero-MCP completion: if the mission is still active and the turn
+                    // completed with a substantive answer, record its report automatically.
+                    if out.exit_code == Some(0) && !out.aborted && !out.final_text.trim().is_empty() {
+                        if let Some(tid) = task_id {
+                            if let Ok(task) = me.store.task(tid) {
+                                if task.status == "active" {
+                                    let refs_val = (!refs.is_empty()).then_some(Value::Array(refs));
+                                    if let Ok(done) = me.store.report_task_with_proof(
+                                        tid,
+                                        Some(&sid),
+                                        out.final_text.trim(),
+                                        Some(ReportOutcome::Completed),
+                                        refs_val.as_ref(),
+                                        None,
+                                        None,
+                                    ) {
+                                        me.on_task_completed(&done);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    (out.exit_code, String::new())
+                }
+                Err(e) => (Some(1), e.message),
+            };
+            // The lease dies with the run, whatever the outcome.
+            if let Some(t) = &lease_token {
+                me.store.drop_relay_lease(t);
+            }
+            me.store.drop_relay_leases_for_run(run_id);
+            if let Err(e) = me.finish(&sid, run_id, code, &err_text) {
+                eprintln!("krino: finishing relay run {run_id}: {e}");
+            }
+        });
+        Ok(())
+    }
+
     fn reject_startup(&self, run: i64, error: crate::util::Error, exe: &std::path::Path) -> crate::util::Error {
         let outcome = match error.code.as_str() {
             "SESSION_STOPPED" => "stopped_before_start",
@@ -2194,6 +2516,132 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(!r.is_running(session),"native reader must complete");
+    }
+
+    #[test]
+    fn relay_end_to_end_main_and_relay_on_loopback() {
+        // Relay host: its own store + key, served in-process on 127.0.0.1.
+        let relay_dir = tempfile::tempdir().unwrap();
+        let relay_root = relay_dir.path().join("relay-state");
+        let relay_store = crate::store::Store::open(&relay_root).unwrap();
+        let (relay_key, _) = crate::auth::generate_relay_key(&relay_store, "main-test").unwrap();
+        let relay_state = crate::relay::server::RelayState::new(
+            relay_store.clone(),
+            relay_root.clone(),
+            crate::relay::server::relay_id(&relay_store).unwrap(),
+        );
+        let rt_tokio = tokio::runtime::Runtime::new().unwrap();
+        let listener = rt_tokio
+            .block_on(tokio::net::TcpListener::bind(("127.0.0.1", 0)))
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = rt_tokio.spawn(crate::relay::server::serve_relay_on(listener, relay_state));
+
+        // Workspace: a git repo with a tracked file the fake CLI edits.
+        let (r, dir) = queue_fixture();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run_git = |args: &[&str]| {
+            assert!(crate::util::helper_command("git").arg("-C").arg(&repo).args(args).status().unwrap().success());
+        };
+        run_git(&["init", "-q"]);
+        std::fs::write(repo.join("main.rs"), "fn main() {}\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "init"]);
+        // Fake CLI: reads the prompt's first line from stdin, appends
+        // to main.rs, echoes a result line.
+        let fake = dir.path().join("fake-cli.sh");
+        std::fs::write(&fake, "#!/bin/sh\nIFS= read -r line\necho \"// relay edit\" >> main.rs\necho \"Done: $line\"\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let runtime = r
+            .store
+            .create_runtime(
+                &json!({"name": "Relay Box", "driver": "relay", "config": {
+                    "url": format!("http://127.0.0.1:{port}"),
+                    "secret": relay_key,
+                    "cli": fake.to_string_lossy(),
+                    "default_workdir": repo.to_string_lossy(),
+                }}),
+                "operator",
+            )
+            .unwrap();
+        // Mission task, active so the zero-MCP auto-report completes it.
+        let task = r
+            .store
+            .create_tasks(vec![NewTask {
+                workspace: repo.to_string_lossy().to_string(),
+                title: "Fix main.rs".into(),
+                brief: "Append a relay edit comment to main.rs.".into(),
+                done_when: Some("main.rs contains a relay edit comment.".into()),
+                priority: "p2".into(),
+                created_by: "operator".into(),
+                ..Default::default()
+            }])
+            .unwrap()
+            .remove(0);
+        r.store
+            .db()
+            .execute("UPDATE tasks SET status='active' WHERE id=?1", rusqlite::params![task.id])
+            .unwrap();
+        let s = r
+            .store
+            .create_session(NewSession {
+                id: None,
+                name: "relay-lead".into(),
+                workspace: repo.to_string_lossy().to_string(),
+                origin: "launched".into(),
+                tool: runtime.id.clone(),
+                model: None,
+                permissions: "guarded".into(),
+                parent_id: None,
+                task_id: Some(task.id),
+                schedule_id: None,
+                env: None,
+                prompt: None,
+                ..Default::default()
+            })
+            .unwrap();
+        r.store.take_pending(&s.id).unwrap();
+        r.launch(&s.id, "start", "Fix main.rs", false, None).unwrap();
+
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while r.is_running(&s.id) && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!r.is_running(&s.id), "relay run must finish");
+        let runs = r.store.runs(&s.id).unwrap();
+        assert_eq!(runs.len(), 1, "one relay run row");
+        assert_eq!(runs[0].exit_code, Some(0));
+        assert!(runs[0].ended_at.is_some());
+        // Streamed events reached the main store.
+        let events: Vec<String> = {
+            let db = r.store.db();
+            let mut st = db.prepare("SELECT data FROM events WHERE session_id=?1 ORDER BY id").unwrap();
+            st.query_map([&s.id], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert!(
+            events.iter().any(|e| e.contains("TEXT_MESSAGE_CONTENT") && e.contains("Done:")),
+            "events: {events:?}"
+        );
+        assert!(events.iter().any(|e| e.contains("RUN_FINISHED")));
+        // The relay edit landed and the diff became a patch artifact.
+        assert!(std::fs::read_to_string(repo.join("main.rs")).unwrap().contains("// relay edit"));
+        let arts = r.store.list_artifacts(None, Some(task.id)).unwrap();
+        let patch = arts.iter().find(|a| a.kind == "patch").expect("a patch artifact must exist");
+        assert_eq!(patch.name, format!("T-{}.patch", task.id));
+        let (_, bytes) = r.store.get_artifact(&patch.id).unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains("+// relay edit"));
+        // Zero-MCP auto-report completed the mission.
+        assert_eq!(r.store.task(task.id).unwrap().status, "done");
+        server.abort();
+        drop(rt_tokio);
     }
 
     #[test]

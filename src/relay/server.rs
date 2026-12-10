@@ -515,6 +515,12 @@ pub async fn serve_relay(state: Arc<RelayState>, bind: IpAddr, port: u16) -> Res
         .map_err(|e| bad(format!("Cannot listen on {bind}:{port} ({e})")))?;
     let port = listener.local_addr()?.port();
     println!("krino-relay {} listening on {bind}:{port} (relay_id {})", RELAY_VERSION, state.relay_id);
+    serve_relay_on(listener, state).await
+}
+
+/// Serve on an already-bound listener (tests bind port 0 first to
+/// learn the port).
+pub async fn serve_relay_on(listener: tokio::net::TcpListener, state: Arc<RelayState>) -> Result<()> {
     axum::serve(listener, router(state)).await?;
     Ok(())
 }

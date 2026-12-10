@@ -112,6 +112,31 @@ enum Commands {
         #[arg(long)]
         client: Option<PathBuf>,
     },
+    /// Register, list, or remove a relay machine (a krino-relay host).
+    /// A machine's secret is the `krino_relay_...` key minted on the
+    /// relay host with `krino-relay key --label <main-hostname>`.
+    Machine {
+        #[arg(long)]
+        state: Option<PathBuf>,
+        /// Name for the machine (e.g. "dev-box").
+        #[arg(long)]
+        name: Option<String>,
+        /// Relay base URL: loopback http (local/test) or remote https.
+        #[arg(long)]
+        url: Option<String>,
+        /// The krino_relay_... key from the relay host.
+        #[arg(long)]
+        secret: Option<String>,
+        /// Read the relay key from this environment variable instead.
+        #[arg(long)]
+        secret_env: Option<String>,
+        /// List registered machines (never prints secrets).
+        #[arg(long)]
+        list: bool,
+        /// Remove a machine by id.
+        #[arg(long)]
+        remove: Option<String>,
+    },
     /// Show whether Krino is running and where its state is.
     Status {
         #[arg(long)]
@@ -296,6 +321,51 @@ async fn serve(
     Ok(())
 }
 
+fn manage_machine(
+    state: Option<PathBuf>,
+    name: Option<String>,
+    url: Option<String>,
+    secret: Option<String>,
+    secret_env: Option<String>,
+    list: bool,
+    remove: Option<String>,
+) -> util::Result<()> {
+    let root = compat::startup_state(state)?;
+    let root = std::path::absolute(root)?;
+    std::fs::create_dir_all(&root)?;
+    let store = open_state(&root)?;
+    if list {
+        let machines = store.machines()?;
+        if machines.is_empty() {
+            println!("No relay machines registered. Add one with `krino machine --name <name> --url <http://127.0.0.1:7879|https://...> --secret <krino_relay_...>`.");
+            return Ok(());
+        }
+        println!("{:<16} {:<36} {:<10} {}", "ID", "NAME", "HAS SECRET", "URL");
+        for m in machines {
+            let has = !m.secret.is_empty() || !m.secret_env.is_empty();
+            println!("{:<16} {:<36} {:<10} {}", m.id, m.name, has, m.base_url);
+        }
+        return Ok(());
+    }
+    if let Some(id) = remove {
+        store.delete_machine(&id, "operator")?;
+        println!("Removed machine \"{id}\".");
+        return Ok(());
+    }
+    let name = name.ok_or_else(|| bad("Pass --name for the machine"))?;
+    let url = url.ok_or_else(|| bad("Pass --url for the machine (loopback http or remote https)"))?;
+    let mut body = serde_json::json!({"name": name, "base_url": url});
+    if let Some(s) = secret {
+        body["secret"] = serde_json::json!(s);
+    }
+    if let Some(e) = secret_env {
+        body["secret_env"] = serde_json::json!(e);
+    }
+    let m = store.create_machine(&body, "operator")?;
+    println!("Registered machine \"{}\" ({}) at {}. Create a runtime with driver \"relay\" and machine_id \"{}\" to use it.", m.name, m.id, m.base_url, m.id);
+    Ok(())
+}
+
 fn setup_access_code(state: Option<PathBuf>, access_code: Option<String>) -> util::Result<()> {
     let root = compat::startup_state(state)?;
     let root = std::path::absolute(root)?;
@@ -420,6 +490,9 @@ async fn main() {
         Commands::Service { action, state, port, bind } => service::run(&action, state, port, &bind).map(|msg| println!("{msg}")),
         Commands::McpKey { state, port, label, list, revoke, revoke_all } => {
             manage_mcp_key(state, port, label, list, revoke, revoke_all)
+        }
+        Commands::Machine { state, name, url, secret, secret_env, list, remove } => {
+            manage_machine(state, name, url, secret, secret_env, list, remove)
         }
         Commands::Wire { state, port, remove, print, client } => (|| {
             if print && remove {
