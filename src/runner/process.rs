@@ -47,7 +47,9 @@ impl Owned {
     }
 }
 
-/// A process created inside its job but not yet running (on Windows not one instruction has run).
+/// A process created inside its job but not yet running (not one instruction of the
+/// agent has run: `CREATE_SUSPENDED` on Windows, a shell that stops itself before
+/// exec'ing the program on Unix).
 pub struct Suspended {
     child: ProcessChild,
     job: Job,
@@ -72,6 +74,37 @@ impl Suspended {
         let mut c = self.child;
         let _ = c.kill();
         let _ = c.wait();
+    }
+}
+
+/// Build a command for a child that must not run until `resume` releases it.
+///
+/// On Windows this is just `Command::new(program)`: `spawn_suspended` uses
+/// `CREATE_SUSPENDED` there. On Unix there is no equivalent flag, so the
+/// command is a shell that stops itself (`kill -STOP $$`) before exec'ing
+/// the real program; `resume` SIGCONTs it, the shell execs the program
+/// (same pid), and the agent only ever runs after release. The shell exec
+/// satisfies std's spawn handshake, which a SIGSTOP in `pre_exec` would
+/// deadlock, and because the wrap is the command itself, std still applies
+/// the env, cwd and stdio the caller configures afterwards — a re-exec in
+/// `pre_exec` would lose the command's env.
+///
+/// Callers keep appending the real program's arguments (and env/cwd/stdio)
+/// to the returned command exactly as they would to `Command::new`: the
+/// wrapper's fixed arguments come first, so appended arguments land as the
+/// real program's arguments. Only use this for children `spawn_suspended`
+/// will suspend (`kill_on_close=true`); interactive consoles are built with
+/// plain `Command::new` and run at once, like Windows new consoles.
+pub fn suspended_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[cfg(not(windows))]
+    {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "kill -STOP $$; exec \"$@\"", "sh"]).arg(program);
+        cmd
+    }
+    #[cfg(windows)]
+    {
+        Command::new(program)
     }
 }
 
@@ -103,12 +136,32 @@ pub fn spawn_suspended(cmd: &mut Command, new_console: bool, kill_on_close: bool
         // `kill_on_close` is the Linux half of the Windows job: when the tree must die with
         // Krino, the child asks for SIGKILL on parent death (PR_SET_PDEATHSIG). Without it a
         // killed or restarted server orphans its agents, which keep running (and looking
-        // alive to waiters) under init. This is a plain prctl, not a stop: the child execs
-        // at once, so the parent's spawn handshake cannot deadlock on it.
+        // alive to waiters) under init.
+        //
+        // The child stops before running the agent: that is the Unix half of
+        // Windows `CREATE_SUSPENDED`. Without it the child would exec at once
+        // and a launch held at activation would still have run — consuming a
+        // script turn, sending MCP traffic, and acting on the prompt before
+        // the hold. The stop itself lives in the command (see
+        // `suspended_command`): a SIGSTOP in `pre_exec` cannot do it, because
+        // std's `spawn()` blocks on an error-pipe handshake until the child
+        // execs, so a child that stops before exec deadlocks `spawn()` itself;
+        // and a re-exec in `pre_exec` would run before std applies the
+        // command's env, so the child would lose it. `resume` SIGCONTs only
+        // after observing the stopped state, so a SIGCONT can never race
+        // ahead of the SIGSTOP and park the child forever. (Interactive
+        // consoles pass `kill_on_close=false`, like Windows new consoles,
+        // and are not suspended.)
         use std::os::unix::process::CommandExt;
         let _ = new_console;
         cmd.process_group(0);
         if kill_on_close {
+            // The wrapper shell defers the real exec until `resume`, so a
+            // missing agent binary would no longer fail the spawn — it would
+            // surface as the shell's exit (127) after the run started.
+            // Validate the program up front so a pre-start executable
+            // failure still fails here, before any run is recorded.
+            validate_executable(suspended_program(cmd))?;
             unsafe {
                 cmd.pre_exec(|| {
                     if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
@@ -120,7 +173,7 @@ pub fn spawn_suspended(cmd: &mut Command, new_console: bool, kill_on_close: bool
         }
         let child = cmd.spawn()?;
         let pid = child.id();
-        Ok(Suspended { child, job: Job { pid, signals_closed: Default::default() } })
+        Ok(Suspended { child, job: Job { pid, signals_closed: Default::default(), suspended: kill_on_close } })
     }
 }
 
@@ -128,10 +181,40 @@ pub fn spawn_suspended(cmd: &mut Command, new_console: bool, kill_on_close: bool
 pub struct Job {
     pid: u32,
     signals_closed: std::sync::Mutex<bool>,
+    /// True when the child stops itself before running the agent (see
+    /// `suspended_command`) and needs a SIGCONT to run.
+    suspended: bool,
 }
 #[cfg(not(windows))]
 impl Job {
     fn start(&self, _child: &Child) -> io::Result<()> {
+        if !self.suspended {
+            return Ok(());
+        }
+        // Only SIGCONT once the child is actually stopped: a SIGCONT
+        // sent before the shell stops itself would let the later SIGSTOP
+        // park it forever. The shell stops right after exec, so this is
+        // quick; a child that already exited (bad executable) surfaces
+        // when it is reaped, not here.
+        let pid = self.pid;
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Ok(stat) => {
+                    if proc_state(&stat) == Some(b'T') {
+                        break;
+                    }
+                }
+                Err(_) => return Ok(()),
+            }
+            if std::time::Instant::now() >= until {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        unsafe {
+            libc::kill(pid as i32, libc::SIGCONT);
+        }
         Ok(())
     }
     pub fn terminate(&self) {
@@ -152,6 +235,61 @@ impl Job {
     }
     pub fn active(&self) -> io::Result<bool> { self.signal(0) }
     pub fn terminate_for_steer(&self) { self.terminate(); }
+}
+
+/// The real program a (possibly wrapped) suspended command will exec: the
+/// wrapper shell's fourth argument, when the command was built by
+/// `suspended_command`, else the command's own program.
+#[cfg(not(windows))]
+fn suspended_program(cmd: &Command) -> &std::ffi::OsStr {
+    if cmd.get_program() == "sh" {
+        let args: Vec<_> = cmd.get_args().collect();
+        if args.len() >= 4
+            && args[0] == "-c"
+            && args[1] == "kill -STOP $$; exec \"$@\""
+            && args[2] == "sh"
+        {
+            return args[3];
+        }
+    }
+    cmd.get_program()
+}
+
+/// Check `program` is an executable file before a suspended spawn: the
+/// wrapper shell only execs it after `resume`, so without this a missing
+/// binary would not fail the spawn. A bare name is resolved through PATH,
+/// like execvp; a name that exists but is not executable keeps searching.
+#[cfg(not(windows))]
+fn validate_executable(program: &std::ffi::OsStr) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    fn check(path: &std::path::Path) -> io::Result<()> {
+        let md = std::fs::metadata(path)?;
+        if !md.is_file() || md.permissions().mode() & 0o111 == 0 {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied,
+                format!("{} is not an executable file", path.display())));
+        }
+        Ok(())
+    }
+    if program.as_encoded_bytes().contains(&b'/') {
+        return check(std::path::Path::new(program));
+    }
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    for dir in std::env::split_paths(&path_var) {
+        if check(&dir.join(program)).is_ok() {
+            return Ok(());
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::NotFound,
+        format!("{} not found on PATH", program.to_string_lossy())))
+}
+
+/// The state letter of `/proc/<pid>/stat` (`T` = stopped). The comm field may
+/// contain spaces and parentheses, so it is read after the last `)`.
+#[cfg(not(windows))]
+fn proc_state(stat: &str) -> Option<u8> {
+    let after = stat.rfind(')')?;
+    stat[after + 1..].split_ascii_whitespace().next()?.as_bytes().first().copied()
 }
 
 #[cfg(windows)]
@@ -800,6 +938,28 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         // Return without waiting: exiting this process must kill the sleeper.
+    }
+
+    #[test]
+    fn suspended_child_stays_stopped_until_resume_and_can_be_discarded() {
+        // Unix mirror of the Windows suspension test: a held launch must
+        // not run a single instruction before activation releases it.
+        // (This failed before the pre_exec SIGSTOP: the child execed at
+        // once, so a held run consumed a script turn and sent MCP traffic.)
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("started");
+        let mut cmd = suspended_command("sh");
+        cmd.args(["-c", "echo started > \"$KRINO_MARKER\""]).env("KRINO_MARKER", &marker);
+        let mut suspended = spawn_suspended(&mut cmd, false, true).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(suspended.child.try_wait().unwrap().is_none());
+        assert!(!marker.exists(), "suspended child must not run before resume");
+        let mut owned = suspended.resume().unwrap();
+        assert!(owned.child.wait().unwrap().success());
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "started\n");
+        std::fs::remove_file(&marker).unwrap();
+        spawn_suspended(&mut cmd, false, true).unwrap().abandon();
+        assert!(!marker.exists(), "abandoned child must never run");
     }
 
     #[test]

@@ -77,7 +77,9 @@ fn native_command(exe: &Path, spec: &RunSpec<'_>, agency: bool) -> Result<Comman
     let RunSpec::Native {session:s,prompt,first,cfg,grants,profile,env} = spec else {
         return Err(bad("A native session specification is required"));
     };
-    let mut cmd = Command::new(exe);
+    // Suspended (prompted) runs stop themselves before the agent starts; interactive
+    // terminal runs are built plain and run at once (see process::suspended_command).
+    let mut cmd = if prompt.is_some() { process::suspended_command(exe) } else { Command::new(exe) };
     if agency { cmd.arg("copilot"); }
     cmd.args(["--session-id",&s.id]);
     if let Some(text) = prompt {
@@ -171,7 +173,7 @@ impl Harness for GenericCliHarness {
     fn command(&self, spec:&RunSpec<'_>) -> Result<Command> {
         let RunSpec::Text {cwd,profile,prompt} = spec else { return Err(bad("Claude print accepts only a fresh text task")); };
         self.validate()?;
-        let mut cmd = Command::new(self.executable.canonicalize()?);
+        let mut cmd = process::suspended_command(self.executable.canonicalize()?);
         cmd.args(["--print","--bare","--output-format","json","--no-session-persistence",
             "--tools","","--strict-mcp-config","--mcp-config",r#"{"mcpServers":{}}"#,
             "--disable-slash-commands","--model",&self.model,"--",prompt])

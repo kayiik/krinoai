@@ -59,7 +59,7 @@ impl Execution {
             file.path().parent().ok_or_else(|| internal("Script output file has no parent"))?,
         )?;
         fs::write(brief_file.path(), brief)?;
-        let mut cmd = Command::new(exe);
+        let mut cmd = process::suspended_command(exe);
         cmd.args(args).current_dir(cwd).env_clear()
             .envs(crate::compat::OUTPUT_FILE_VARS.map(|key| (key,file.path())))
             .envs(crate::compat::STEP_BRIEF_FILE_VARS.map(|key| (key,brief_file.path())))
