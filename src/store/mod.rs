@@ -95,7 +95,12 @@ CREATE TABLE IF NOT EXISTS tasks(
   -- once an hour instead of every tick.
   owner_kind TEXT NOT NULL DEFAULT 'agent' CHECK(owner_kind IN ('agent','person')),
   due_at INTEGER, on_overdue TEXT CHECK(on_overdue IS NULL OR on_overdue IN ('remind','escalate','pause','cancel')),
-  overdue_notified_at INTEGER);
+  overdue_notified_at INTEGER,
+  -- Slice 3.8: the mission completion contract (ontology p.24). A
+  -- Mission is a tasks row with a completion contract: `criteria` is
+  -- the declared criteria as JSON — an array of {"id","text"} — and
+  -- only a `mission_verdicts` row moves the mission to achieved.
+  criteria TEXT);
 CREATE TABLE IF NOT EXISTS task_deps(
   task_id INTEGER NOT NULL, depends_on INTEGER NOT NULL, PRIMARY KEY(task_id, depends_on));
 CREATE TABLE IF NOT EXISTS claims(
@@ -249,6 +254,24 @@ CREATE TABLE IF NOT EXISTS gate_approvals(
 CREATE INDEX IF NOT EXISTS gate_approvals_run ON gate_approvals(run_id,step_key,decided_at);
 CREATE TRIGGER IF NOT EXISTS gate_approvals_immutable BEFORE UPDATE ON gate_approvals
   BEGIN SELECT RAISE(ABORT, 'gate approvals are immutable'); END;
+-- Slice 3.8: the mission completion contract (ontology p.24). Only a
+-- verdict row moves a mission to achieved; stopping as unachieved is
+-- also a recorded verdict. `evaluator_kind` is owner | assistant |
+-- operator; `per_criterion` is [{"criterion_id","result"}] with result
+-- achieved | not_achieved, and `evidence_artifact_versions` is the
+-- flat list of [{"criterion_id","artifact_id","version"}] pins — one
+-- per criterion for an achieved verdict. The agent that executed the
+-- work never evaluates its own mission (enforced in
+-- record_mission_verdict, not by the schema: the schema cannot see
+-- who executed the tree).
+CREATE TABLE IF NOT EXISTS mission_verdicts(
+  id TEXT PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id),
+  evaluator TEXT NOT NULL, evaluator_kind TEXT NOT NULL CHECK(evaluator_kind IN ('owner','assistant','operator')),
+  decided_at INTEGER NOT NULL, per_criterion TEXT NOT NULL, evidence_artifact_versions TEXT NOT NULL,
+  verdict TEXT NOT NULL CHECK(verdict IN ('achieved','not_achieved')));
+CREATE INDEX IF NOT EXISTS mission_verdicts_task ON mission_verdicts(task_id,decided_at);
+CREATE TRIGGER IF NOT EXISTS mission_verdicts_immutable BEFORE UPDATE ON mission_verdicts
+  BEGIN SELECT RAISE(ABORT, 'mission verdicts are immutable'); END;
 CREATE TABLE IF NOT EXISTS event_subscriptions(
   id TEXT PRIMARY KEY, run_id TEXT NOT NULL, step_row_id INTEGER NOT NULL,
   step_key TEXT NOT NULL,
@@ -827,6 +850,9 @@ impl Store {
             ("tasks", "due_at", "INTEGER"),
             ("tasks", "on_overdue", "TEXT CHECK(on_overdue IS NULL OR on_overdue IN ('remind','escalate','pause','cancel'))"),
             ("tasks", "overdue_notified_at", "INTEGER"),
+            // Slice 3.8: the mission completion contract's declared
+            // criteria live on the task itself.
+            ("tasks", "criteria", "TEXT"),
             ("workflow_step_runs", "artifact_id", "TEXT"),
             ("workflow_step_runs", "artifact_version", "TEXT"),
         ] {
@@ -1852,9 +1878,11 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         // Slice 3.7: the "old" schema also lacks the human-task
         // columns (and the gate_approvals table, which migrate()
-        // creates), so the migration covers them too.
+        // creates), so the migration covers them too. Slice 3.8: it
+        // also lacks the completion-contract criteria column (and the
+        // mission_verdicts table).
         let old_schema = SCHEMA.replace(
-            ", completed_at INTEGER, isolation TEXT,\n  -- Slice 3.7: a human task is a Task whose owner is a person\n  -- (ontology p.23). owner_kind is agent | person; a person task\n  -- carries a due date (epoch ms, NULL when none) and what the\n  -- overdue sweep does (remind | escalate | pause | cancel), plus\n  -- when it was last reminded/escalated so the sweep notifies at most\n  -- once an hour instead of every tick.\n  owner_kind TEXT NOT NULL DEFAULT 'agent' CHECK(owner_kind IN ('agent','person')),\n  due_at INTEGER, on_overdue TEXT CHECK(on_overdue IS NULL OR on_overdue IN ('remind','escalate','pause','cancel')),\n  overdue_notified_at INTEGER);",
+            ", completed_at INTEGER, isolation TEXT,\n  -- Slice 3.7: a human task is a Task whose owner is a person\n  -- (ontology p.23). owner_kind is agent | person; a person task\n  -- carries a due date (epoch ms, NULL when none) and what the\n  -- overdue sweep does (remind | escalate | pause | cancel), plus\n  -- when it was last reminded/escalated so the sweep notifies at most\n  -- once an hour instead of every tick.\n  owner_kind TEXT NOT NULL DEFAULT 'agent' CHECK(owner_kind IN ('agent','person')),\n  due_at INTEGER, on_overdue TEXT CHECK(on_overdue IS NULL OR on_overdue IN ('remind','escalate','pause','cancel')),\n  overdue_notified_at INTEGER,\n  -- Slice 3.8: the mission completion contract (ontology p.24). A\n  -- Mission is a tasks row with a completion contract: `criteria` is\n  -- the declared criteria as JSON — an array of {\"id\",\"text\"} — and\n  -- only a `mission_verdicts` row moves the mission to achieved.\n  criteria TEXT);",
             ", completed_at INTEGER);",
         );
         assert!(!old_schema.contains("isolation"), "the test must start from a schema without the column");

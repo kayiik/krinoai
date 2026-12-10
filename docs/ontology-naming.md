@@ -271,3 +271,45 @@ for scripts.
   pauses the run, `cancel` cancels the run (and the task with it).
   A standalone human task with no run can only remind or escalate;
   `pause` on one notifies instead, `cancel` cancels the task itself.
+
+## Slice 3.8: Mission completion contract
+
+- A Mission is a `tasks` row with a completion contract: `criteria`
+  is the declared criteria as JSON — `[{"id","text"}]` — and only a
+  `mission_verdicts` row moves the mission to achieved. A workflow
+  Task/Mission step's done condition is its single declared
+  criterion (`{"id":"done_when","text":<rendered done_when>}`),
+  set when the step materialises. A run completing is not evidence;
+  evidence is artifact versions per criterion, pinned in the verdict.
+- A Verdict is an immutable `mission_verdicts` row — evaluator,
+  evaluator_kind (`owner` | `assistant` | `operator`), timestamp,
+  per-criterion results, flat evidence pins
+  (`[{"criterion_id","artifact_id","version"}]`), verdict
+  (`achieved` | `not_achieved`) — with a `BEFORE UPDATE` trigger.
+  The latest verdict governs. `per_criterion` must cover every
+  declared criterion exactly once; `achieved` needs every criterion
+  achieved with at least one evidence pin each (evidence pins are
+  opaque nonempty strings until the artifact registry in 3.9);
+  `not_achieved` needs at least one criterion not achieved.
+  Criteria-less missions allow an empty `per_criterion`.
+- The agent that did the work never evaluates its own mission: an
+  `assistant` verdict is rejected when the Assistant executed any
+  task in the tree (owner session or agent), and a verdict is
+  rejected whenever the evaluator string names or ids an agent that
+  executed the tree. Owner/operator evaluators are always allowed
+  in the single-operator model — the operator never executes tasks.
+- An achieved verdict accepts the mission (reviewed, the workflow
+  acceptance saved, an open routine occurrence settled as succeeded
+  with reason `verdict_achieved`). A not_achieved verdict settles
+  an open routine occurrence as failed (`verdict_not_achieved`); a
+  mission still in flight is also stopped (cancelled with its
+  tree), while a done mission stands, judged not achieved. A
+  partial routine task counts as finished when accepted (legacy) or
+  when it has an achieved verdict.
+- `task_action` "accept" is a deprecated alias: it records the
+  verdict the old accept implied (all declared criteria achieved,
+  no evidence) with an audit warning (`task.accept_deprecated`),
+  then keeps its old behaviour (reviewed, workflow acceptance,
+  occurrence settled `operator_accepted`). The alias is removed in
+  the next slice. The endpoint is `POST /api/missions/{id}/verdict`;
+  the task JSON carries `criteria` and the latest verdict.

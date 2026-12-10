@@ -253,6 +253,7 @@ fn router_with_ui_source(app: Shared, source: UiSource) -> Router {
         .route("/api/missions/{id}", get(get_task).post(edit_task))
         .route("/api/missions/{id}/action", post(task_action))
         .route("/api/missions/{id}/complete-human", post(complete_human_task))
+        .route("/api/missions/{id}/verdict", post(record_mission_verdict))
         .route("/api/agents", get(list_agents).post(create_agent))
         .route("/api/agents/{id}", get(get_agent).post(update_agent))
         .route("/api/agents/{id}/action", post(agent_action))
@@ -1011,6 +1012,8 @@ async fn create_task(State(app): State<Shared>, h: HeaderMap, Json(b): Json<Valu
             owner_kind: Some("agent".into()),
             due_at: None,
             on_overdue: None,
+            // Slice 3.8: no declared completion criteria.
+            criteria: None,
         };
         let id = a.store.tx(|c| {
             let id = Store::create_tasks_in(c, &[task])?[0];
@@ -1102,6 +1105,42 @@ async fn complete_human_task(State(app): State<Shared>, h: HeaderMap, Path(id): 
         let result = req_str(&b, "result")?.to_owned();
         let task = a.store.complete_human_task(id, &result, now_ms())?;
         Ok(Json(json!({"task": a.store.task_json(&task)?})))
+    })
+    .await
+}
+
+/// Slice 3.8: record a Verdict for a mission. Operator-authenticated:
+/// the verdict is the mission's completion contract — only a verdict
+/// row moves a mission to achieved, evidence is artifact versions per
+/// criterion, and the agent that did the work never evaluates its own
+/// mission (enforced in the store: an assistant verdict is rejected
+/// when the Assistant executed the work).
+async fn record_mission_verdict(State(app): State<Shared>, h: HeaderMap, Path(id): Path<i64>, Json(b): Json<Value>) -> ApiResult {
+    operator(&app, &h)?;
+    let a = app.clone();
+    blocking(move || {
+        let evaluator = b
+            .get("evaluator")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                a.store
+                    .settings()
+                    .map(|s| s.operator_display())
+                    .unwrap_or_else(|_| "operator".to_string())
+            });
+        let evaluator_kind = b.get("evaluator_kind").and_then(Value::as_str).unwrap_or("operator");
+        let verdict = req_str(&b, "verdict")?.to_owned();
+        let per_criterion = b.get("per_criterion").cloned().unwrap_or(Value::Array(vec![]));
+        let (row, task) = a.store.record_mission_verdict(
+            id,
+            &evaluator,
+            evaluator_kind,
+            &per_criterion,
+            &verdict,
+            now_ms(),
+        )?;
+        Ok(Json(json!({"verdict": row.to_json(), "task": a.store.task_json(&task)?})))
     })
     .await
 }
@@ -3079,6 +3118,35 @@ mod admission_tests {
             }
             assert!(operator_call(&app,"POST",&mission,Some(&json!({"action":"PRIVATE_ACTION_SENTINEL"}))).is_err());
         }).await.unwrap();
+    }
+
+    // Slice 3.8: POST /api/missions/{id}/verdict records the
+    // completion contract — only a verdict row moves a mission to
+    // achieved, and evidence is required per criterion.
+    #[tokio::test]
+    async fn mission_verdict_endpoint_records_the_completion_contract() {
+        let (app, dir, _) = m3_api_fixture();
+        let task = app.store.create_tasks(vec![NewTask {
+            workspace: dir.path().to_string_lossy().into(),
+            title: "Ship".into(),
+            brief: "Ship it".into(),
+            priority: "p2".into(),
+            criteria: Some(json!([{"id":"done_when","text":"Verified"}])),
+            ..Default::default()
+        }]).unwrap().remove(0);
+        app.store.complete_task(task.id, None, "Done").unwrap();
+        let (status, body) = m3_api_request(&app, "POST", &format!("/api/missions/{}/verdict", task.id),
+            json!({"evaluator":"Ada","evaluator_kind":"operator","verdict":"achieved",
+                "per_criterion":[{"criterion_id":"done_when","result":"achieved",
+                    "evidence":[{"artifact_id":"step:spec","version":"abc"}]}]})).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["verdict"]["verdict"], "achieved");
+        assert_eq!(body["task"]["latest_verdict"]["verdict"], "achieved");
+        assert!(body["task"]["reviewed"].as_bool().unwrap());
+        // Without covering every criterion the endpoint refuses.
+        let (status, body) = m3_api_request(&app, "POST", &format!("/api/missions/{}/verdict", task.id),
+            json!({"evaluator":"Ada","verdict":"achieved","per_criterion":[]})).await;
+        assert_eq!(status, 400, "{body}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

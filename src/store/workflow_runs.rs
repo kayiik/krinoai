@@ -756,13 +756,17 @@ fn materialise_task_step_in(
         }
     }
     c.execute_batch("SAVEPOINT workflow_materialize")?;
+    // Slice 3.8: the step's done condition is the task's completion
+    // contract — its single declared criterion.
+    let rendered_done_when = render_step_template(done_when, inputs_ref, upstream);
     let created = Store::create_tasks_in(
         c,
         &[NewTask {
             workspace,
             title: render_step_template(title, inputs_ref, upstream),
             brief,
-            done_when: Some(render_step_template(done_when, inputs_ref, upstream)),
+            done_when: Some(rendered_done_when.clone()),
+            criteria: Some(json!([{"id":"done_when","text":rendered_done_when}])),
             agent_id: Some(agent),
             permissions: permissions.clone(),
             isolation: isolation.clone(),
@@ -868,13 +872,17 @@ fn materialise_human_task_step_in(
         HumanTaskOverdue::Cancel => "cancel",
     };
     c.execute_batch("SAVEPOINT workflow_materialize")?;
+    // Slice 3.8: the step's done condition is the task's completion
+    // contract — its single declared criterion.
+    let rendered_done_when = render_step_template(done_when, &run.inputs, upstream);
     let created = Store::create_tasks_in(
         c,
         &[NewTask {
             workspace,
             title: render_step_template(title, &run.inputs, upstream),
             brief,
-            done_when: Some(render_step_template(done_when, &run.inputs, upstream)),
+            done_when: Some(rendered_done_when.clone()),
+            criteria: Some(json!([{"id":"done_when","text":rendered_done_when}])),
             owner_kind: Some("person".into()),
             due_at,
             on_overdue: Some(on_overdue_name.into()),
@@ -8988,5 +8996,22 @@ mod tests {
         assert_eq!(step(&s, &run.id, "ship")["status"], "running");
         // A saved task cannot be saved again.
         assert!(s.complete_human_task(task_id, "{\"merged\": true}", 30).is_err());
+    }
+
+    // Slice 3.8: a workflow task materialises with its done condition
+    // as its completion contract — the single declared criterion a
+    // verdict must judge.
+    #[test]
+    fn workflow_task_materialises_with_done_when_as_its_criterion() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let def = create_def(&s, v2def(json!([task("spec", &[])])));
+        let run = start_def(&s, dir.path(), &def, json!({}), "req-1");
+        let task_id = step(&s, &run.id, "spec")["task_id"].as_i64().unwrap();
+        assert_eq!(
+            s.task(task_id).unwrap().criteria,
+            Some(json!([{"id":"done_when","text":"Verified"}]))
+        );
     }
 }

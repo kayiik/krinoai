@@ -430,6 +430,8 @@ fn dispatch(app: &Shared, me: &SessionRow, name: &str, args: &Value, native_run:
                     owner_kind: Some("agent".into()),
                     due_at: None,
                     on_overdue: None,
+                    // Slice 3.8: no declared completion criteria.
+                    criteria: None,
                 });
             }
             let made = store.create_tasks(batch)?;

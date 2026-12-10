@@ -128,9 +128,13 @@ pub struct TaskRow {
     /// Slice 3.7: when the overdue sweep last reminded or escalated
     /// about this task (epoch ms), so it notifies at most once an hour.
     pub overdue_notified_at: Option<i64>,
+    /// Slice 3.8: the mission completion contract's declared criteria
+    /// — [{"id","text"}] — or None when the mission declares none.
+    /// Only a `mission_verdicts` row moves the mission to achieved.
+    pub criteria: Option<Value>,
 }
 
-const TASK_COLS: &str = "t.id,t.workspace_id,w.path,t.title,t.brief,t.priority,t.status,t.parent_id,t.auto,t.tool,t.model,t.permissions,t.owner_session,t.note,t.result,t.handoff,t.created_by,t.reviewed,t.created_at,t.updated_at,t.completed_at,t.isolation,t.agent_id,t.done_when,t.origin,(SELECT json_object('routine_id',rr.routine_id,'run_id',rr.id,'definition_revision',rr.definition_revision,'status',rr.status,'reason',rr.reason) FROM routine_runs rr WHERE rr.task_id=t.id),t.outcome,t.workflow_step_run_id,t.stance,t.extra_addons,t.inherited_fields,t.refs,t.route,t.revises_task_id,t.owner_kind,t.due_at,t.on_overdue,t.overdue_notified_at";
+const TASK_COLS: &str = "t.id,t.workspace_id,w.path,t.title,t.brief,t.priority,t.status,t.parent_id,t.auto,t.tool,t.model,t.permissions,t.owner_session,t.note,t.result,t.handoff,t.created_by,t.reviewed,t.created_at,t.updated_at,t.completed_at,t.isolation,t.agent_id,t.done_when,t.origin,(SELECT json_object('routine_id',rr.routine_id,'run_id',rr.id,'definition_revision',rr.definition_revision,'status',rr.status,'reason',rr.reason) FROM routine_runs rr WHERE rr.task_id=t.id),t.outcome,t.workflow_step_run_id,t.stance,t.extra_addons,t.inherited_fields,t.refs,t.route,t.revises_task_id,t.owner_kind,t.due_at,t.on_overdue,t.overdue_notified_at,t.criteria";
 
 fn task_row(r: &rusqlite::Row) -> rusqlite::Result<TaskRow> {
     Ok(TaskRow {
@@ -174,6 +178,8 @@ fn task_row(r: &rusqlite::Row) -> rusqlite::Result<TaskRow> {
         due_at: r.get(35)?,
         on_overdue: r.get(36)?,
         overdue_notified_at: r.get(37)?,
+        criteria: r.get::<_, Option<String>>(38)?.map(|s| serde_json::from_str(&s).map_err(|e|
+            rusqlite::Error::FromSqlConversionFailure(38, rusqlite::types::Type::Text, Box::new(e)))).transpose()?,
         routine: r.get::<_, Option<String>>(25)?.map(|s| serde_json::from_str(&s).map_err(|e|
             rusqlite::Error::FromSqlConversionFailure(25, rusqlite::types::Type::Text, Box::new(e)))).transpose()?,
     })
@@ -256,6 +262,7 @@ impl TaskRow {
         object.insert("due_at".into(), json!(self.due_at.map(rfc3339)));
         object.insert("on_overdue".into(), json!(self.on_overdue));
         object.insert("overdue_notified_at".into(), json!(self.overdue_notified_at.map(rfc3339)));
+        object.insert("criteria".into(), json!(self.criteria));
         value
     }
 }
@@ -335,6 +342,9 @@ pub struct NewTask {
     /// Slice 3.7: what the overdue sweep does for a human task —
     /// remind | escalate | pause | cancel.
     pub on_overdue: Option<String>,
+    /// Slice 3.8: the mission completion contract's declared criteria
+    /// — [{"id","text"}] — or None when the mission declares none.
+    pub criteria: Option<Value>,
 }
 
 pub enum ClaimOutcome {
@@ -808,15 +818,21 @@ impl Store {
                     return Err(bad("on_overdue must be remind, escalate, pause or cancel"));
                 }
             }
+            // Slice 3.8: the completion contract's declared criteria —
+            // an array of {"id","text"} with unique nonempty ids.
+            let criteria = match &n.criteria {
+                None => None,
+                Some(criteria) => Some(Self::validate_criteria(criteria)?),
+            };
             let now = now_ms();
             c.execute(
-                "INSERT INTO tasks(workspace_id,title,brief,priority,parent_id,auto,tool,model,permissions,created_by,created_at,updated_at,isolation,agent_id,done_when,origin,stance,extra_addons,inherited_fields,revises_task_id,owner_kind,due_at,on_overdue)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
+                "INSERT INTO tasks(workspace_id,title,brief,priority,parent_id,auto,tool,model,permissions,created_by,created_at,updated_at,isolation,agent_id,done_when,origin,stance,extra_addons,inherited_fields,revises_task_id,owner_kind,due_at,on_overdue,criteria)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)",
                 params![ws, title, n.brief, n.priority, n.parent_id, n.auto as i64, n.tool, n.model, n.permissions, n.created_by, now,
                     n.isolation.as_deref().filter(|i| *i == "worktree"), agent_id,
                     n.done_when.as_deref().map(str::trim).filter(|d| !d.is_empty()).map(|d| clip(d, 2000)), n.origin,
                     n.stance,serde_json::to_string(&n.extra_addons)?,n.inherited_fields,n.revises_task_id,
-                    owner_kind, n.due_at, n.on_overdue],
+                    owner_kind, n.due_at, n.on_overdue, criteria.as_ref().map(|v| v.to_string())],
             )?;
             let id = c.last_insert_rowid();
             if let Some(parent)=n.parent_id {
@@ -1349,6 +1365,35 @@ impl Store {
                     }
                 }
                 "accept" => {
+                    // Slice 3.8: accept is a deprecated alias for a
+                    // verdict. It records the verdict the old accept
+                    // implied (all declared criteria achieved, no
+                    // evidence — the verdict endpoint requires it)
+                    // and warns, then keeps its old behaviour so
+                    // existing routine settlement still works. The
+                    // alias is removed in the next slice.
+                    if t.status == "done" && Self::latest_mission_verdict_in(c, id)?.is_none() {
+                        let per_criterion = Value::Array(
+                            Self::declared_criterion_ids(&t)
+                                .iter()
+                                .map(|criterion_id| {
+                                    json!({"criterion_id":criterion_id,"result":"achieved","evidence":[]})
+                                })
+                                .collect(),
+                        );
+                        Self::record_mission_verdict_in(
+                            c,
+                            id,
+                            &Self::settings_in(c)?.operator_display(),
+                            "operator",
+                            &per_criterion,
+                            "achieved",
+                            now,
+                            true,
+                        )?;
+                        Self::audit_in(c, "operator", "task.accept_deprecated", &code(id),
+                            "task_action accept is deprecated; record a verdict with POST /api/missions/{id}/verdict instead")?;
+                    }
                     Self::accept_task_in(c, &t, now)?;
                     Self::accept_workflow_results_in(c,id)?;
                     settle_occurrence_in(c, id, OccurrenceDecision::OperatorAccepted, now)?;
@@ -1484,6 +1529,369 @@ impl Store {
         let _ = self.advance_workflow_runs(now_ms);
         self.notify();
         self.task(id)
+    }
+}
+
+/// Slice 3.8: one immutable Verdict record (ontology p.24). Only a
+    /// verdict row moves a mission to achieved; stopping as unachieved
+    /// is also a recorded verdict.
+    #[derive(Clone, Debug)]
+    pub struct MissionVerdictRow {
+        pub id: String,
+        pub task_id: i64,
+        pub evaluator: String,
+        pub evaluator_kind: String,
+        pub decided_at: i64,
+        pub per_criterion: Value,
+        pub evidence_artifact_versions: Value,
+        pub verdict: String,
+    }
+
+    impl MissionVerdictRow {
+        pub fn to_json(&self) -> Value {
+            json!({"id":self.id,"task_id":self.task_id,"evaluator":self.evaluator,
+                "evaluator_kind":self.evaluator_kind,"decided_at":rfc3339(self.decided_at),
+                "per_criterion":self.per_criterion,"evidence_artifact_versions":self.evidence_artifact_versions,
+                "verdict":self.verdict})
+        }
+    }
+
+    fn mission_verdict_row(r: &rusqlite::Row) -> rusqlite::Result<MissionVerdictRow> {
+        Ok(MissionVerdictRow {
+            id: r.get(0)?,
+            task_id: r.get(1)?,
+            evaluator: r.get(2)?,
+            evaluator_kind: r.get(3)?,
+            decided_at: r.get(4)?,
+            per_criterion: serde_json::from_str(&r.get::<_, String>(5)?).map_err(|e|
+                rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(e)))?,
+            evidence_artifact_versions: serde_json::from_str(&r.get::<_, String>(6)?).map_err(|e|
+                rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(e)))?,
+            verdict: r.get(7)?,
+        })
+    }
+
+impl Store {
+    /// Slice 3.8: all verdicts for a mission, oldest first.
+    pub fn mission_verdicts(&self, task_id: i64) -> Result<Vec<MissionVerdictRow>> {
+        let c = self.db();
+        let mut st = c.prepare(
+            "SELECT id,task_id,evaluator,evaluator_kind,decided_at,per_criterion,evidence_artifact_versions,verdict
+             FROM mission_verdicts WHERE task_id=?1 ORDER BY decided_at,id",
+        )?;
+        let rows: Vec<MissionVerdictRow> = st
+            .query_map([task_id], mission_verdict_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Slice 3.8: the latest verdict for a mission, if any. The latest
+    /// verdict governs: a later verdict supersedes an earlier one.
+    pub fn latest_mission_verdict(&self, task_id: i64) -> Result<Option<MissionVerdictRow>> {
+        let c = self.db();
+        Self::latest_mission_verdict_in(&c, task_id)
+    }
+
+    pub(crate) fn latest_mission_verdict_in(c: &Connection, task_id: i64) -> Result<Option<MissionVerdictRow>> {
+        Ok(c
+            .query_row(
+                "SELECT id,task_id,evaluator,evaluator_kind,decided_at,per_criterion,evidence_artifact_versions,verdict
+                 FROM mission_verdicts WHERE task_id=?1 ORDER BY decided_at DESC,id DESC LIMIT 1",
+                [task_id],
+                mission_verdict_row,
+            )
+            .optional()?)
+    }
+
+    /// Slice 3.8: validate declared criteria — an array of
+    /// {"id","text"} with unique nonempty ids — and return the
+    /// normalized form.
+    fn validate_criteria(criteria: &Value) -> Result<Value> {
+        let list = criteria
+            .as_array()
+            .ok_or_else(|| bad("criteria must be an array of {\"id\",\"text\"} objects"))?;
+        let mut ids = std::collections::BTreeSet::new();
+        let mut out = vec![];
+        for entry in list {
+            let id = entry
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| bad("every criterion needs a nonempty id"))?;
+            let text = entry
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .ok_or_else(|| bad("every criterion needs a nonempty text"))?;
+            if !ids.insert(id.to_owned()) {
+                return Err(bad(format!("duplicate criterion id \"{id}\"")));
+            }
+            out.push(json!({"id":id,"text":clip(text, 2000)}));
+        }
+        Ok(Value::Array(out))
+    }
+
+    /// Slice 3.8: the declared criterion ids of a task, in order.
+    fn declared_criterion_ids(task: &TaskRow) -> Vec<String> {
+        task.criteria
+            .as_ref()
+            .and_then(|c| c.as_array())
+            .map(|list| {
+                list.iter()
+                    .filter_map(|entry| entry.get("id").and_then(Value::as_str).map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Slice 3.8: the agent that did the work never evaluates its own
+    /// mission (ontology p.24). Rejects when the evaluator_kind is
+    /// assistant and the Assistant executed any task in the tree
+    /// (owner session or agent), and whenever the evaluator string
+    /// names or ids an agent that executed any task in the tree.
+    /// Owner and operator evaluators are always allowed in the
+    /// single-operator model: the operator never executes tasks.
+    fn check_verdict_self_evaluation_in(
+        c: &Connection,
+        task: &TaskRow,
+        evaluator: &str,
+        evaluator_kind: &str,
+    ) -> Result<()> {
+        let tree = Self::task_tree_ids_in(c, task.id)?;
+        let mut executor_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut executor_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut assistant_executed = false;
+        let assistant_session: Option<String> = c
+            .query_row("SELECT value FROM meta WHERE key='assistant_session'", [], |r| r.get(0))
+            .optional()?;
+        let assistant_agent: Option<String> = c
+            .query_row("SELECT id FROM agents WHERE builtin='assistant'", [], |r| r.get(0))
+            .optional()?;
+        for id in &tree {
+            let t = Self::task_in(c, *id)?;
+            if let Some(owner) = &t.owner_session {
+                if assistant_session.as_deref() == Some(owner.as_str()) {
+                    assistant_executed = true;
+                }
+                if let Ok(session) = Self::session_in(c, owner) {
+                    if let Some(agent) = session.agent_id {
+                        executor_ids.insert(agent);
+                    }
+                }
+            }
+            if let Some(agent) = &t.agent_id {
+                if assistant_agent.as_deref() == Some(agent.as_str()) {
+                    assistant_executed = true;
+                }
+                executor_ids.insert(agent.clone());
+            }
+        }
+        for id in &executor_ids {
+            if let Ok(agent) = Self::agent_in(c, id) {
+                executor_names.insert(agent.name);
+            }
+        }
+        if evaluator_kind == "assistant" && assistant_executed {
+            return Err(Error::new(
+                403,
+                "VERDICT_SELF_EVALUATION",
+                "The Assistant executed this mission, so the operator evaluates it — the agent that did the work never evaluates its own mission",
+            ));
+        }
+        let evaluator_lower = evaluator.to_lowercase();
+        if executor_ids.iter().any(|id| id.to_lowercase() == evaluator_lower)
+            || executor_names.iter().any(|name| name.to_lowercase() == evaluator_lower)
+        {
+            return Err(Error::new(
+                403,
+                "VERDICT_SELF_EVALUATION",
+                "The agent that did the work cannot evaluate its own mission",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Slice 3.8: record a Verdict for a mission. `per_criterion` is
+    /// [{"criterion_id","result","evidence":[{"artifact_id","version"}]}];
+    /// the stored row keeps results in per_criterion and the pins flat
+    /// in evidence_artifact_versions. `legacy` is the deprecated
+    /// accept alias: it records the verdict the old accept implied
+    /// (all declared criteria achieved) without the evidence the
+    /// verdict endpoint requires — the alias is removed in the next
+    /// slice, so a legacy verdict is always visible as one.
+    pub(crate) fn record_mission_verdict_in(
+        c: &Connection,
+        task_id: i64,
+        evaluator: &str,
+        evaluator_kind: &str,
+        per_criterion: &Value,
+        verdict: &str,
+        now_ms: i64,
+        legacy: bool,
+    ) -> Result<MissionVerdictRow> {
+        let evaluator = evaluator.trim();
+        if evaluator.is_empty() {
+            return Err(bad("evaluator is required"));
+        }
+        if !matches!(evaluator_kind, "owner" | "assistant" | "operator") {
+            return Err(bad("evaluator_kind must be owner, assistant or operator"));
+        }
+        if !matches!(verdict, "achieved" | "not_achieved") {
+            return Err(bad("verdict must be achieved or not_achieved"));
+        }
+        let task = Self::task_in(c, task_id)?;
+        if task.status == "cancelled" {
+            return Err(conflict("TASK_CLOSED", format!("{} is closed", task.code())));
+        }
+        if verdict == "achieved" && (task.status != "done" || task.result.is_none()) {
+            return Err(bad(format!(
+                "Only a done mission with a saved result can be judged achieved; {} is {}",
+                task.code(),
+                task.status
+            )));
+        }
+        // The per-criterion results must cover every declared
+        // criterion exactly once — a run completing is not evidence,
+        // and neither is a verdict that skips a criterion.
+        let declared = Self::declared_criterion_ids(&task);
+        let entries = per_criterion
+            .as_array()
+            .ok_or_else(|| bad("per_criterion must be an array"))?;
+        let mut seen = std::collections::BTreeSet::new();
+        let mut results = vec![];
+        let mut evidence = vec![];
+        for entry in entries {
+            let criterion_id = entry
+                .get("criterion_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| bad("every per_criterion entry needs a criterion_id"))?;
+            if !declared.iter().any(|id| id == criterion_id) {
+                return Err(bad(format!(
+                    "\"{criterion_id}\" is not a declared criterion of {}",
+                    task.code()
+                )));
+            }
+            if !seen.insert(criterion_id.to_owned()) {
+                return Err(bad(format!("criterion \"{criterion_id}\" is judged twice")));
+            }
+            let result = entry
+                .get("result")
+                .and_then(Value::as_str)
+                .ok_or_else(|| bad("every per_criterion entry needs a result"))?;
+            if !matches!(result, "achieved" | "not_achieved") {
+                return Err(bad("per_criterion result must be achieved or not_achieved"));
+            }
+            let pins = entry.get("evidence").and_then(Value::as_array).cloned().unwrap_or_default();
+            for pin in &pins {
+                let artifact_id = pin
+                    .get("artifact_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| bad("every evidence pin needs a nonempty artifact_id"))?;
+                let version = pin
+                    .get("version")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| bad("every evidence pin needs a nonempty version"))?;
+                evidence.push(json!({"criterion_id":criterion_id,"artifact_id":artifact_id,"version":version}));
+            }
+            if verdict == "achieved" && !legacy && pins.is_empty() {
+                return Err(bad(format!(
+                    "An achieved verdict needs evidence for every criterion; \"{criterion_id}\" has none — a run completing is not evidence"
+                )));
+            }
+            results.push(json!({"criterion_id":criterion_id,"result":result}));
+        }
+        if seen.len() != declared.len() {
+            let missing: Vec<&String> =
+                declared.iter().filter(|id| !seen.contains(*id)).collect();
+            return Err(bad(format!(
+                "per_criterion must cover every declared criterion exactly once; missing: {}",
+                missing.iter().map(|id| id.as_str()).collect::<Vec<_>>().join(", ")
+            )));
+        }
+        if verdict == "achieved" && !results.iter().all(|r| r["result"] == "achieved") {
+            return Err(bad("An achieved verdict needs every criterion achieved"));
+        }
+        if verdict == "not_achieved" && !results.iter().any(|r| r["result"] == "not_achieved") {
+            return Err(bad("A not_achieved verdict needs at least one criterion not_achieved"));
+        }
+        Self::check_verdict_self_evaluation_in(c, &task, evaluator, evaluator_kind)?;
+        let id = new_uuid();
+        let per_criterion_json = serde_json::to_string(&Value::Array(results.clone()))?;
+        let evidence_json = serde_json::to_string(&Value::Array(evidence.clone()))?;
+        c.execute(
+            "INSERT INTO mission_verdicts(id,task_id,evaluator,evaluator_kind,decided_at,per_criterion,evidence_artifact_versions,verdict)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![id, task_id, evaluator, evaluator_kind, now_ms, per_criterion_json, evidence_json, verdict],
+        )?;
+        Ok(MissionVerdictRow {
+            id,
+            task_id,
+            evaluator: evaluator.to_owned(),
+            evaluator_kind: evaluator_kind.to_owned(),
+            decided_at: now_ms,
+            per_criterion: Value::Array(results),
+            evidence_artifact_versions: Value::Array(evidence),
+            verdict: verdict.to_owned(),
+        })
+    }
+
+    /// Slice 3.8: record a Verdict for a mission, then settle what it
+    /// settles. An achieved verdict accepts the mission (reviewed, the
+    /// workflow acceptance saved, an open routine occurrence settled
+    /// as succeeded). A not_achieved verdict settles an open routine
+    /// occurrence as failed; when the mission is still in flight it
+    /// also stops it — the mission is cancelled with its tree.
+    pub fn record_mission_verdict(
+        &self,
+        task_id: i64,
+        evaluator: &str,
+        evaluator_kind: &str,
+        per_criterion: &Value,
+        verdict: &str,
+        now_ms: i64,
+    ) -> Result<(MissionVerdictRow, TaskRow)> {
+        let (row, task) = self.tx(|c| {
+            let row = Self::record_mission_verdict_in(
+                c,
+                task_id,
+                evaluator,
+                evaluator_kind,
+                per_criterion,
+                verdict,
+                now_ms,
+                false,
+            )?;
+            let task = Self::task_in(c, task_id)?;
+            if verdict == "achieved" {
+                Self::accept_task_in(c, &task, now_ms)?;
+                Self::accept_workflow_results_in(c, task_id)?;
+                settle_occurrence_in(c, task_id, OccurrenceDecision::VerdictAchieved, now_ms)?;
+            } else {
+                settle_occurrence_in(c, task_id, OccurrenceDecision::VerdictNotAchieved, now_ms)?;
+                if task.status != "done" {
+                    Self::cancel_task_tree_in(c, task_id, now_ms)?;
+                }
+            }
+            Self::audit_in(
+                c,
+                evaluator,
+                "task.verdict",
+                &code(task_id),
+                &json!({"verdict":verdict,"evaluator_kind":evaluator_kind,"per_criterion":row.per_criterion})
+                    .to_string(),
+            )?;
+            Ok((row, Self::task_in(c, task_id)?))
+        })?;
+        self.notify();
+        Ok((row, task))
     }
 
     /// Accept earlier results and queue the follow-up in the same transition.
@@ -2222,5 +2630,211 @@ mod tests {
         let mut orphan = nt(d.path(), "Orphan", vec![]);
         orphan.revises_task_id = Some(99999);
         assert!(s.create_tasks(vec![orphan]).is_err(), "a revision must name a real predecessor");
+    }
+
+    // Slice 3.8: the mission completion contract.
+    fn criteria_task(s: &Store, dir: &std::path::Path, agent: Option<&str>) -> i64 {
+        let mut task = nt(dir, "Ship", vec![]);
+        task.criteria = Some(json!([{"id":"done_when","text":"Verified"}]));
+        if let Some(agent) = agent {
+            task.agent_id = Some(agent.into());
+        }
+        s.create_tasks(vec![task]).unwrap()[0].id
+    }
+
+    fn achieved_evidence() -> Value {
+        json!([{"criterion_id":"done_when","result":"achieved",
+            "evidence":[{"artifact_id":"step:spec","version":"abc123"}]}])
+    }
+
+    #[test]
+    fn verdict_happy_path_records_achieved_and_reviews_the_mission() {
+        let (s, d) = test_store();
+        let task = criteria_task(&s, d.path(), None);
+        s.complete_task(task, None, "Done").unwrap();
+        let (row, done) = s
+            .record_mission_verdict(task, "Ada", "operator", &achieved_evidence(), "achieved", 20)
+            .unwrap();
+        assert_eq!(row.verdict, "achieved");
+        assert_eq!(row.evaluator, "Ada");
+        assert_eq!(row.evaluator_kind, "operator");
+        assert_eq!(
+            row.evidence_artifact_versions,
+            json!([{"criterion_id":"done_when","artifact_id":"step:spec","version":"abc123"}])
+        );
+        assert!(done.reviewed);
+        assert_eq!(s.mission_verdicts(task).unwrap().len(), 1);
+        let json = s.task_json(&s.task(task).unwrap()).unwrap();
+        assert_eq!(json["latest_verdict"]["verdict"], "achieved");
+        assert_eq!(json["criteria"], json!([{"id":"done_when","text":"Verified"}]));
+    }
+
+    #[test]
+    fn verdict_without_evidence_and_without_full_coverage_is_rejected() {
+        let (s, d) = test_store();
+        let task = criteria_task(&s, d.path(), None);
+        s.complete_task(task, None, "Done").unwrap();
+        // No evidence for an achieved verdict.
+        let err = s
+            .record_mission_verdict(
+                task,
+                "Ada",
+                "operator",
+                &json!([{"criterion_id":"done_when","result":"achieved","evidence":[]}]),
+                "achieved",
+                20,
+            )
+            .unwrap_err();
+        assert_eq!(err.status, 400);
+        // Missing a declared criterion.
+        let err = s
+            .record_mission_verdict(task, "Ada", "operator", &json!([]), "achieved", 20)
+            .unwrap_err();
+        assert_eq!(err.status, 400);
+        // An unknown criterion.
+        let err = s
+            .record_mission_verdict(
+                task,
+                "Ada",
+                "operator",
+                &json!([{"criterion_id":"nope","result":"achieved","evidence":[{"artifact_id":"x","version":"1"}]}]),
+                "achieved",
+                20,
+            )
+            .unwrap_err();
+        assert_eq!(err.status, 400);
+        // An achieved verdict with a criterion not achieved.
+        let err = s
+            .record_mission_verdict(
+                task,
+                "Ada",
+                "operator",
+                &json!([{"criterion_id":"done_when","result":"not_achieved"}]),
+                "achieved",
+                20,
+            )
+            .unwrap_err();
+        assert_eq!(err.status, 400);
+        assert!(s.mission_verdicts(task).unwrap().is_empty());
+    }
+
+    #[test]
+    fn verdict_self_evaluation_is_rejected_for_the_executing_agent() {
+        let (s, d) = test_store();
+        s.ensure_builtins("copilot", &d.path().join("assistant")).unwrap();
+        // The coder did the work; the coder cannot evaluate it — by
+        // id or by name, in any case.
+        let task = criteria_task(&s, d.path(), Some("coder"));
+        s.complete_task(task, None, "Done").unwrap();
+        for evaluator in ["coder", "Coder", "CODER"] {
+            let err = s
+                .record_mission_verdict(task, evaluator, "operator", &achieved_evidence(), "achieved", 20)
+                .unwrap_err();
+            assert_eq!(
+                (err.status, err.code.as_str()),
+                (403, "VERDICT_SELF_EVALUATION"),
+                "{evaluator}"
+            );
+        }
+        // The operator may evaluate it.
+        s.record_mission_verdict(task, "Ada", "operator", &achieved_evidence(), "achieved", 20)
+            .unwrap();
+        // The Assistant did the work on another mission (its session
+        // owns the task); only the operator may evaluate that one.
+        let assisted = criteria_task(&s, d.path(), None);
+        let session = s
+            .create_session(NewSession {
+                name: "Assistant".into(),
+                workspace: d.path().to_string_lossy().into(),
+                origin: "launched",
+                tool: "copilot".into(),
+                permissions: "guarded".into(),
+                task_id: Some(assisted),
+                ..Default::default()
+            })
+            .unwrap();
+        s.claim_task(assisted, &session.id).unwrap();
+        s.set_meta("assistant_session", &session.id).unwrap();
+        s.complete_task(assisted, None, "Done").unwrap();
+        let err = s
+            .record_mission_verdict(assisted, "Krino", "assistant", &achieved_evidence(), "achieved", 20)
+            .unwrap_err();
+        assert_eq!((err.status, err.code.as_str()), (403, "VERDICT_SELF_EVALUATION"));
+        s.record_mission_verdict(assisted, "Ada", "operator", &achieved_evidence(), "achieved", 20)
+            .unwrap();
+    }
+
+    #[test]
+    fn verdict_not_achieved_stops_an_in_flight_mission_and_keeps_a_done_one() {
+        let (s, d) = test_store();
+        // In flight: stopping as unachieved cancels the mission.
+        let task = criteria_task(&s, d.path(), None);
+        let (row, stopped) = s
+            .record_mission_verdict(
+                task,
+                "Ada",
+                "operator",
+                &json!([{"criterion_id":"done_when","result":"not_achieved"}]),
+                "not_achieved",
+                20,
+            )
+            .unwrap();
+        assert_eq!(row.verdict, "not_achieved");
+        assert_eq!(stopped.status, "cancelled");
+        // Done: the work stands, judged not achieved.
+        let task = criteria_task(&s, d.path(), None);
+        s.complete_task(task, None, "Done").unwrap();
+        let (row, done) = s
+            .record_mission_verdict(
+                task,
+                "Ada",
+                "operator",
+                &json!([{"criterion_id":"done_when","result":"not_achieved"}]),
+                "not_achieved",
+                20,
+            )
+            .unwrap();
+        assert_eq!(row.verdict, "not_achieved");
+        assert_eq!(done.status, "done");
+        assert!(!done.reviewed);
+    }
+
+    #[test]
+    fn accept_is_a_deprecated_alias_that_records_a_verdict() {
+        let (s, d) = test_store();
+        let task = criteria_task(&s, d.path(), None);
+        s.complete_task(task, None, "Done").unwrap();
+        s.task_action(task, "accept").unwrap();
+        assert!(s.task(task).unwrap().reviewed);
+        let verdicts = s.mission_verdicts(task).unwrap();
+        assert_eq!(verdicts.len(), 1);
+        assert_eq!(verdicts[0].verdict, "achieved");
+        assert!(verdicts[0].evidence_artifact_versions.as_array().unwrap().is_empty());
+        // A second accept does not stack another verdict.
+        s.task_action(task, "accept").unwrap();
+        assert_eq!(s.mission_verdicts(task).unwrap().len(), 1);
+        let audits: i64 = s
+            .db()
+            .query_row(
+                "SELECT COUNT(*) FROM audit WHERE action='task.accept_deprecated'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(audits, 1);
+    }
+
+    #[test]
+    fn criteria_validation_rejects_bad_declarations() {
+        let (s, d) = test_store();
+        let mut bad = nt(d.path(), "Bad", vec![]);
+        bad.criteria = Some(json!([{"id":"a","text":"One"},{"id":"a","text":"Two"}]));
+        assert!(s.create_tasks(vec![bad]).is_err());
+        let mut bad = nt(d.path(), "Bad", vec![]);
+        bad.criteria = Some(json!([{"id":"","text":"One"}]));
+        assert!(s.create_tasks(vec![bad]).is_err());
+        let mut bad = nt(d.path(), "Bad", vec![]);
+        bad.criteria = Some(json!("not an array"));
+        assert!(s.create_tasks(vec![bad]).is_err());
     }
 }

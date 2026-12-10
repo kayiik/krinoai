@@ -63,6 +63,10 @@ pub enum OccurrenceDecision {
     AutomaticSuccess,
     Failure { reason: String },
     OperatorAccepted,
+    /// Slice 3.8: a recorded verdict settled the occurrence — the
+    /// mission's completion contract, not a bare reviewed flag.
+    VerdictAchieved,
+    VerdictNotAchieved,
     Cancelled { reason: String },
 }
 
@@ -82,6 +86,8 @@ pub(crate) fn settle_occurrence_in(
     let (status, reason) = match decision {
         OccurrenceDecision::AutomaticSuccess => ("succeeded", None),
         OccurrenceDecision::OperatorAccepted => ("succeeded", Some("operator_accepted".to_owned())),
+        OccurrenceDecision::VerdictAchieved => ("succeeded", Some("verdict_achieved".to_owned())),
+        OccurrenceDecision::VerdictNotAchieved => ("failed", Some("verdict_not_achieved".to_owned())),
         OccurrenceDecision::Failure { reason } => ("failed", Some(reason)),
         OccurrenceDecision::Cancelled { reason } => ("cancelled", Some(reason)),
     };
@@ -151,8 +157,15 @@ pub(crate) fn mission_completion_with_acceptance_in(c: &Connection, root: i64, a
     for id in Store::task_tree_ids_in(c, root)? {
         let task = Store::task_in(c, id)?;
         let cancelled = allow_cancelled_children && id != root && task.status == "cancelled";
+        // Slice 3.8: a partial task counts as finished when accepted
+        // (legacy: reviewed plus saved acceptance meta) OR when it has
+        // an achieved verdict — the completion contract, not a bare
+        // reviewed flag. A run completing is not evidence; the verdict
+        // is, and its evidence is checked when it is recorded.
+        let verdict_achieved = Store::latest_mission_verdict_in(c, id)?
+            .is_some_and(|row| row.verdict == "achieved");
         finished &= cancelled || (task.status == "done" && task.result.is_some()
-            && (task.outcome.as_deref() != Some("partial") || accepted.contains(&id)));
+            && (task.outcome.as_deref() != Some("partial") || accepted.contains(&id) || verdict_achieved));
         let mut st = c.prepare(
             "SELECT id,ended_at,outcome,exit_code,session_id,
              EXISTS(SELECT 1 FROM meta WHERE key='activation-pending:'||runs.id)
@@ -737,6 +750,72 @@ mod tests {
             s.task_action(occurrence.task_id, "accept").unwrap();
             assert_eq!(s.routine_run(occurrence.id).unwrap().reason.as_deref(), Some("operator_accepted"));
         }
+    }
+
+    // Slice 3.8: a verdict is the disposition for a partial routine
+    // occurrence — the completion contract, not a bare reviewed flag.
+    #[test]
+    fn verdict_achieved_settles_a_partial_routine_occurrence() {
+        let (s, dir, _row, occurrence, owner, native) = settlement_fixture();
+        s.complete_task_with_outcome(occurrence.task_id, Some(&owner.id), "Result", ReportOutcome::Partial).unwrap();
+        s.finish_run(native, Some(0), "ok", |_, _| String::new()).unwrap();
+        s.reconcile_routines(300).unwrap();
+        assert_eq!(s.routine_run(occurrence.id).unwrap().status, "open", "a partial outcome needs a disposition");
+        // The mission's criteria are declared on the task, and the
+        // evidence pins the artifact version per criterion.
+        s.db()
+            .execute(
+                "UPDATE tasks SET criteria=?1 WHERE id=?2",
+                params![r#"[{"id":"done_when","text":"All reviewed"}]"#, occurrence.task_id],
+            )
+            .unwrap();
+        let (verdict, _) = s
+            .record_mission_verdict(
+                occurrence.task_id,
+                "Ada",
+                "operator",
+                &json!([{"criterion_id":"done_when","result":"achieved",
+                    "evidence":[{"artifact_id":"step:review","version":"v1"}]}]),
+                "achieved",
+                400,
+            )
+            .unwrap();
+        assert_eq!(verdict.verdict, "achieved");
+        let run = s.routine_run(occurrence.id).unwrap();
+        assert_eq!(run.status, "succeeded");
+        assert_eq!(run.reason.as_deref(), Some("verdict_achieved"));
+        assert!(s.task(occurrence.task_id).unwrap().reviewed);
+        let _ = dir;
+    }
+
+    #[test]
+    fn verdict_not_achieved_fails_the_routine_occurrence() {
+        let (s, dir, _row, occurrence, owner, native) = settlement_fixture();
+        s.complete_task_with_outcome(occurrence.task_id, Some(&owner.id), "Result", ReportOutcome::Partial).unwrap();
+        s.finish_run(native, Some(0), "ok", |_, _| String::new()).unwrap();
+        s.reconcile_routines(300).unwrap();
+        assert_eq!(s.routine_run(occurrence.id).unwrap().status, "open");
+        s.db()
+            .execute(
+                "UPDATE tasks SET criteria=?1 WHERE id=?2",
+                params![r#"[{"id":"done_when","text":"All reviewed"}]"#, occurrence.task_id],
+            )
+            .unwrap();
+        s.record_mission_verdict(
+            occurrence.task_id,
+            "Ada",
+            "operator",
+            &json!([{"criterion_id":"done_when","result":"not_achieved"}]),
+            "not_achieved",
+            400,
+        )
+        .unwrap();
+        let run = s.routine_run(occurrence.id).unwrap();
+        assert_eq!(run.status, "failed");
+        assert_eq!(run.reason.as_deref(), Some("verdict_not_achieved"));
+        // The work was done and judged; the task itself stands.
+        assert_eq!(s.task(occurrence.task_id).unwrap().status, "done");
+        let _ = dir;
     }
 
     #[test]
