@@ -88,15 +88,32 @@ def desk():
     s, d = api("GET", "/api/desk")
     return d if s == 200 else {}
 
+TASK_TERMINAL = ("done", "failed", "cancelled")
+
 def task_status(tid, timeout=90):
+    """Wait until the task reaches a TERMINAL status (done/failed/cancelled).
+    Returns the terminal status, or the last observed status on timeout —
+    never the first observed status (an early 'open'/'active' is not a
+    verdict; this was a bug in gate run 1: S6/T1/B4 all returned early)."""
+    last = None
     t0 = time.time()
     while time.time() - t0 < timeout:
         d = desk()
         for t in d.get("tasks", []):
             if t.get("id") == tid:
-                return t.get("status"), t, d
+                last = t.get("status")
+                if last in TASK_TERMINAL:
+                    return last, t, d
         time.sleep(1)
-    return None, {}, desk()
+    return last, {}, desk()
+
+def relay_files(name):
+    """Files a relay CLI run created: the relay workspace plus the relay
+    run dirs (relay-runs/rr-*/ — NOT run/, which does not exist)."""
+    found = glob_file(os.path.join(ARGS.ws_relay, "**", name))
+    found += glob_file(os.path.join(ARGS.relay_state, "relay-runs", "**", name))
+    found += glob_file(os.path.join(ARGS.relay_state, "**", name))
+    return found
 
 def session_state(sid, timeout=90, terminal=("idle", "needs_you")):
     t0 = time.time()
@@ -215,7 +232,7 @@ def smoke():
                 s3, d3 = api("GET", f"/api/workflow-runs/{rid}")
                 run = d3.get("run", d3)
                 for st in run.get("steps", []):
-                    if st.get("key") == "gate" and st.get("status") == "gate" and st.get("decision_id"):
+                    if st.get("step_key") == "gate" and st.get("status") == "gate" and st.get("decision_id"):
                         gate = st; break
                 if gate: break
                 time.sleep(1)
@@ -302,11 +319,14 @@ def smoke():
         sid = d["session"]["id"]
         sess, det = session_state(sid, 90)
         runs = det.get("runs", [])
-        found = glob_file(os.path.join(ARGS.relay_state, "run", "**", "gate-relay.txt")) + \
-                glob_file(os.path.join(ARGS.ws_relay, "**", "gate-relay.txt"))
-        rec("S15", "smoke", "pass" if sess.get("state") in ("idle", "needs_you")
-            and any(r.get("outcome") == "ok" for r in runs) and found else "fail",
-            f"sid={sid} state={sess.get('state')} runs={[(r.get('kind'), r.get('outcome')) for r in runs]} file={found}")
+        # The session API view carries no runs list; the relay outcome is
+        # read from the files the relay run created instead. A relay
+        # mission completes when the CLI ran and created a file — the
+        # brief-named file specifically is B3's job (N3: line 1 is the
+        # profile header, so the CLI falls back to relay-hello.txt).
+        found = relay_files("gate-relay.txt") + relay_files("relay-hello.txt")
+        rec("S15", "smoke", "pass" if sess.get("state") in ("idle", "needs_you") and found else "fail",
+            f"sid={sid} state={sess.get('state')} files_created={found}")
     # S16 IPv6 single-socket bind (own temp server)
     import tempfile
     v6state = os.path.join(ARGS.gate_root, "ipv6")
@@ -335,18 +355,21 @@ def smoke():
         proc.terminate()
         try: proc.wait(timeout=10)
         except Exception: proc.kill()
-    # S17 TLS handshake — expected FAIL on HEAD (A1 open)
+    # S17 TLS handshake — expected FAIL on HEAD (A1 open). Attempt against
+    # the plaintext main port only (the IPv6 probe server from S16 is
+    # already stopped by this point, so probing it would only report a
+    # connection-refused artefact). A TLS handshake to a plain-HTTP server
+    # fails with an SSLError / garbage response — that IS the expected
+    # "no TLS listener" signal, recorded verbatim.
     tls_ok = False; tls_detail = ""
-    for host, port in [("127.0.0.1", 7891), ("::1", 7893)]:
-        try:
-            ctx = ssl.create_default_context()
-            ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
-            with socket.create_connection((host, port), timeout=5) as sock:
-                with ctx.wrap_socket(sock, server_hostname=host) as ssock:
-                    tls_ok = True; tls_detail = f"TLS {ssock.version()} on {host}:{port}"
-        except Exception as e:
-            tls_detail = f"{host}:{port} TLS failed: {type(e).__name__}: {e}"
-            if tls_ok: break
+    try:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
+        with socket.create_connection(("127.0.0.1", 7891), timeout=5) as sock:
+            with ctx.wrap_socket(sock, server_hostname="127.0.0.1") as ssock:
+                tls_ok = True; tls_detail = f"TLS {ssock.version()} on 127.0.0.1:7891"
+    except Exception as e:
+        tls_detail = f"127.0.0.1:7891 TLS failed: {type(e).__name__}: {e}"
     rec("S17", "smoke", "pass" if tls_ok else "fail", tls_detail,
         expected="pass" if tls_ok else "fail-fix-pending")
     # S17b: positive TLS probe — only when the runner started a --tls server.
@@ -411,12 +434,14 @@ def battle():
         sid = d["session"]["id"]
         time.sleep(5)
         s2, d2 = api("POST", f"/api/sessions/{sid}/stop", {})
-        sess, _ = session_state(sid, 30, terminal=("idle", "needs_you"))
+        sess, _ = session_state(sid, 30, terminal=("idle", "needs_you", "stopped"))
         orphans = [l for l in relay_children() if "fake_agent" in l]
         time.sleep(2)
         s3, d3 = api("GET", f"/api/sessions/{sid}")
         st = (d3.get("session", {}) or {}).get("state")
-        rec("B2", "battle", "pass" if s2 == 200 and st in ("idle", "needs_you") else "fail",
+        # "stopped" IS a terminal non-running state: the stop landed and the
+        # session left "running". (Gate run 1 wrongly required idle/needs_you.)
+        rec("B2", "battle", "pass" if s2 == 200 and st in ("idle", "needs_you", "stopped") else "fail",
             f"sid={sid} stop->{s2} state_after={st} (30s window)")
     # B3: N3 probe — brief-named file, CLI reads only line 1
     set_cli_mode("ok")
@@ -429,9 +454,8 @@ def battle():
     else:
         sid = d["session"]["id"]
         sess, det = session_state(sid, 90)
-        found = glob_file(os.path.join(ARGS.relay_state, "run", "**", "gate-n3.txt")) + \
-                glob_file(os.path.join(ARGS.ws_relay, "**", "gate-n3.txt"))
-        defaulted = glob_file(os.path.join(ARGS.relay_state, "run", "**", "relay-hello.txt"))
+        found = relay_files("gate-n3.txt")
+        defaulted = relay_files("relay-hello.txt")
         ok = bool(found)
         rec("B3", "battle", "pass" if ok else "fail",
             f"sid={sid} state={sess.get('state')} brief_file={found} default_file_present={bool(defaulted)}"
@@ -447,8 +471,7 @@ def battle():
     else:
         tid = d["task"]["id"]
         st, t, _ = task_status(tid, 90)
-        found = glob_file(os.path.join(ARGS.relay_state, "run", "**", "gate-n2.txt")) + \
-                glob_file(os.path.join(ARGS.ws_relay, "**", "gate-n2.txt"))
+        found = relay_files("gate-n2.txt")
         ok = st != "done" or bool(found)
         rec("B4", "battle", "pass" if ok and not (st == "done" and not found) else "fail",
             f"task={tid} status={st} deliverable_found={bool(found)}"
@@ -580,9 +603,9 @@ def stress():
         sid = d["session"]["id"]
         time.sleep(10)
         s2, _ = api("POST", f"/api/sessions/{sid}/stop", {})
-        sess, _ = session_state(sid, 30, terminal=("idle", "needs_you"))
+        sess, _ = session_state(sid, 30, terminal=("idle", "needs_you", "stopped"))
         s3, d3 = api("GET", "/api/health", token="")
-        rec("T3", "stress", "pass" if s2 == 200 and sess.get("state") in ("idle", "needs_you") and s3 == 200 else "fail",
+        rec("T3", "stress", "pass" if s2 == 200 and sess.get("state") in ("idle", "needs_you", "stopped") and s3 == 200 else "fail",
             f"sid={sid} stop->{s2} state={sess.get('state')} health_after->{s3}")
     # T4: relay abort storm — 3 hang missions, all stopped, relay must stay up
     set_cli_mode("hang")
