@@ -61,6 +61,12 @@ impl Store {
                 let note = s.task_id.map(|t| self.task(t)).transpose()?.and_then(|t| t.note);
                 format!("The agent reported it is blocked: {}", note.as_deref().map(str::trim).filter(|v|!v.is_empty()).unwrap_or("no reason given"))
             }
+            // N5: a held run must name the hold and the way out. The
+            // approval situation changed after the launch was
+            // approved, so the run is parked until the operator
+            // resumes it (re-checking the current situation) or stops
+            // the session to discard it.
+            Some("approval_context") => "The approved launch situation changed, so the run was held before it could start. Send a message to resume it under the current situation, or stop the session to discard it.".into(),
             _ => match s.task_id {
                 Some(t) => format!("The agent ended its turn without completing {}.", code(t)),
                 None => "The agent ended its turn.".into(),
@@ -152,7 +158,12 @@ impl Store {
                     "agent": agent_name, "message": message, "url": url,
                     "attention_generation": attention_generation}));
             }
-            if s.state == "needs_you" && matches!(s.waiting.as_deref(), Some("ended" | "failed" | "interrupted" | "blocked" | "assistant_disabled"))
+            // N5: a session held on approval_context is a stalled
+            // run the operator must be able to act on (resume or
+            // stop). It used to produce no desk card at all: the run
+            // showed needs_you/waiting=approval_context while the
+            // approvals list and the needs_you list were both empty.
+            if s.state == "needs_you" && matches!(s.waiting.as_deref(), Some("ended" | "failed" | "interrupted" | "blocked" | "assistant_disabled" | "approval_context"))
                 && !self.current_task(s)?.is_some_and(|t| t.parent_id.is_none() && t.status == "blocked" && !t.reviewed) {
                 needs_you.push(json!({"kind": "stalled", "session_id": s.id, "session_name": s.name,
                     "reason": s.waiting, "detail": self.stalled_detail(s)?,
@@ -976,10 +987,37 @@ mod tests {
         let mut row = s.create_session(NewSession { name:"Writer".into(),workspace:dir.path().to_string_lossy().into(),
             origin:"launched",tool:"copilot".into(),permissions:"guarded".into(),..Default::default() }).unwrap();
         for (reason, phrase) in [("failed","code unknown"),("ended","ended its turn"),("interrupted","not restarted"),
-            ("blocked","no reason given"),("assistant_disabled","turned off")] {
+            ("blocked","no reason given"),("assistant_disabled","turned off"),("approval_context","situation changed")] {
             row.waiting = Some(reason.into());
             assert!(s.stalled_detail(&row).unwrap().contains(phrase),"{reason}");
         }
+    }
+
+    #[test]
+    fn desk_shows_exactly_one_actionable_card_for_an_approval_context_hold() {
+        // N5: a run held on approval_context used to be invisible —
+        // session needs_you, approvals empty, desk needs_you empty.
+        // It must surface exactly one stalled card naming the hold
+        // and the recovery (the card's Resume/Stop actions).
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant")).unwrap();
+        let owner = s.create_session(NewSession {
+            name: "Writer".into(),
+            workspace: dir.path().to_string_lossy().into(),
+            origin: "launched",
+            tool: "copilot".into(),
+            permissions: "guarded".into(),
+            agent_id: Some("writer".into()),
+            ..Default::default()
+        }).unwrap();
+        s.set_state(&owner.id, "needs_you", Some("approval_context")).unwrap();
+        let desk = s.desk().unwrap();
+        let cards: Vec<_> = desk["needs_you"].as_array().unwrap().iter()
+            .filter(|n| n["session_id"] == owner.id).collect();
+        assert_eq!(cards.len(), 1, "held run must surface exactly one card: {:?}", desk["needs_you"]);
+        assert_eq!(cards[0]["kind"], "stalled");
+        assert_eq!(cards[0]["reason"], "approval_context");
+        assert!(cards[0]["detail"].as_str().unwrap_or("").contains("situation changed"));
     }
 
     #[test]

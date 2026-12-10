@@ -266,6 +266,15 @@ pub fn dispatch_run(endpoint: &RelayEndpoint, req: &RelayRunRequest) -> Result<R
     })
 }
 
+/// Abort a dispatched relay run: POST /runs/{id}/abort. The relay
+/// kills the child's whole process group, so no orphan keeps running
+/// after main abandons the run. Callers use this best-effort on every
+/// abandon path after a successful dispatch.
+pub fn abort_run(endpoint: &RelayEndpoint, relay_run_id: &str) -> Result<()> {
+    post_json(endpoint, &format!("/runs/{relay_run_id}/abort"), &json!({}))?;
+    Ok(())
+}
+
 /// Fetch the run's git diff from the relay (`GET /runs/{id}/diff`).
 pub fn fetch_run_diff(endpoint: &RelayEndpoint, relay_run_id: &str) -> Option<String> {
     let v = get_json(endpoint, &format!("/runs/{relay_run_id}/diff")).ok()?;
@@ -316,6 +325,8 @@ pub struct RelayTurnOutcome {
     pub diff_patch: Option<String>,
     pub exit_code: Option<i64>,
     pub aborted: bool,
+    /// Terminal relay/run error that ended the turn, if any.
+    pub error: Option<String>,
 }
 
 fn parse_sse_events(text: &str) -> Vec<Value> {
@@ -463,6 +474,7 @@ pub fn run_relay_turn(
             diff_patch,
             exit_code: Some(1),
             aborted: was_aborted,
+            error: Some(err),
         });
     }
 
@@ -476,6 +488,7 @@ pub fn run_relay_turn(
         diff_patch,
         exit_code: Some(exit_code.unwrap_or(0)),
         aborted: was_aborted,
+        error: None,
     })
 }
 

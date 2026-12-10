@@ -1893,12 +1893,21 @@ impl Runner {
         // configuration is unavailable"). Native paths record `files`
         // only for config that lives on this host; the ACP and
         // OpenCode-server launches already record `files: []`.
+        // N1: the relay child is already running at this point, so
+        // abandoning the run without telling the relay orphans it
+        // (two orphan relay-cli.sh processes had to be killed by hand
+        // after the T-2 hold). Abort best-effort on every
+        // post-dispatch failure below.
+        let abort_dispatched = || {
+            let _ = relay_client::abort_run(&endpoint, &dispatched.relay_run_id);
+        };
         let prepared = json!({"ceilings": input.ceilings, "runtime": rt.id, "driver": "relay", "relay": endpoint.url,
             "relay_run_id": dispatched.relay_run_id, "permissions": recorded, "allow_publish": false, "interactive": false,
             "files": [],
             "relay_files": dispatched.file_hashes.iter().map(|f| json!({"path": f.path, "sha256": f.sha256})).collect::<Vec<_>>(),
             "lease_digest": lease_token.as_ref().map(|t| sha256_hex(t))});
         if let Err(e) = self.store.record_prepared_native_run(run_id, &prepared) {
+            abort_dispatched();
             if let Some(t) = &lease_token {
                 self.store.drop_relay_lease(t);
             }
@@ -1906,6 +1915,7 @@ impl Runner {
         }
         let deadline = input.schedule.as_ref().and_then(|sc| sc.max_minutes()).map(|m| now_ms() + m * 60_000);
         if let Err(e) = self.attach_live(&s.id, run_id, deadline) {
+            abort_dispatched();
             if let Some(t) = &lease_token {
                 self.store.drop_relay_lease(t);
             }
@@ -1924,6 +1934,12 @@ impl Runner {
         let relay_run_id = dispatched.relay_run_id.clone();
         let remote_dir_for_turn = remote_dir.clone();
         std::thread::spawn(move || {
+            // N1: a stop that landed between activation and this
+            // thread starting has no live control to abort through
+            // yet — abort the relay child directly so it cannot run on.
+            if me.stopping.lock().unwrap().contains(&sid) {
+                let _ = relay_client::abort_run(&endpoint, &relay_run_id);
+            }
             let outcome = relay_client::run_relay_turn(
                 relay_client::RelayTurnRequest {
                     endpoint: &endpoint,
@@ -1984,9 +2000,15 @@ impl Runner {
                             }
                         }
                     }
-                    (out.exit_code, String::new())
+                    (out.exit_code, out.error.unwrap_or_default())
                 }
-                Err(e) => (Some(1), e.message),
+                Err(e) => {
+                    // The turn itself failed to stream (the relay may
+                    // still have a live child): abort it rather than
+                    // leaving an orphan behind (N1).
+                    let _ = relay_client::abort_run(&endpoint, &relay_run_id);
+                    (Some(1), e.message)
+                }
             };
             // The lease dies with the run, whatever the outcome.
             if let Some(t) = &lease_token {
@@ -2661,6 +2683,193 @@ mod tests {
         assert!(String::from_utf8_lossy(&bytes).contains("+// relay edit"));
         // Zero-MCP auto-report completed the mission.
         assert_eq!(r.store.task(task.id).unwrap().status, "done");
+        server.abort();
+        drop(rt_tokio);
+    }
+
+    #[test]
+    fn relay_abandoned_launch_aborts_the_relay_child() {
+        // N1: when main abandons a relay run after dispatching it
+        // (here the prepared-run record fails: the relay answered
+        // with so many profile-file hashes that the 32KiB prepared
+        // bound trips), the relay child must be aborted — not left
+        // running as an orphan the way the T-2 hold left two
+        // relay-cli.sh processes behind.
+        use std::io::{BufRead, BufReader, Read, Write};
+        let abort_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let abort_flag = abort_seen.clone();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mock = std::thread::spawn(move || {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut handled = 0;
+            while handled < 2 && std::time::Instant::now() < until {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut content_len: usize = 0;
+                loop {
+                    let mut hline = String::new();
+                    if reader.read_line(&mut hline).unwrap_or(0) == 0 || hline.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = hline.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if content_len > 0 {
+                    let mut discard = vec![0u8; content_len];
+                    let _ = reader.read_exact(&mut discard);
+                }
+                if first.starts_with("POST /relay/v1/runs ") {
+                    // Far more file hashes than the 32KiB prepared
+                    // record can hold: the launch must fail after
+                    // dispatch, and then abort the relay run.
+                    let mut hashes = String::new();
+                    for i in 0..400 {
+                        hashes.push_str(&format!("{{\"path\":\"profile-{i:03}.md\",\"sha256\":\"{}\"}}", "a".repeat(64)));
+                        hashes.push(',');
+                    }
+                    hashes.pop();
+                    let body = format!("{{\"relay_run_id\":\"rr-abort-1\",\"file_hashes\":[{hashes}],\"status\":\"running\"}}");
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                } else if first.starts_with("POST /relay/v1/runs/rr-abort-1/abort") {
+                    abort_flag.store(true, std::sync::atomic::Ordering::Release);
+                    let body = r#"{"ok":true,"status":"aborted"}"#;
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                }
+                let _ = stream.flush();
+                handled += 1;
+            }
+        });
+
+        let (r, dir) = queue_fixture();
+        let runtime = r
+            .store
+            .create_runtime(
+                &json!({"name": "Relay Box", "driver": "relay", "config": {
+                    "url": format!("http://127.0.0.1:{port}"),
+                    "secret": "krino_relay_mock-secret",
+                    "cli": "/bin/true",
+                    "default_workdir": dir.path().to_string_lossy(),
+                }}),
+                "operator",
+            )
+            .unwrap();
+        let s = r
+            .store
+            .create_session(NewSession {
+                id: None,
+                name: "relay-lead".into(),
+                workspace: dir.path().to_string_lossy().to_string(),
+                origin: "launched".into(),
+                tool: runtime.id.clone(),
+                model: None,
+                permissions: "guarded".into(),
+                parent_id: None,
+                task_id: None,
+                schedule_id: None,
+                env: None,
+                prompt: None,
+                agent_id: Some("writer".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        r.store.take_pending(&s.id).unwrap();
+        let err = r.launch(&s.id, "start", "Do it", false, None).unwrap_err();
+        assert!(err.message.contains("Prepared native authority exceeds its private bound"), "launch error: {err:?}");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !abort_seen.load(std::sync::atomic::Ordering::Acquire) && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(abort_seen.load(std::sync::atomic::Ordering::Acquire), "abandoned relay run was not aborted");
+        let _ = mock.join();
+    }
+
+    #[test]
+    fn relay_abort_kills_a_blocked_child_and_its_group() {
+        // N1, relay side: abort must kill the child's whole process
+        // group — a child blocked on stdin (the live-test orphan
+        // shape: relay-cli.sh blocked in `cat`) must not survive it.
+        let relay_dir = tempfile::tempdir().unwrap();
+        let relay_root = relay_dir.path().join("relay-state");
+        let relay_store = crate::store::Store::open(&relay_root).unwrap();
+        let (relay_key, _) = crate::auth::generate_relay_key(&relay_store, "main-test").unwrap();
+        let relay_state = crate::relay::server::RelayState::new(
+            relay_store.clone(),
+            relay_root.clone(),
+            crate::relay::server::relay_id(&relay_store).unwrap(),
+        );
+        let rt_tokio = tokio::runtime::Runtime::new().unwrap();
+        let listener = rt_tokio
+            .block_on(tokio::net::TcpListener::bind(("127.0.0.1", 0)))
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = rt_tokio.spawn(crate::relay::server::serve_relay_on(listener, relay_state));
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let fake = dir.path().join("blocking-cli.sh");
+        std::fs::write(&fake, "#!/bin/sh\necho $$ > child.pid\ncat > /dev/null\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let endpoint = crate::relay::client::RelayEndpoint::from_parts(&format!("http://127.0.0.1:{port}"), &relay_key).unwrap();
+        let dispatched = crate::relay::client::dispatch_run(
+            &endpoint,
+            &crate::relay::protocol::RelayRunRequest {
+                run_id: 7,
+                session_id: "s-blocked".into(),
+                cwd: repo.to_string_lossy().to_string(),
+                argv: vec![fake.to_string_lossy().to_string()],
+                env: vec![],
+                profile_files: vec![],
+                prompt: "Do it".into(),
+                model: None,
+                flags: vec![],
+                allowed_dirs: vec![],
+                lease: None,
+            },
+        )
+        .unwrap();
+        let pid_file = repo.join("child.pid");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let pid: u32 = loop {
+            if let Ok(text) = std::fs::read_to_string(&pid_file) {
+                if let Ok(pid) = text.trim().parse::<u32>() {
+                    break pid;
+                }
+            }
+            assert!(std::time::Instant::now() < until, "blocked relay child never started");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        crate::relay::client::abort_run(&endpoint, &dispatched.relay_run_id).unwrap();
+        let status = crate::relay::client::fetch_run_status(&endpoint, &dispatched.relay_run_id).unwrap();
+        assert_eq!(status["status"], "aborted");
+        #[cfg(unix)]
+        {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let alive = unsafe { libc::kill(pid as i32, 0) } == 0;
+                if !alive {
+                    break;
+                }
+                assert!(std::time::Instant::now() < until, "aborted relay child {pid} still alive");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
         server.abort();
         drop(rt_tokio);
     }
