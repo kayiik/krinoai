@@ -741,7 +741,7 @@ impl Store {
         let (mut tool_calls, mut agent_runs, mut usage_runs) = (0i64, 0i64, 0i64);
         let mut steps = vec![];
         for row in rows {
-            let mut telemetry = json!({"attempt":row.attempt,"reworks":row.attempt - 1});
+            let mut telemetry = json!({"attempt":row.attempt,"reworks":row.generation - 1});
             if let Some(done) = row.completed_at {
                 telemetry["elapsed_ms"] = json!((done - row.created_at).max(0));
             }

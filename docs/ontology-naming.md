@@ -41,9 +41,8 @@ changes with this note; later slices change behaviour one piece at a time.
   to that step row. It does not count send-backs. Send-backs are counted
   by `workflow_step_runs.generation`: each feedback-driven rework of a
   step is a new generation of that step, starting a new task at attempt 1.
-  (Slices 3.2/3.3: generation arrives with 3.3; before that the column
-  still counts send-backs, and the migration rewrites old rows so that
-  generation takes the old value and attempt resets to 1.)
+  Databases made before generation existed were migrated so that
+  generation took the old send-back count and attempt reset to 1.
 - `WorkflowDef.max_attempts` (default 10) is a send-back budget: how many
   revising tasks one step may get. It is not a retry limit. Retry limits
   belong to the per-step failure policy (later slice).

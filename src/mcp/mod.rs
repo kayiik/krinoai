@@ -424,6 +424,7 @@ fn dispatch(app: &Shared, me: &SessionRow, name: &str, args: &Value, native_run:
                     agent_id: agent.map(|a| a.id),
                     done_when: str_arg(it, "done_when").map(str::to_owned),
                     origin: Some("agent".into()),
+                    revises_task_id: None,
                 });
             }
             let made = store.create_tasks(batch)?;

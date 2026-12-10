@@ -45,16 +45,22 @@ pub struct WorkflowStepRunRow {
     pub run_id: String,
     pub step_key: String,
     pub kind: String,
+    /// Slice 3.3: which feedback-driven rework of this step this row is
+    /// (1 for the original task, 2 after one send-back, ...). A new
+    /// generation starts a new task at attempt 1.
+    pub generation: i64,
     /// Attempt counter of the task bound to this row (ontology Attempt).
-    /// It does not count send-backs: feedback-driven rework creates a new
-    /// task and a new step row (see `generation`, slice 3.3), while a
-    /// transient retry is a new attempt of the same task.
-    /// NOTE (slice 3.2): until 3.3 lands, this column still counts
-    /// send-backs; the 3.3 migration rewrites old rows so generation takes
-    /// the old value and this resets to 1.
+    /// It does not count send-backs: a transient retry is a new attempt
+    /// of the same task, while feedback-driven rework is a new generation
+    /// (and a new task). Slice 3.3 migrated old rows so generation took
+    /// the old send-back count and this reset to 1.
     pub attempt: i64,
     pub status: String,
     pub task_id: Option<i64>,
+    /// Slice 3.3: the task the next task materialised from this row
+    /// revises (the task the previous generation bound), or NULL when
+    /// the step never had a task. Consumed when the row materialises.
+    pub revises_task_id: Option<i64>,
     pub decision_id: Option<String>,
     pub note: Option<String>,
     pub output_summary: Option<String>,
@@ -68,7 +74,9 @@ pub struct WorkflowStepRunRow {
 impl WorkflowStepRunRow {
     pub fn to_json(&self) -> Value {
         json!({"id":self.id,"run_id":self.run_id,"step_key":self.step_key,"kind":self.kind,
+            "generation":self.generation,
             "attempt":self.attempt,"status":self.status,"task_id":self.task_id,
+            "revises_task_id":self.revises_task_id,
             "mission_code":self.task_id.map(code),"decision_id":self.decision_id,"note":self.note,
             "output_summary":self.output_summary,"refs":self.refs,"route":self.route,
             "created_at":rfc3339(self.created_at),
@@ -382,7 +390,7 @@ pub fn render_step_template(
 }
 
 const RUN_COLS: &str = "id,workflow_id,definition_revision,definition,workspace_id,request_id,inputs,status,error,created_at,updated_at,completed_at";
-const STEP_COLS: &str = "id,run_id,step_key,kind,attempt,status,task_id,decision_id,note,output_summary,created_at,updated_at,completed_at,refs,route";
+const STEP_COLS: &str = "id,run_id,step_key,kind,generation,attempt,status,task_id,decision_id,note,output_summary,created_at,updated_at,completed_at,refs,route,revises_task_id";
 
 fn json_column<T: serde::de::DeserializeOwned>(r: &rusqlite::Row, i: usize) -> rusqlite::Result<T> {
     serde_json::from_str(&r.get::<_, String>(i)?).map_err(|e| {
@@ -413,18 +421,20 @@ fn step_row(r: &rusqlite::Row) -> rusqlite::Result<WorkflowStepRunRow> {
         run_id: r.get(1)?,
         step_key: r.get(2)?,
         kind: r.get(3)?,
-        attempt: r.get(4)?,
-        status: r.get(5)?,
-        task_id: r.get(6)?,
-        decision_id: r.get(7)?,
-        note: r.get(8)?,
-        output_summary: r.get(9)?,
-        created_at: r.get(10)?,
-        updated_at: r.get(11)?,
-        completed_at: r.get(12)?,
-        refs: r.get::<_, Option<String>>(13)?.map(|s| serde_json::from_str(&s).map_err(|e|
-            rusqlite::Error::FromSqlConversionFailure(13, rusqlite::types::Type::Text, Box::new(e)))).transpose()?.unwrap_or_default(),
-        route: r.get(14)?,
+        generation: r.get(4)?,
+        attempt: r.get(5)?,
+        status: r.get(6)?,
+        task_id: r.get(7)?,
+        decision_id: r.get(8)?,
+        note: r.get(9)?,
+        output_summary: r.get(10)?,
+        created_at: r.get(11)?,
+        updated_at: r.get(12)?,
+        completed_at: r.get(13)?,
+        refs: r.get::<_, Option<String>>(14)?.map(|s| serde_json::from_str(&s).map_err(|e|
+            rusqlite::Error::FromSqlConversionFailure(14, rusqlite::types::Type::Text, Box::new(e)))).transpose()?.unwrap_or_default(),
+        route: r.get(15)?,
+        revises_task_id: r.get(16)?,
     })
 }
 
@@ -476,11 +486,19 @@ fn ancestor_keys(definitions: &BTreeMap<&str, &WorkflowStep>, key: &str) -> BTre
     ancestors
 }
 
+/// Insert the step row for one generation of one step. Slice 3.3:
+/// `generation` counts feedback-driven reworks of the step (1 for the
+/// original task); `attempt` is the Attempt counter of the task this row
+/// will bind, which always starts at 1 for a new generation; a transient
+/// retry never inserts a row here. `revises_task_id` is the task the new
+/// task revises, when the previous generation bound one.
 fn insert_step_in(
     c: &Connection,
     run: &str,
     step: &WorkflowStep,
+    generation: i64,
     attempt: i64,
+    revises_task_id: Option<i64>,
     note: Option<&str>,
     now: i64,
 ) -> Result<()> {
@@ -490,8 +508,8 @@ fn insert_step_in(
         StepKind::Parallel { .. } => "parallel",
         StepKind::Gate { .. } => "gate",
     };
-    c.execute("INSERT INTO workflow_step_runs(run_id,step_key,kind,attempt,status,note,created_at,updated_at)
-        VALUES(?1,?2,?3,?4,'waiting',?5,?6,?6)", params![run,step.key,kind,attempt,note,now])?;
+    c.execute("INSERT INTO workflow_step_runs(run_id,step_key,kind,generation,attempt,status,task_id,decision_id,note,created_at,updated_at,revises_task_id)
+        VALUES(?1,?2,?3,?4,?5,'waiting',NULL,NULL,?6,?7,?7,?8)", params![run,step.key,kind,generation,attempt,note,now,revises_task_id])?;
     Ok(())
 }
 
@@ -798,6 +816,10 @@ fn advance_run_in(
                                 tool: tool.clone(),
                                 stance: stance.clone(),
                                 extra_addons: extra_addons.clone(),
+                                // Slice 3.3: a reworked step revises the
+                                // task the previous generation bound; the
+                                // feedback is already in the brief (note).
+                                revises_task_id: row.revises_task_id,
                                 priority: "p2".into(),
                                 auto: true,
                                 created_by: "system".into(),
@@ -1128,7 +1150,7 @@ impl Store {
                JOIN workflow_runs r ON r.id=s.run_id
                WHERE r.status IN ('running','gate','blocked') AND s.status='done'
                AND NOT EXISTS(SELECT 1 FROM workflow_step_runs newer
-                 WHERE newer.run_id=s.run_id AND newer.step_key=s.step_key AND newer.attempt>s.attempt))",
+                 WHERE newer.run_id=s.run_id AND newer.step_key=s.step_key AND newer.id>s.id))",
             [task], |r|r.get(0))?;
         if settled {
             return Err(conflict("WORKFLOW_OUTPUT_SETTLED",
@@ -1188,7 +1210,7 @@ impl Store {
              JOIN workflow_runs r ON r.id=s.run_id
              WHERE r.status IN ('running','gate','blocked') AND s.status IN ('running','blocked')
                AND NOT EXISTS(SELECT 1 FROM workflow_step_runs newer
-                 WHERE newer.run_id=s.run_id AND newer.step_key=s.step_key AND newer.attempt>s.attempt)",
+                 WHERE newer.run_id=s.run_id AND newer.step_key=s.step_key AND newer.id>s.id)",
             [task], |r| r.get(0)).optional()?)
     }
 
@@ -1252,7 +1274,7 @@ impl Store {
                 params![id,workflow.id,workflow.revision,serde_json::to_string(&workflow.definition)?,workspace_id,request_id,inputs.to_string(),now_ms])?;
             let mut definitions = BTreeMap::new();
             definition_steps(&workflow.definition.steps, &mut definitions);
-            for step in definitions.values() { insert_step_in(c, &id, step, 1, None, now_ms)?; }
+            for step in definitions.values() { insert_step_in(c, &id, step, 1, 1, None, None, now_ms)?; }
             advance_run_in(c, &run_in(c, &id)?, now_ms, false, &|_| false)?;
             Self::audit_in(c, "operator", "workflow.start", &id, &json!({"workflow_id":workflow_id,"request_id":request_id}).to_string())?;
             run_in(c, &id)
@@ -1381,18 +1403,37 @@ impl Store {
                         }
                         if invalidated.len() == before { break; }
                     }
-                    let mut attempts = BTreeMap::new();
-                    for key in &invalidated {
-                        attempts.insert(*key, rows[*key].attempt.checked_add(1).ok_or_else(|| internal("Workflow attempt overflow"))?);
-                    }
+                    // Slice 3.3: a send-back is feedback-driven rework,
+                    // so it bumps the TASK, not the attempt. Each
+                    // invalidated step starts a new generation at attempt
+                    // 1, and the new task revises the task the old row
+                    // bound (the feedback travels as the row note, already
+                    // appended to the new brief on materialisation). The
+                    // max_attempts budget counts rework: the new
+                    // generation (or, for a mission step, the new task's
+                    // revision depth — the two track each other) must stay
+                    // within the limit, exactly as the old attempt counter
+                    // did. Taskless steps count generations; migrated rows
+                    // count whichever is larger, so old send-backs keep
+                    // counting.
                     let limit = run.definition.attempt_limit();
-                    if !override_attempt_limit && attempts.values().any(|attempt| *attempt > limit) {
-                        return Err(conflict("ATTEMPT_LIMIT_REACHED", format!(
-                            "Sending back {target_step} would exceed this workflow's max_attempts ({limit}); approve, stop, or explicitly override the limit")));
+                    let mut generations = BTreeMap::new();
+                    for key in &invalidated {
+                        let row = &rows[*key];
+                        let task_depth = match row.task_id {
+                            Some(task) => Store::task_revision_depth_in(c, task)?,
+                            None => 0,
+                        };
+                        let depth = task_depth.max(row.generation);
+                        if !override_attempt_limit && depth + 1 > limit {
+                            return Err(conflict("ATTEMPT_LIMIT_REACHED", format!(
+                                "Sending back {target_step} would exceed this workflow's max_attempts ({limit}); approve, stop, or explicitly override the limit")));
+                        }
+                        generations.insert(*key, row.generation.checked_add(1).ok_or_else(|| internal("Workflow generation overflow"))?);
                     }
                     cancel_steps_in(c, rows.values().filter(|row| invalidated.contains(row.step_key.as_str())).cloned(), now_ms)?;
-                    for (key, attempt) in attempts {
-                        insert_step_in(c, run_id, definitions[key], attempt, note, now_ms)?;
+                    for (key, generation) in generations {
+                        insert_step_in(c, run_id, definitions[key], generation, 1, rows[key].task_id, note, now_ms)?;
                     }
                 }
             }
@@ -1467,8 +1508,9 @@ impl Store {
     /// `running` from the failed point: the failed step rows stay in the
     /// table as the record of the failure (and the run's error stays in
     /// the audit entry below), done steps stand, and the failed and
-    /// cancelled-not-yet-run steps get fresh rows at the next attempt so
-    /// the next tick re-materialises them. Nothing is rewritten.
+    /// cancelled-not-yet-run steps get fresh rows (next generation,
+    /// attempt 1, revising the task the old row bound) so the next tick
+    /// re-materialises them. Nothing is rewritten.
     pub fn resume_workflow_run(&self, id: &str, now_ms: i64) -> Result<WorkflowRunRow> {
         let row = self.tx(|c| {
             let run = run_in(c, id)?;
@@ -1485,15 +1527,21 @@ impl Store {
                 definition_steps(&run.definition.steps, &mut definitions);
                 for row in rows.values() {
                     if matches!(row.status.as_str(), "failed" | "cancelled") {
-                        let attempt = row
-                            .attempt
+                        // Slice 3.3: resume is rework from the failed
+                        // point, so like a send-back it starts a new
+                        // generation at attempt 1, and the new task
+                        // revises the task the old row bound.
+                        let generation = row
+                            .generation
                             .checked_add(1)
-                            .ok_or_else(|| internal("Workflow attempt overflow"))?;
+                            .ok_or_else(|| internal("Workflow generation overflow"))?;
                         insert_step_in(
                             c,
                             id,
                             definitions[row.step_key.as_str()],
-                            attempt,
+                            generation,
+                            1,
+                            row.task_id,
                             row.note.as_deref(),
                             now_ms,
                         )?;
@@ -1720,7 +1768,9 @@ impl StoredProof {
 }
 
 fn is_latest_settled(rows: &[WorkflowStepRunRow], row: &WorkflowStepRunRow) -> bool {
-    row.status == "done" && rows.iter().filter(|r| r.step_key == row.step_key).map(|r| r.attempt).max() == Some(row.attempt)
+    // Latest by insertion order: a newer generation (or a newer attempt of
+    // the same generation) supersedes this row, whatever its numbers are.
+    row.status == "done" && rows.iter().filter(|r| r.step_key == row.step_key).map(|r| r.id).max() == Some(row.id)
 }
 
 pub(crate) struct RefProof { pub index: usize, pub sha256: String, pub size: usize }
@@ -1965,7 +2015,7 @@ mod tests {
             .unwrap()
             .iter()
             .filter(|v| v["step_key"] == key)
-            .max_by_key(|v| v["attempt"].as_i64().unwrap())
+            .max_by_key(|v| v["id"].as_i64().unwrap())
             .unwrap()
             .clone()
     }
@@ -2082,7 +2132,8 @@ mod tests {
         decide("other", gate_route_action(None, Some("UNRELATED_GATE")));
         decide("approval", gate_route_action(None, Some("SUPERSEDED_ATTEMPT")));
         decide("review", GateAction::SendBack { target_step:"approval".into(), note:None, override_attempt_limit:false });
-        assert_eq!(step(&s, &run.id, "approval")["attempt"], 2);
+        let approval = step(&s, &run.id, "approval");
+        assert_eq!((approval["generation"].clone(), approval["attempt"].clone()), (json!(2), json!(1)));
         decide("approval", gate_route_action(None, Some("APPLICABLE_CURRENT")));
         approve(&s, &run.id, "review");
         let brief = brief_of(&s, &run.id, "build");
@@ -2726,10 +2777,10 @@ mod tests {
         assert_eq!(old, ("failed".to_string(), 1));
         // The current rows are fresh: the failed step restarts, the done
         // step stands on its original row and task.
-        assert_eq!(step(&s, &run.id, "build")["attempt"], 2);
+        assert_eq!((step(&s, &run.id, "build")["generation"].clone(), step(&s, &run.id, "build")["attempt"].clone()), (json!(2), json!(1)));
         assert_eq!(step(&s, &run.id, "build")["status"], "running");
         assert_ne!(step(&s, &run.id, "build")["task_id"].as_i64().unwrap(), build);
-        assert_eq!(step(&s, &run.id, "docs")["attempt"], 2);
+        assert_eq!((step(&s, &run.id, "docs")["generation"].clone(), step(&s, &run.id, "docs")["attempt"].clone()), (json!(2), json!(1)));
         let spec_now: i64 = s
             .db()
             .query_row(
@@ -2838,7 +2889,7 @@ mod tests {
         )
         .unwrap();
         let spec2 = step(&s, &run.id, "spec");
-        assert_eq!(spec2["attempt"], 2);
+        assert_eq!((spec2["generation"].clone(), spec2["attempt"].clone()), (json!(2), json!(1)));
         assert!(s
             .task(spec2["task_id"].as_i64().unwrap())
             .unwrap()
@@ -2888,6 +2939,63 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    /// Slice 3.3: a gate send-back is feedback-driven rework — it creates
+    /// a NEW task that revises the old one, with the feedback as input,
+    /// in a new step generation at attempt 1. The attempt counter does
+    /// not move.
+    #[test]
+    fn send_back_creates_revising_task_with_feedback() {
+        let (s, dir, def) = fixture();
+        let run = start(&s, dir.path(), &def);
+        finish(&s, &run.id, "spec", "Specification");
+        let old_task = step(&s, &run.id, "spec")["task_id"].as_i64().unwrap();
+        let decision = step(&s, &run.id, "gate1")["decision_id"].as_str().unwrap().to_owned();
+        s.decide_workflow_gate(
+            &run.id,
+            "gate1",
+            &decision,
+            GateAction::SendBack {
+                target_step: "spec".into(),
+                note: Some("Rework this".into()),
+                override_attempt_limit: false,
+            },
+            40,
+        )
+        .unwrap();
+        let spec = step(&s, &run.id, "spec");
+        assert_eq!((spec["generation"].clone(), spec["attempt"].clone()), (json!(2), json!(1)));
+        let new_task = spec["task_id"].as_i64().unwrap();
+        assert_ne!(new_task, old_task);
+        let revised = s.task(new_task).unwrap();
+        assert_eq!(revised.revises_task_id, Some(old_task));
+        assert!(revised.brief.contains("Operator feedback:\nRework this"), "{}", revised.brief);
+        // The old task stays done — its completed work stands; the
+        // revision supersedes it at the step level, it does not rewrite
+        // the task's own record.
+        assert_eq!(s.task(old_task).unwrap().status, "done");
+        assert_eq!(Store::task_revision_depth_in(&s.db(), new_task).unwrap(), 2);
+        // The old step row is still there as history; the gate row was
+        // invalidated with the target and starts a new generation too.
+        assert_eq!(step(&s, &run.id, "gate1")["generation"], 2);
+        let old_rows: i64 = s
+            .db()
+            .query_row(
+                "SELECT COUNT(*) FROM workflow_step_runs WHERE run_id=?1 AND step_key='spec'",
+                [&run.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(old_rows, 2);
+        // The reworked step can still complete the run.
+        finish(&s, &run.id, "spec", "Specification, reworked");
+        approve(&s, &run.id, "gate1");
+        finish(&s, &run.id, "build", "Build output");
+        finish(&s, &run.id, "docs", "Docs output");
+        finish(&s, &run.id, "review", "Reviewed");
+        approve(&s, &run.id, "gate2");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "completed");
     }
 
     #[test]
@@ -3308,10 +3416,11 @@ mod tests {
         )
         .unwrap();
         for key in ["build", "both", "review", "gate2"] {
-            assert_eq!(step(&s, &run.id, key)["attempt"], 2);
+            let row = step(&s, &run.id, key);
+            assert_eq!((row["generation"].clone(), row["attempt"].clone()), (json!(2), json!(1)), "{key}");
         }
         for key in ["spec", "gate1", "docs"] {
-            assert_eq!(step(&s, &run.id, key)["attempt"], 1);
+            assert_eq!(step(&s, &run.id, key)["generation"], 1);
         }
         finish(&s, &run.id, "build", "Fixed");
         finish(&s, &run.id, "review", "Re-reviewed");
@@ -3447,7 +3556,8 @@ mod tests {
         )
         .unwrap();
         for key in ["both", "a", "b", "gate"] {
-            assert_eq!(step(&s, &run.id, key)["attempt"], 2, "{key}");
+            let row = step(&s, &run.id, key);
+            assert_eq!((row["generation"].clone(), row["attempt"].clone()), (json!(2), json!(1)), "{key}");
         }
         assert_eq!(step(&s, &run.id, "a")["status"], "running");
         assert_eq!(step(&s, &run.id, "b")["status"], "running");
@@ -3742,7 +3852,7 @@ mod tests {
         let error = s.decide_workflow_gate(&run.id, "gate1", &decision, back(false), 50).unwrap_err();
         assert_eq!((error.status, error.code.as_str()), (409, "ATTEMPT_LIMIT_REACHED"));
         assert_eq!(step(&s, &run.id, "gate1")["decision_id"], decision.as_str());
-        assert_eq!(step(&s, &run.id, "spec")["attempt"], 2);
+        assert_eq!(step(&s, &run.id, "spec")["generation"], 2);
         approve(&s, &run.id, "gate1");
         let brief = brief_of(&s, &run.id, "next");
         assert!(brief.contains("fresh-ref") && !brief.contains("stale-ref"), "{brief}");
@@ -3751,7 +3861,7 @@ mod tests {
         for _ in 0..2 {
             report(&s, &run.id, "spec", "Again", Value::Null, None);
             let decision = step(&s, &run.id, "gate1")["decision_id"].as_str().unwrap().to_owned();
-            if step(&s, &run.id, "spec")["attempt"] == 2 {
+            if step(&s, &run.id, "spec")["generation"] == 2 {
                 assert_eq!(s.decide_workflow_gate(&run.id, "gate1", &decision, back(false), 50).unwrap_err().code,
                     "ATTEMPT_LIMIT_REACHED");
                 s.decide_workflow_gate(&run.id, "gate1", &decision, back(true), 50).unwrap();
@@ -3759,7 +3869,7 @@ mod tests {
                 s.decide_workflow_gate(&run.id, "gate1", &decision, back(false), 50).unwrap();
             }
         }
-        assert_eq!(step(&s, &run.id, "spec")["attempt"], 3);
+        assert_eq!(step(&s, &run.id, "spec")["generation"], 3);
     }
 
     #[test]

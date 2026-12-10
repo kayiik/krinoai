@@ -110,11 +110,15 @@ pub struct TaskRow {
     pub depends_on: Vec<i64>,
     pub routine: Option<Value>,
     pub workflow_step_run_id: Option<i64>,
+    /// Slice 3.3: the task this task revises (feedback-driven rework: a
+    /// gate's request-changes or a review block). The feedback itself
+    /// travels as the new task's input (brief). NULL for an original task.
+    pub revises_task_id: Option<i64>,
     pub refs: Vec<Value>,
     pub route: Option<String>,
 }
 
-const TASK_COLS: &str = "t.id,t.workspace_id,w.path,t.title,t.brief,t.priority,t.status,t.parent_id,t.auto,t.tool,t.model,t.permissions,t.owner_session,t.note,t.result,t.handoff,t.created_by,t.reviewed,t.created_at,t.updated_at,t.completed_at,t.isolation,t.agent_id,t.done_when,t.origin,(SELECT json_object('routine_id',rr.routine_id,'run_id',rr.id,'definition_revision',rr.definition_revision,'status',rr.status,'reason',rr.reason) FROM routine_runs rr WHERE rr.task_id=t.id),t.outcome,t.workflow_step_run_id,t.stance,t.extra_addons,t.inherited_fields,t.refs,t.route";
+const TASK_COLS: &str = "t.id,t.workspace_id,w.path,t.title,t.brief,t.priority,t.status,t.parent_id,t.auto,t.tool,t.model,t.permissions,t.owner_session,t.note,t.result,t.handoff,t.created_by,t.reviewed,t.created_at,t.updated_at,t.completed_at,t.isolation,t.agent_id,t.done_when,t.origin,(SELECT json_object('routine_id',rr.routine_id,'run_id',rr.id,'definition_revision',rr.definition_revision,'status',rr.status,'reason',rr.reason) FROM routine_runs rr WHERE rr.task_id=t.id),t.outcome,t.workflow_step_run_id,t.stance,t.extra_addons,t.inherited_fields,t.refs,t.route,t.revises_task_id";
 
 fn task_row(r: &rusqlite::Row) -> rusqlite::Result<TaskRow> {
     Ok(TaskRow {
@@ -153,6 +157,7 @@ fn task_row(r: &rusqlite::Row) -> rusqlite::Result<TaskRow> {
         refs: r.get::<_, Option<String>>(31)?.map(|s| serde_json::from_str(&s).map_err(|e|
             rusqlite::Error::FromSqlConversionFailure(31, rusqlite::types::Type::Text, Box::new(e)))).transpose()?.unwrap_or_default(),
         route: r.get(32)?,
+        revises_task_id: r.get(33)?,
         routine: r.get::<_, Option<String>>(25)?.map(|s| serde_json::from_str(&s).map_err(|e|
             rusqlite::Error::FromSqlConversionFailure(25, rusqlite::types::Type::Text, Box::new(e)))).transpose()?,
     })
@@ -223,11 +228,45 @@ impl TaskRow {
             "completed_at": opt_time(self.completed_at),
             "routine": self.routine,
             "workflow_step_run_id": self.workflow_step_run_id,
+            "revises_task_id": self.revises_task_id,
             "stance": self.stance, "extra_addons":self.extra_addons,
             "refs": self.refs, "route": self.route,
         })
     }
 }
+
+/// Slice 3.3: one Attempt of one Task (ontology p.16).
+/// The retry-policy slice (3.5) reads this ledger in production;
+/// slice 3.3 tests read it now.
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub(crate) struct TaskAttemptRow {
+    pub id: i64,
+    pub task_id: i64,
+    pub attempt_no: i64,
+    pub run_id: Option<i64>,
+    pub started_at: i64,
+    pub ended_at: Option<i64>,
+    pub result: Option<String>,
+    pub error: Option<String>,
+    pub status: String,
+}
+
+fn task_attempt_row(r: &rusqlite::Row) -> rusqlite::Result<TaskAttemptRow> {
+    Ok(TaskAttemptRow {
+        id: r.get(0)?,
+        task_id: r.get(1)?,
+        attempt_no: r.get(2)?,
+        run_id: r.get(3)?,
+        started_at: r.get(4)?,
+        ended_at: r.get(5)?,
+        result: r.get(6)?,
+        error: r.get(7)?,
+        status: r.get(8)?,
+    })
+}
+
+const ATTEMPT_COLS: &str = "id,task_id,attempt_no,run_id,started_at,ended_at,result,error,status";
 
 #[derive(Clone, Debug)]
 pub enum DepRef {
@@ -259,6 +298,9 @@ pub struct NewTask {
     pub done_when: Option<String>,
     /// operator | agent | schedule
     pub origin: Option<String>,
+    /// Slice 3.3: the task this new task revises (feedback-driven rework).
+    /// The revised task must already exist.
+    pub revises_task_id: Option<i64>,
 }
 
 pub enum ClaimOutcome {
@@ -695,15 +737,21 @@ impl Store {
                 }
             }
             let ws = Self::workspace_id_in(c, &n.workspace)?;
+            if let Some(revises) = n.revises_task_id {
+                // A revising task must name a real predecessor, and it
+                // cannot revise itself (the id is not known yet, so the
+                // predecessor must already exist).
+                Self::task_in(c, revises)?;
+            }
             Self::validate_task_profile_in(c,agent_id.as_deref(),n.stance.as_deref(),&n.extra_addons)?;
             let now = now_ms();
             c.execute(
-                "INSERT INTO tasks(workspace_id,title,brief,priority,parent_id,auto,tool,model,permissions,created_by,created_at,updated_at,isolation,agent_id,done_when,origin,stance,extra_addons,inherited_fields)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11,?12,?13,?14,?15,?16,?17,?18)",
+                "INSERT INTO tasks(workspace_id,title,brief,priority,parent_id,auto,tool,model,permissions,created_by,created_at,updated_at,isolation,agent_id,done_when,origin,stance,extra_addons,inherited_fields,revises_task_id)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
                 params![ws, title, n.brief, n.priority, n.parent_id, n.auto as i64, n.tool, n.model, n.permissions, n.created_by, now,
                     n.isolation.as_deref().filter(|i| *i == "worktree"), agent_id,
                     n.done_when.as_deref().map(str::trim).filter(|d| !d.is_empty()).map(|d| clip(d, 2000)), n.origin,
-                    n.stance,serde_json::to_string(&n.extra_addons)?,n.inherited_fields],
+                    n.stance,serde_json::to_string(&n.extra_addons)?,n.inherited_fields,n.revises_task_id],
             )?;
             let id = c.last_insert_rowid();
             if let Some(parent)=n.parent_id {
@@ -735,6 +783,138 @@ impl Store {
             ids.push(id);
         }
         Ok(ids)
+    }
+
+    // Slice 3.3: one Attempt of one Task (ontology p.16). A transient
+    // retry opens a new attempt row for the same task; feedback-driven
+    // rework creates a new task instead (see revises_task_id above).
+    pub(crate) fn open_task_attempt_in(
+        c: &Connection,
+        task: i64,
+        run_id: Option<i64>,
+        now: i64,
+    ) -> Result<i64> {
+        let next: i64 = c.query_row(
+            "SELECT COALESCE(MAX(attempt_no),0)+1 FROM task_attempts WHERE task_id=?1",
+            [task],
+            |r| r.get(0),
+        )?;
+        c.execute(
+            "INSERT INTO task_attempts(task_id,attempt_no,run_id,started_at,status) VALUES(?1,?2,?3,?4,'running')",
+            params![task, next, run_id, now],
+        )?;
+        Ok(next)
+    }
+
+    /// Close the latest still-open attempt of a task. False when no
+    /// attempt was open (the task never executed). The retry-policy
+    /// slice (3.5) calls this in production; slice 3.3 tests call it now.
+    #[allow(dead_code)]
+    pub(crate) fn close_task_attempt_in(
+        c: &Connection,
+        task: i64,
+        now: i64,
+        result: Option<&str>,
+        error: Option<&str>,
+        status: &str,
+    ) -> Result<bool> {
+        Ok(c.execute(
+            "UPDATE task_attempts SET ended_at=?2,result=?3,error=?4,status=?5 WHERE id=
+             (SELECT id FROM task_attempts WHERE task_id=?1 AND ended_at IS NULL ORDER BY attempt_no DESC LIMIT 1)",
+            params![task, now, result, error, status],
+        )? == 1)
+    }
+
+    /// Close the attempt a native run executed as, if it is still open.
+    /// ok/settled -> succeeded, failed/timeout/interrupted -> failed, and
+    /// anything else (stopped, steered, held, superseded) -> cancelled:
+    /// the run never completed an execution, so the attempt is void
+    /// rather than failed. The run's own diagnostic stays in `runs`.
+    pub(crate) fn close_attempt_for_run_in(
+        c: &Connection,
+        run: i64,
+        now: i64,
+        outcome: &str,
+    ) -> Result<bool> {
+        let status = match outcome {
+            "ok" | "settled" => "succeeded",
+            "failed" | "timeout" | "interrupted" => "failed",
+            _ => "cancelled",
+        };
+        let error = matches!(status, "failed")
+            .then_some(format!("native run {run} ended {outcome}"));
+        Ok(c.execute(
+            "UPDATE task_attempts SET ended_at=?2,error=?3,status=?4 WHERE run_id=?1 AND ended_at IS NULL",
+            params![run, now, error, status],
+        )? == 1)
+    }
+
+    /// All attempts of a task, oldest first. Read by slice 3.3 tests;
+    /// the retry-policy slice (3.5) reads it in production.
+    #[allow(dead_code)]
+    pub(crate) fn task_attempts_in(c: &Connection, task: i64) -> Result<Vec<TaskAttemptRow>> {
+        let mut st = c.prepare(&format!(
+            "SELECT {ATTEMPT_COLS} FROM task_attempts WHERE task_id=?1 ORDER BY attempt_no"
+        ))?;
+        let rows = st
+            .query_map([task], task_attempt_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// How many attempts a task has recorded. Read by slice 3.3 tests;
+    /// the retry-policy slice (3.5) reads it in production.
+    #[allow(dead_code)]
+    pub(crate) fn task_attempt_count_in(c: &Connection, task: i64) -> Result<i64> {
+        Ok(c.query_row(
+            "SELECT COUNT(*) FROM task_attempts WHERE task_id=?1",
+            [task],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub(crate) fn latest_task_attempt_in(c: &Connection, task: i64) -> Result<Option<TaskAttemptRow>> {
+        Ok(c
+            .query_row(
+                &format!("SELECT {ATTEMPT_COLS} FROM task_attempts WHERE task_id=?1 ORDER BY attempt_no DESC LIMIT 1"),
+                [task],
+                task_attempt_row,
+            )
+            .optional()?)
+    }
+
+    /// The attempt number a native run executed as, if it was recorded.
+    pub(crate) fn task_attempt_no_for_run_in(
+        c: &Connection,
+        task: i64,
+        run: i64,
+    ) -> Result<Option<i64>> {
+        Ok(c
+            .query_row(
+                "SELECT attempt_no FROM task_attempts WHERE task_id=?1 AND run_id=?2",
+                params![task, run],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// How many tasks are in this task's revision chain, counting itself:
+    /// 1 for an original task, 2 after one send-back, and so on. This is
+    /// what the workflow max_attempts send-back budget counts.
+    pub(crate) fn task_revision_depth_in(c: &Connection, mut task: i64) -> Result<i64> {
+        let mut depth = 1;
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some(previous) = Self::task_in(c, task)?.revises_task_id {
+            if !seen.insert(previous) {
+                return Err(internal(format!(
+                    "Task revision chain loops at {}",
+                    code(previous)
+                )));
+            }
+            depth += 1;
+            task = previous;
+        }
+        Ok(depth)
     }
 
     /// Auto tasks that are ready to be given to a new agent session, oldest first.
@@ -1857,5 +2037,66 @@ mod tests {
         assert!(scopes_overlap("SRC\\a", "src/a/**"));
         assert!(!scopes_overlap("src", "srcx"));
         assert!(scopes_overlap("workspace", "anything"));
+    }
+
+    /// Slice 3.3: a transient failure opens a new attempt row for the
+    /// SAME task — it never creates a task. Feedback-driven rework is the
+    /// opposite: a new task linked by revises_task_id.
+    #[test]
+    fn transient_failure_opens_a_new_attempt_of_the_same_task() {
+        let (s, d) = test_store();
+        let task = s.create_tasks(vec![nt(d.path(), "Work", vec![])]).unwrap()[0].id;
+        // The db guard must not be held across store calls: it is the
+        // same Mutex those calls lock.
+        let attempts = {
+            let db = s.db();
+            assert_eq!(Store::task_attempt_count_in(&db, task).unwrap(), 0);
+            assert_eq!(Store::open_task_attempt_in(&db, task, None, 10).unwrap(), 1);
+            assert!(Store::close_task_attempt_in(&db, task, 20, None, Some("timed out"), "failed").unwrap());
+            assert_eq!(Store::open_task_attempt_in(&db, task, None, 30).unwrap(), 2);
+            let attempts = Store::task_attempts_in(&db, task).unwrap();
+            assert_eq!(Store::latest_task_attempt_in(&db, task).unwrap().unwrap().attempt_no, 2);
+            attempts
+        };
+        assert_eq!(s.tasks().unwrap().len(), 1, "a retry must not create a task");
+        assert!(attempts[1].id > attempts[0].id);
+        assert_eq!(
+            (
+                attempts[0].attempt_no,
+                attempts[0].task_id,
+                attempts[0].run_id,
+                attempts[0].started_at,
+                attempts[0].result.as_deref(),
+                attempts[0].error.as_deref(),
+                attempts[0].status.as_str(),
+                attempts[0].ended_at
+            ),
+            (1, task, None, 10, None, Some("timed out"), "failed", Some(20))
+        );
+        assert_eq!(
+            (
+                attempts[1].attempt_no,
+                attempts[1].task_id,
+                attempts[1].run_id,
+                attempts[1].started_at,
+                attempts[1].result.as_deref(),
+                attempts[1].error.as_deref(),
+                attempts[1].status.as_str(),
+                attempts[1].ended_at
+            ),
+            (2, task, None, 30, None, None, "running", None)
+        );
+        let mut rework = nt(d.path(), "Work again", vec![]);
+        rework.revises_task_id = Some(task);
+        let revised = s.create_tasks(vec![rework]).unwrap()[0].id;
+        assert_eq!(s.task(revised).unwrap().revises_task_id, Some(task));
+        {
+            let db = s.db();
+            assert_eq!(Store::task_revision_depth_in(&db, revised).unwrap(), 2);
+            assert_eq!(Store::task_revision_depth_in(&db, task).unwrap(), 1);
+        }
+        let mut orphan = nt(d.path(), "Orphan", vec![]);
+        orphan.revises_task_id = Some(99999);
+        assert!(s.create_tasks(vec![orphan]).is_err(), "a revision must name a real predecessor");
     }
 }

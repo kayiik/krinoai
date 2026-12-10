@@ -1831,6 +1831,16 @@ impl Store {
                     s.task_id, s.model],
             )?;
             let run = c.last_insert_rowid();
+            // Slice 3.3: every native execution of a task is one Attempt
+            // of that task. A later attempt supersedes a failed one in
+            // mission completion; the attempt row is the record of it.
+            // A task that no longer exists (stale session) records no
+            // attempt rather than failing the launch.
+            if let Some(task) = s.task_id {
+                if Self::task_in(c, task).is_ok() {
+                    Self::open_task_attempt_in(c, task, Some(run), now)?;
+                }
+            }
             let identity=json!({"run_id":run,"session_id":session,"task_id":s.task_id,
                 "sequence":Self::next_native_sequence_in(c)?,
                 "assignment":s.task_id.map(|task|Self::assignment_epoch_in(c,task)).transpose()?,
@@ -2053,6 +2063,14 @@ impl Store {
             "UPDATE runs SET ended_at=?2, exit_code=?3, outcome=?4 WHERE id=?1 AND ended_at IS NULL",
             params![run, now_ms(), exit_code, outcome],
         )?;
+        // Slice 3.3: closing the run closes the attempt it executed as,
+        // whatever the outcome (a held/superseded run never executed, so
+        // its attempt is void, not failed). Runs that never end leave
+        // their attempt open, which blocks mission completion exactly as
+        // an unended receipt does.
+        if changed > 0 {
+            Self::close_attempt_for_run_in(c, run, now_ms(), outcome)?;
+        }
         if changed > 0 && !matches!(outcome, "held" | "superseded") {
             let receipt = c.query_row(&format!("SELECT {RUN_COLS} FROM runs WHERE id=?1"), [run], run_row)?;
             if matches!(outcome,"ok" | "settled") && exit_code==Some(0) && receipt.activated_at.is_some() {
@@ -2271,6 +2289,22 @@ impl Store {
                  EXISTS(SELECT 1 FROM sessions s WHERE s.id=runs.session_id AND s.state='stopped')
                  THEN 'stopped' ELSE 'interrupted' END WHERE ended_at IS NULL",
                 [now],
+            )?;
+            // Slice 3.3: this path ends runs without end_run_in, so close
+            // the attempts those runs executed as too — same outcome
+            // mapping, settled from the run row itself.
+            c.execute(
+                "UPDATE task_attempts SET ended_at=(SELECT ended_at FROM runs r WHERE r.id=task_attempts.run_id),
+                 error=CASE (SELECT outcome FROM runs r WHERE r.id=task_attempts.run_id)
+                   WHEN 'failed' THEN 'native run ended failed' WHEN 'timeout' THEN 'native run ended timeout'
+                   WHEN 'interrupted' THEN 'native run ended interrupted' ELSE NULL END,
+                 status=CASE (SELECT outcome FROM runs r WHERE r.id=task_attempts.run_id)
+                   WHEN 'ok' THEN 'succeeded' WHEN 'settled' THEN 'succeeded'
+                   WHEN 'failed' THEN 'failed' WHEN 'timeout' THEN 'failed' WHEN 'interrupted' THEN 'failed'
+                   ELSE 'cancelled' END
+                 WHERE ended_at IS NULL AND run_id IS NOT NULL
+                   AND EXISTS(SELECT 1 FROM runs r WHERE r.id=task_attempts.run_id AND r.ended_at IS NOT NULL)",
+                [],
             )?;
             for id in &ids {
                 Self::record_child_join_in(c, &Self::session_in(c, id)?)?;

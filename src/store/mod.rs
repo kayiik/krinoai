@@ -190,9 +190,21 @@ CREATE UNIQUE INDEX IF NOT EXISTS workflow_runs_request ON workflow_runs(workflo
   WHERE request_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS workflow_step_runs(
   id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, step_key TEXT NOT NULL, kind TEXT NOT NULL,
-  attempt INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL, task_id INTEGER, decision_id TEXT,
-  note TEXT, output_summary TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
-  completed_at INTEGER, UNIQUE(run_id,step_key,attempt));
+  generation INTEGER NOT NULL DEFAULT 1, attempt INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL,
+  task_id INTEGER, decision_id TEXT, note TEXT, output_summary TEXT,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, completed_at INTEGER,
+  revises_task_id INTEGER, UNIQUE(run_id,step_key,generation,attempt));
+-- Slice 3.3: one Attempt of one Task. A transient retry is a new row for
+-- the same task (attempt_no + 1); feedback-driven rework is a new task,
+-- never a new row here. run_id is the native runs row the attempt
+-- executed as, when it had one. status is running | succeeded | failed |
+-- cancelled; ended_at is NULL while the attempt is open.
+CREATE TABLE IF NOT EXISTS task_attempts(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER NOT NULL REFERENCES tasks(id),
+  attempt_no INTEGER NOT NULL, run_id INTEGER, started_at INTEGER NOT NULL,
+  ended_at INTEGER, result TEXT, error TEXT, status TEXT NOT NULL,
+  UNIQUE(task_id,attempt_no));
+CREATE INDEX IF NOT EXISTS task_attempts_task ON task_attempts(task_id, attempt_no);
 CREATE TABLE IF NOT EXISTS approvals(
   id TEXT PRIMARY KEY, decision_id TEXT NOT NULL, scope_kind TEXT NOT NULL, target TEXT NOT NULL,
   session_id TEXT, task_id INTEGER, workspace_id INTEGER, agent_id TEXT, reason TEXT NOT NULL,
@@ -725,6 +737,7 @@ impl Store {
             ("tasks", "route", "TEXT"),
             ("workflow_step_runs", "refs", "TEXT"),
             ("workflow_step_runs", "route", "TEXT"),
+            ("tasks", "revises_task_id", "INTEGER"),
             ("sessions", "external_session_id", "TEXT"),
             ("sessions", "remote_workdir", "TEXT"),
             ("workspaces", "remote_dirs", "TEXT NOT NULL DEFAULT '{}'"),
@@ -732,6 +745,33 @@ impl Store {
             if !has_column(table, column)? {
                 conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind};"))?;
             }
+        }
+        // Slice 3.3: workflow_step_runs.attempt is now the Attempt counter
+        // of the task bound to the row; send-back generations are
+        // distinguished by generation, and the step row remembers which
+        // task its next task revises. Old rows predate attempt tracking:
+        // each was the sole recorded attempt of its task, so generation
+        // takes the old attempt value and attempt resets to 1. A plain
+        // ALTER cannot change the UNIQUE constraint, so databases without
+        // generation get a table rebuild (same columns, same rows, same
+        // ids). This runs after the ALTERs above so refs/route/
+        // script_receipt exist for the copy.
+        if !has_column("workflow_step_runs", "generation")? {
+            conn.execute_batch(
+                "CREATE TABLE workflow_step_runs_new(
+                   id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, step_key TEXT NOT NULL,
+                   kind TEXT NOT NULL, generation INTEGER NOT NULL DEFAULT 1, attempt INTEGER NOT NULL DEFAULT 1,
+                   status TEXT NOT NULL, task_id INTEGER, decision_id TEXT, note TEXT, output_summary TEXT,
+                   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, completed_at INTEGER,
+                   refs TEXT, route TEXT, script_receipt TEXT, revises_task_id INTEGER,
+                   UNIQUE(run_id,step_key,generation,attempt));
+                 INSERT INTO workflow_step_runs_new(id,run_id,step_key,kind,generation,attempt,status,task_id,
+                   decision_id,note,output_summary,created_at,updated_at,completed_at,refs,route,script_receipt,revises_task_id)
+                   SELECT id,run_id,step_key,kind,attempt,1,status,task_id,decision_id,note,output_summary,
+                   created_at,updated_at,completed_at,refs,route,script_receipt,NULL FROM workflow_step_runs;
+                 DROP TABLE workflow_step_runs;
+                 ALTER TABLE workflow_step_runs_new RENAME TO workflow_step_runs;",
+            )?;
         }
         // 7 -> 8: the single pre-0.6 operator MCP key becomes a labelled row, so clients wired
         // against it keep working and can be revoked individually afterwards.
@@ -1744,5 +1784,68 @@ mod tests {
         assert!(s
             .update_settings(&json!({"default_permissions": "yolo"}))
             .is_err());
+    }
+
+    /// Slice 3.3: a database made before generation existed gets its
+    /// workflow_step_runs rebuilt: each old row was the sole recorded
+    /// attempt of its task, so generation takes the old attempt value and
+    /// attempt resets to 1. The rebuild is idempotent.
+    #[test]
+    fn workflow_step_runs_migration_rewrites_sendbacks_as_generations() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("state");
+        std::fs::create_dir_all(&root).unwrap();
+        {
+            let conn = rusqlite::Connection::open(root.join("krino.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE workflow_step_runs(
+                   id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, step_key TEXT NOT NULL, kind TEXT NOT NULL,
+                   attempt INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL, task_id INTEGER, decision_id TEXT,
+                   note TEXT, output_summary TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+                   completed_at INTEGER, UNIQUE(run_id,step_key,attempt));",
+            )
+            .unwrap();
+            for (step, attempt, status) in [("spec", 1, "done"), ("spec", 2, "cancelled"), ("next", 1, "waiting")] {
+                conn.execute(
+                    "INSERT INTO workflow_step_runs(run_id,step_key,kind,attempt,status,created_at,updated_at) VALUES('r1',?1,'mission',?2,?3,10,10)",
+                    rusqlite::params![step, attempt, status],
+                )
+                .unwrap();
+            }
+        }
+        let store = Store::open(&root).unwrap();
+        let rows: Vec<(String, i64, i64)> = store
+            .db()
+            .prepare("SELECT step_key,generation,attempt FROM workflow_step_runs ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("spec".to_string(), 1, 1),
+                ("spec".to_string(), 2, 1),
+                ("next".to_string(), 1, 1),
+            ]
+        );
+        // A retry of generation 2 fits the new UNIQUE; a duplicate does not.
+        store
+            .db()
+            .execute(
+                "INSERT INTO workflow_step_runs(run_id,step_key,kind,generation,attempt,status,created_at,updated_at) VALUES('r1','spec','mission',2,2,'waiting',30,30)",
+                [],
+            )
+            .unwrap();
+        assert!(store
+            .db()
+            .execute(
+                "INSERT INTO workflow_step_runs(run_id,step_key,kind,generation,attempt,status,created_at,updated_at) VALUES('r1','spec','mission',2,1,'waiting',30,30)",
+                [],
+            )
+            .is_err());
+        drop(store);
+        assert!(Store::open(&root).is_ok(), "the migration is idempotent");
     }
 }

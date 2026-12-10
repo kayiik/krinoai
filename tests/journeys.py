@@ -3259,8 +3259,10 @@ def m3_terminal(j):
 # ------------------------------------------------------------------------------------------- M4 journeys
 
 def m4_step(run, key):
-    """The latest attempt, retaining historical attempts in the actual run response."""
-    return max((s for s in run["steps"] if s["step_key"] == key), key=lambda s: s["attempt"])
+    """The latest generation, retaining historical generations in the actual run response.
+    Slice 3.3: attempt is the Attempt counter of the bound task (1 for a
+    fresh task), so generation is what distinguishes send-back reworks."""
+    return max((s for s in run["steps"] if s["step_key"] == key), key=lambda s: (s["generation"], s["id"]))
 
 
 def m4_wait_run(j, run_id, predicate, what):
@@ -3446,11 +3448,11 @@ def m4_workflow_two_gates(j):
     j.post(gate_path, decision)
     m3_error(j, "GATE_DECISION_CHANGED", "POST", gate_path, decision)
     run = m4_wait_run(j, rid, lambda r: m4_step(r, "gate1")["status"] == "gate"
-                      and m4_step(r, "gate1")["attempt"] == 2, "retried Spec and a fresh Gate1")
+                      and m4_step(r, "gate1")["generation"] == 2, "retried Spec and a fresh Gate1")
     retried = m4_step(run, "spec")
-    j.check(retried["attempt"] == 2 and retried["task_id"] != old_spec["task_id"]
+    j.check(retried["generation"] == 2 and retried["attempt"] == 1 and retried["task_id"] != old_spec["task_id"]
             and len([s for s in run["steps"] if s["step_key"] == "spec"]) == 2,
-            "Send back did not preserve the old Spec and create a fresh attempt")
+            "Send back did not preserve the old Spec and create a fresh generation")
     _, _, memory = j.wait_mission(retried["task_id"])
     brief = state_of(memory["runs"][0])["mission"]["brief"]
     j.check("Operator feedback" in brief and note in brief, "retry lost the operator's send-back note")

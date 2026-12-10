@@ -180,10 +180,27 @@ pub(crate) fn mission_completion_with_acceptance_in(c: &Connection, root: i64, a
             }
             if cancelled { continue; }
             match outcome.as_deref() {
-                Some("failed" | "timeout") => return Ok(Some(OccurrenceDecision::Failure {
-                    reason:format!("{} native run {run} exited with code {}; inspect its diagnostic",
-                        code(id), exit.map(|v| v.to_string()).unwrap_or_else(|| "unknown".into())),
-                })),
+                Some("failed" | "timeout") => {
+                    // Slice 3.3: a failed native run is a failed Attempt,
+                    // not yet a failed task. If a later attempt has started
+                    // for the same task, the failure is superseded: the
+                    // retry decides the outcome, and the open-attempt
+                    // check below keeps the mission unfinished meanwhile.
+                    // Without a later attempt (or without any attempt
+                    // record at all) the failure stands.
+                    let superseded = match Store::task_attempt_no_for_run_in(c, id, run)? {
+                        Some(attempt) => Store::latest_task_attempt_in(c, id)?
+                            .is_some_and(|latest| latest.attempt_no > attempt),
+                        None => false,
+                    };
+                    if superseded {
+                        continue;
+                    }
+                    return Ok(Some(OccurrenceDecision::Failure {
+                        reason:format!("{} native run {run} exited with code {}; inspect its diagnostic",
+                            code(id), exit.map(|v| v.to_string()).unwrap_or_else(|| "unknown".into())),
+                    }));
+                }
                 Some("ok") if exit == Some(0) => clean_receipts.push((run,session)),
                 Some("settled") => clean_receipts.push((run,session)),
                 _ => finished = false,
@@ -198,6 +215,16 @@ pub(crate) fn mission_completion_with_acceptance_in(c: &Connection, root: i64, a
                 clean |= current_owner && current_assignment && acknowledgments.iter()
                     .all(|(_,sequence)|identity["sequence"].as_i64().is_some_and(|start|start>*sequence));
             }
+        // Slice 3.3: an attempt still in flight means the task is not
+        // finished yet, even when its last receipt looks settled. (In
+        // production an open attempt always has an unended receipt too,
+        // which already blocks completion above; this read covers
+        // attempts opened without a native run.)
+        if let Some(latest) = Store::latest_task_attempt_in(c, id)? {
+            if latest.ended_at.is_none() {
+                finished = false;
+            }
+        }
         finished &= clean;
     }
     for session in Store::task_current_sessions_in(c, root)? {
@@ -1570,5 +1597,54 @@ mod tests {
         assert_eq!(back.retired_slots.utc.as_deref(), Some("1970-01-01T00:05"));
         assert_eq!(back.retired_slots.interval, Some(900_000));
         assert!(s.materialize_routines(900_000, &ZONE).unwrap().is_empty());
+    }
+
+    /// Slice 3.3: mission completion reads attempts. An open attempt
+    /// keeps a finished task unfinished, and a failed native run that a
+    /// later attempt has superseded is not a mission failure while the
+    /// retry runs — but it is one while no retry exists.
+    #[test]
+    fn mission_completion_reads_attempts() {
+        let (s, _dir, _, occurrence, owner, native) = settlement_fixture();
+        let task = occurrence.task_id;
+        s.complete_task(task, Some(&owner.id), "Reviewed").unwrap();
+        s.finish_run(native, Some(0), "ok", |_, _| String::new()).unwrap();
+        assert!(
+            matches!(mission_completion_in(&s.db(), task, false).unwrap(), Some(OccurrenceDecision::AutomaticSuccess)),
+            "a settled task with no open attempt completes"
+        );
+        Store::open_task_attempt_in(&s.db(), task, None, 200).unwrap();
+        assert!(
+            mission_completion_in(&s.db(), task, false).unwrap().is_none(),
+            "an open attempt blocks completion"
+        );
+        Store::close_task_attempt_in(&s.db(), task, 210, None, None, "succeeded").unwrap();
+        assert!(
+            matches!(mission_completion_in(&s.db(), task, false).unwrap(), Some(OccurrenceDecision::AutomaticSuccess)),
+            "closing the attempt unblocks completion"
+        );
+
+        let (s, _dir, _, occurrence, owner, native) = settlement_fixture();
+        let task = occurrence.task_id;
+        s.finish_run(native, Some(2), "failed", |_, _| String::new()).unwrap();
+        assert!(
+            matches!(mission_completion_in(&s.db(), task, false).unwrap(), Some(OccurrenceDecision::Failure { .. })),
+            "a failed run with no retry is a mission failure"
+        );
+        s.queue_operator_resume(&owner.id, "Retry", "Retry").unwrap();
+        let pending = s.peek_pending(&owner.id).unwrap().unwrap();
+        let retry = s.start_run(&owner.id, "resume", &pending.prompt, "guarded", "", Some(&pending)).unwrap();
+        s.activate_run(&owner.id, retry, false, || Ok(())).unwrap();
+        assert_eq!(Store::task_attempt_count_in(&s.db(), task).unwrap(), 2);
+        assert!(
+            mission_completion_in(&s.db(), task, false).unwrap().is_none(),
+            "a superseded failure is not a mission failure while the retry runs"
+        );
+        s.complete_task(task, Some(&owner.id), "Reviewed after retry").unwrap();
+        s.finish_run(retry, Some(0), "ok", |_, _| String::new()).unwrap();
+        assert!(
+            matches!(mission_completion_in(&s.db(), task, false).unwrap(), Some(OccurrenceDecision::AutomaticSuccess)),
+            "the retry's success completes the mission"
+        );
     }
 }

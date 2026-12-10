@@ -954,7 +954,7 @@ mod tests {
         let run = ok(&app, "POST", &format!("/api/workflows/{id}/runs"), start).await;
         let run_path = format!("/api/workflow-runs/{}", run["run"]["id"].as_str().unwrap());
         let gate = |run: &Value, key: &str| run["run"]["steps"].as_array().unwrap().iter()
-            .filter(|s| s["step_key"] == key).max_by_key(|s| s["attempt"].as_i64()).unwrap()["decision_id"].clone();
+            .filter(|s| s["step_key"] == key).max_by_key(|s| s["id"].as_i64()).unwrap()["decision_id"].clone();
         let detail = ok(&app, "GET", &run_path, json!({})).await;
         ok(&app, "POST", &format!("{run_path}/gates/prepare"), json!({"decision_id":gate(&detail,"prepare"),"action":"approve"})).await;
         let detail = ok(&app, "GET", &run_path, json!({})).await;
@@ -977,7 +977,7 @@ mod tests {
         assert_eq!(app.store.tasks().unwrap().len(), tasks, "no downstream work started");
         ok(&app, "POST", &format!("{run_path}/gates/review"), forced).await;
         let detail = ok(&app, "GET", &run_path, json!({})).await;
-        assert!(detail["run"]["steps"].as_array().unwrap().iter().any(|s| s["step_key"] == "prepare" && s["attempt"] == 2));
+        assert!(detail["run"]["steps"].as_array().unwrap().iter().any(|s| s["step_key"] == "prepare" && s["generation"] == 2));
     }
 
     #[tokio::test]
@@ -1050,7 +1050,7 @@ mod tests {
         assert_eq!(steps.len(), 4);
         let retry = steps
             .iter()
-            .find(|s| s["step_key"] == "prepare" && s["attempt"] == 2)
+            .find(|s| s["step_key"] == "prepare" && s["generation"] == 2)
             .unwrap();
         assert_eq!(retry["note"], "Try  again");
         let stopped = ok(

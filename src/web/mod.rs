@@ -1003,6 +1003,7 @@ async fn create_task(State(app): State<Shared>, h: HeaderMap, Json(b): Json<Valu
             stance: serde_json::from_value(b["stance"].clone())?,
             extra_addons: b.get("extra_addons").cloned().map(serde_json::from_value).transpose()?.unwrap_or_default(),
             inherited_fields: 0,
+            revises_task_id: None,
         };
         let id = a.store.tx(|c| {
             let id = Store::create_tasks_in(c, &[task])?[0];
