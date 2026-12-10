@@ -1502,6 +1502,14 @@ impl Store {
     /// settles. Saving advances the run: the tick's settle pass marks
     /// the awaiting step done and releases its successors.
     pub fn complete_human_task(&self, id: i64, result: &str, now_ms: i64) -> Result<TaskRow> {
+        self.complete_human_task_as(id, result, "operator", now_ms)
+    }
+
+    /// Save a Human Task's output as a named actor: the audit records
+    /// who saved it, and (once the column exists) `completed_by`
+    /// records it on the task. The store default actor is the generic
+    /// `operator`, so legacy callers behave exactly as before.
+    pub fn complete_human_task_as(&self, id: i64, result: &str, actor: &str, now_ms: i64) -> Result<TaskRow> {
         let result = result.trim();
         if result.is_empty() {
             return Err(bad("result is required"));
@@ -1544,7 +1552,7 @@ impl Store {
                 "UPDATE tasks SET status='done', result=?2, completed_at=?3, updated_at=?3 WHERE id=?1",
                 params![id, result, now_ms],
             )?;
-            Self::audit_in(c, "operator", "task.human_saved", &code(id), &result)?;
+            Self::audit_in(c, actor, "task.human_saved", &code(id), &result)?;
             Self::invalidate_task_pending_in(c, &[id], false)?;
             Ok(())
         })?;

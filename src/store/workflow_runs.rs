@@ -5319,7 +5319,11 @@ impl Store {
 /// names it as evaluator; the operator decides any pending gate.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GateActor {
-    Operator,
+    /// A named operator identity (the authenticated operator's
+    /// session label, or the desk's operator display name — see
+    /// `crate::auth::operator_identity`). The legacy store entry
+    /// point uses the generic `"operator"`.
+    Operator(String),
     Assistant,
     Runtime,
     /// A named reviewer agent (`agent:<id or name>`).
@@ -5335,7 +5339,7 @@ pub enum GateActor {
 impl GateActor {
     pub fn as_str(&self) -> String {
         match self {
-            GateActor::Operator => "operator".to_string(),
+            GateActor::Operator(identity) => identity.clone(),
             GateActor::Assistant => "assistant".to_string(),
             GateActor::Runtime => "runtime".to_string(),
             GateActor::Reviewer(name) => format!("agent:{name}"),
@@ -5975,7 +5979,7 @@ impl Store {
         action: GateAction,
         now_ms: i64,
     ) -> Result<WorkflowRunRow> {
-        self.decide_workflow_gate_as(run_id, step_key, decision_id, action, GateActor::Operator, now_ms)
+        self.decide_workflow_gate_as(run_id, step_key, decision_id, action, GateActor::Operator("operator".into()), now_ms)
     }
 
     /// Slice 3.7: decide a gate as an explicit actor. The Assistant is
@@ -6148,7 +6152,7 @@ impl Store {
                 }
             }
             let (actor_name, audit_actor) = match &actor {
-                GateActor::Operator => (Store::settings_in(c)?.operator_display(), "operator".to_string()),
+                GateActor::Operator(identity) => (identity.clone(), identity.clone()),
                 GateActor::Runtime => ("runtime".to_string(), "runtime".to_string()),
                 GateActor::Reviewer(name) => (format!("agent:{name}"), format!("agent:{name}")),
                 GateActor::TrustGrant(id) => (format!("trust_grant:{id}"), format!("trust_grant:{id}")),

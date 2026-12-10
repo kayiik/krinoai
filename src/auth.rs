@@ -142,19 +142,66 @@ pub fn create_operator_session(store: &Store, label: &str) -> Result<String> {
     Ok(raw)
 }
 
-pub fn verify_operator_session(store: &Store, raw: &str) -> bool {
+/// Verify a persistent browser session. Returns the session's label
+/// (the identity the session was created with) when the session is
+/// live, so the caller can attribute the request to a named operator
+/// instead of only knowing that *some* operator authenticated.
+/// Labels `browser` / `browser-setup` are the generic desk labels:
+/// callers map those to the desk's operator display name via
+/// [`operator_identity`], so a single-operator desk behaves exactly
+/// as before.
+pub fn verify_operator_session(store: &Store, raw: &str) -> Option<String> {
     if raw.is_empty() {
-        return false;
+        return None;
     }
     let hash = sha256_hex(raw);
     let now = now_ms();
     let c = store.db();
     c.query_row(
-        "SELECT 1 FROM operator_sessions WHERE token_hash=?1 AND expires_at>?2",
+        "SELECT label FROM operator_sessions WHERE token_hash=?1 AND expires_at>?2",
         params![hash, now],
-        |_| Ok(()),
+        |r| r.get::<_, String>(0),
     )
-    .is_ok()
+    .optional()
+    .ok()
+    .flatten()
+}
+
+/// The actor identity for an authenticated operator request. A
+/// named session label is the identity; a generic desk label (or no
+/// label) falls back to the desk's operator display name, so
+/// single-operator desks keep their old actor string.
+pub fn operator_identity(session_label: Option<&str>, fallback: &str) -> String {
+    match session_label.map(str::trim) {
+        Some(label)
+            if !label.is_empty() && label != "browser" && label != "browser-setup" =>
+        {
+            label.to_owned()
+        }
+        _ => {
+            let fallback = fallback.trim();
+            if fallback.is_empty() {
+                "operator".to_owned()
+            } else {
+                fallback.to_owned()
+            }
+        }
+    }
+}
+
+/// Normalise a per-operator scope / person name for matching:
+/// trimmed, lower-cased, 1..=64 characters, letters/digits/space/
+/// `-` / `_` / `.` only. Matching is case-insensitive so "Ada" and
+/// "ada" are the same person.
+pub fn normalize_person_name(name: &str) -> Result<String> {
+    let name = name.trim().to_lowercase();
+    if name.is_empty() || name.len() > 64 {
+        return Err(bad("A person name must be 1..=64 characters"));
+    }
+    if name.chars().any(|c| !(c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.'))) {
+        return Err(bad("A person name may only use letters, digits, spaces, - _ and ."));
+    }
+    Ok(name)
 }
 
 pub fn revoke_operator_session(store: &Store, raw: &str) -> Result<()> {
@@ -555,9 +602,17 @@ mod tests {
         assert!(!verify_access_code(&store, "wrong-passcode"));
 
         let cookie = create_operator_session(&store, "browser").unwrap();
-        assert!(verify_operator_session(&store, &cookie));
+        assert_eq!(verify_operator_session(&store, &cookie).as_deref(), Some("browser"));
         revoke_operator_session(&store, &cookie).unwrap();
-        assert!(!verify_operator_session(&store, &cookie));
+        assert!(verify_operator_session(&store, &cookie).is_none());
+        // A named session label is the operator's identity; a generic
+        // desk label falls back to the display name.
+        let named = create_operator_session(&store, "ada").unwrap();
+        assert_eq!(verify_operator_session(&store, &named).as_deref(), Some("ada"));
+        assert_eq!(operator_identity(Some("ada"), "the operator"), "ada");
+        assert_eq!(operator_identity(Some("browser"), "the operator"), "the operator");
+        assert_eq!(operator_identity(None, "the operator"), "the operator");
+        assert_eq!(operator_identity(Some("browser-setup"), ""), "operator");
 
         let (k1, id1) = generate_operator_mcp_key(&store, "default").unwrap();
         assert!(id1.starts_with("k-"));

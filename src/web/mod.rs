@@ -121,34 +121,46 @@ fn session_cookie<'a>(h: &'a HeaderMap) -> Option<&'a str> {
 }
 
 fn is_authenticated(app: &Shared, h: &HeaderMap) -> bool {
+    authenticated_identity(app, h).is_some()
+}
+
+/// The authenticated operator's identity, when the request is
+/// authenticated at all. A named browser session label is the
+/// identity; a bearer operator token / access code, or a generic
+/// `browser` session, identifies as the desk's operator display
+/// name — so a single-operator desk keeps its old actor string.
+/// Returns None when the request is unauthenticated.
+fn authenticated_identity(app: &Shared, h: &HeaderMap) -> Option<String> {
+    let fallback = app
+        .store
+        .settings()
+        .map(|s| s.operator_display())
+        .unwrap_or_else(|_| "operator".to_string());
     if let Some(cookie) = session_cookie(h) {
-        if crate::auth::verify_operator_session(&app.store, cookie) {
-            return true;
+        if let Some(label) = crate::auth::verify_operator_session(&app.store, cookie) {
+            return Some(crate::auth::operator_identity(Some(&label), &fallback));
         }
     }
     if let Some(given) = bearer(h) {
         if same_secret(given, &app.operator_token) {
-            return true;
+            return Some(fallback);
         }
         if crate::auth::verify_access_code(&app.store, given) {
-            return true;
+            return Some(fallback);
         }
     }
-    false
+    None
 }
 
-fn operator(app: &Shared, h: &HeaderMap) -> Result<()> {
+fn operator(app: &Shared, h: &HeaderMap) -> Result<String> {
     if !allowed_host(h, app.port) {
         return Err(Error::new(403, "FORBIDDEN", "Krino answers only on 127.0.0.1"));
     }
     if !allowed_origin(h, app.port) {
         return Err(Error::new(403, "FORBIDDEN", "Only the local Krino origin is allowed"));
     }
-    if is_authenticated(app, h) {
-        Ok(())
-    } else {
-        Err(Error::new(401, "UNAUTHORIZED", "Sign in with your Krino access code"))
-    }
+    authenticated_identity(app, h)
+        .ok_or_else(|| Error::new(401, "UNAUTHORIZED", "Sign in with your Krino access code"))
 }
 
 fn embedded_ui_asset(name: &str) -> Option<&'static str> {
@@ -1112,11 +1124,11 @@ async fn task_action(State(app): State<Shared>, h: HeaderMap, Path(id): Path<i64
 /// the task is a person task, open, and its output satisfies the
 /// step's `output_schema`.
 async fn complete_human_task(State(app): State<Shared>, h: HeaderMap, Path(id): Path<i64>, Json(b): Json<Value>) -> ApiResult {
-    operator(&app, &h)?;
+    let actor = operator(&app, &h)?;
     let a = app.clone();
     blocking(move || {
         let result = req_str(&b, "result")?.to_owned();
-        let task = a.store.complete_human_task(id, &result, now_ms())?;
+        let task = a.store.complete_human_task_as(id, &result, &actor, now_ms())?;
         Ok(Json(json!({"task": a.store.task_json(&task)?})))
     })
     .await
@@ -1127,22 +1139,16 @@ async fn complete_human_task(State(app): State<Shared>, h: HeaderMap, Path(id): 
 /// row moves a mission to achieved, evidence is artifact versions per
 /// criterion, and the agent that did the work never evaluates its own
 /// mission (enforced in the store: an assistant verdict is rejected
-/// when the Assistant executed the work).
+/// when the Assistant executed the work). Multi-user: the evaluator
+/// is derived from the authenticated identity, never from the request
+/// body — a body `evaluator` / `evaluator_kind` is ignored, so one
+/// operator cannot file a verdict in another person's name.
 async fn record_mission_verdict(State(app): State<Shared>, h: HeaderMap, Path(id): Path<i64>, Json(b): Json<Value>) -> ApiResult {
-    operator(&app, &h)?;
+    let actor = operator(&app, &h)?;
     let a = app.clone();
     blocking(move || {
-        let evaluator = b
-            .get("evaluator")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .unwrap_or_else(|| {
-                a.store
-                    .settings()
-                    .map(|s| s.operator_display())
-                    .unwrap_or_else(|_| "operator".to_string())
-            });
-        let evaluator_kind = b.get("evaluator_kind").and_then(Value::as_str).unwrap_or("operator");
+        let evaluator = actor;
+        let evaluator_kind = "operator";
         let verdict = req_str(&b, "verdict")?.to_owned();
         let per_criterion = b.get("per_criterion").cloned().unwrap_or(Value::Array(vec![]));
         let (row, task) = a.store.record_mission_verdict(

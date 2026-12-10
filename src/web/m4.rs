@@ -905,7 +905,7 @@ async fn grant_workflow_trust(
     Path(id): Path<String>,
     bytes: Bytes,
 ) -> ApiResult {
-    operator(&app, &h)?;
+    let actor = operator(&app, &h)?;
     let input = body(&bytes, &["workspace_id", "workspace", "connection_ids", "script_trust", "revision", "auto_send_kinds", "expires_at"])?;
     let connection_ids = parse_connection_ids(input.get("connection_ids"))?;
     let script_trust = input.get("script_trust").and_then(Value::as_bool).unwrap_or(false);
@@ -940,7 +940,7 @@ async fn grant_workflow_trust(
             script_trust,
             &auto_send_kinds,
             expires_at,
-            "operator",
+            &actor,
         )?;
         Ok(Json(json!({"grant": grant})))
     })
@@ -976,7 +976,7 @@ async fn revoke_workflow_trust(
     Path(id): Path<String>,
     bytes: Bytes,
 ) -> ApiResult {
-    operator(&app, &h)?;
+    let actor = operator(&app, &h)?;
     let input = body(&bytes, &["workspace_id", "workspace", "revision"])?;
     blocking(move || {
         let workflow = app.store.workflow(&id)?;
@@ -991,7 +991,7 @@ async fn revoke_workflow_trust(
                 Store::workspace_id_in(&app.store.db(), workspace)?
             }
         };
-        app.store.revoke_trust_grant(&id, revision, workspace_id, "operator")?;
+        app.store.revoke_trust_grant(&id, revision, workspace_id, &actor)?;
         Ok(Json(json!({"revoked": true})))
     })
     .await
@@ -1085,7 +1085,7 @@ async fn gate(
     Path((id, step)): Path<(String, String)>,
     bytes: Bytes,
 ) -> ApiResult {
-    operator(&app, &h)?;
+    let actor = operator(&app, &h)?;
     // Slice 3.7: the Assistant cannot decide gates — not even with a
     // mutation approval. A request scoped under the Assistant's
     // mutation authority is rejected here; the store rejects it again
@@ -1107,7 +1107,7 @@ async fn gate(
     let action: GateAction =
         serde_json::from_value(input).map_err(|e| bad(format!("Invalid gate decision: {e}")))?;
     blocking(move || {
-        let run = app.store.decide_workflow_gate(&id, &step, &decision, action, now_ms())?;
+        let run = app.store.decide_workflow_gate_as(&id, &step, &decision, action, crate::store::GateActor::Operator(actor), now_ms())?;
         Ok(Json(json!({"run":app.store.workflow_run(&run.id)?})))
     })
     .await
