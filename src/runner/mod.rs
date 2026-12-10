@@ -3210,6 +3210,32 @@ mod tests {
     }
 
     #[test]
+    fn agency_run_disables_the_legacy_krino_server() {
+        for tool in ["copilot", "agency"] {
+            let (r, dir) = queue_fixture();
+            let exe = std::env::current_exe().unwrap();
+            r.store.update_settings(&json!({"copilot_path": exe, "agency_path": exe})).unwrap();
+            let target = r.store.create_session(NewSession { name: "Legacy server".into(),
+                workspace: dir.path().to_string_lossy().into(), origin: "launched", tool: tool.into(),
+                permissions: "guarded".into(), agent_id: Some("writer".into()), ..Default::default() }).unwrap();
+            r.store.take_pending(&target.id).unwrap();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let capture = seen.clone();
+            *r.before_release.lock().unwrap() = Some(Box::new(move |cmd| {
+                *capture.lock().unwrap() = cmd.get_args().map(|s| s.to_string_lossy().into_owned()).collect();
+            }));
+            let result = r.launch(&target.id, "start", "Disable the legacy server", false, None);
+            r.shutdown();
+            result.unwrap();
+            let args = seen.lock().unwrap().clone();
+            assert!(args.contains(&"--additional-mcp-config".to_string()),
+                "{tool} run lost its MCP config: {args:?}");
+            assert_eq!(args.windows(2).any(|w| w == ["--disable-mcp-server", "krino"]), tool == "agency",
+                "{tool} run should disable the legacy krino server only under Agency: {args:?}");
+        }
+    }
+
+    #[test]
     fn round4_stamped_pending_input_cannot_inherit_per_run_publication() {
         let (r,dir)=queue_fixture();
         r.store.update_settings(&json!({"copilot_path":std::env::current_exe().unwrap()})).unwrap();

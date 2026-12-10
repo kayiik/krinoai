@@ -2723,10 +2723,9 @@ def m2_message_budget(j):
 def m2_initial_launch_retry(j):
     """Repairing a missing CLI must let the operator start a mission that has never recorded a run."""
     missing_cli = os.path.join(j.root, "removed-copilot.exe")
-    # Settings validate existing files; remove this owned placeholder before the automatic launch.
-    write_file(missing_cli, "removed before the mission starts\n")
-    j.post("/api/settings", {"copilot_path": missing_cli})
-    os.remove(missing_cli)
+    # The launch resolves the CLI through the Copilot runtime row's own executable (the settings
+    # path is only the fallback for runtimes without one), so break the runtime, not the setting.
+    j.post("/api/runtimes/copilot", {"config": {"executable": missing_cli}})
     task = j.mission({"agent": "writer", "tool": "copilot", "workspace": j.workspace,
                       "title": "Recover the first launch",
                       "brief": report_line("Recovered after repairing the missing CLI")})
@@ -2737,7 +2736,7 @@ def m2_initial_launch_retry(j):
             "the startup-retry fixture must fail before recording any real native run")
     j.note(f"startup retry {task['code']}/{sid}: waiting={failed.get('waiting')}, "
            "server runs=0, fake runs=0 before repairing the removed CLI")
-    j.post("/api/settings", {"copilot_path": OPTIONS.fake})
+    j.post("/api/runtimes/copilot", {"config": {"executable": OPTIONS.fake}})
     j.post(f"/api/sessions/{sid}/resume", {"text": "The CLI path is repaired. Retry the original mission."})
     completed, session, memory = j.wait_mission(task["id"], timeout=20)
     j.check(session["id"] == sid and len(memory["runs"]) == 1
@@ -3229,7 +3228,10 @@ def m3_terminal(j):
         terminal_fake = os.path.join(j.root, "terminal-fake")
         write_file(terminal_fake, f'#!/bin/sh\nexec {shlex.quote(OPTIONS.fake)} "$@" -p "M3 offline terminal barrier"\n')
         os.chmod(terminal_fake, 0o700)
-    j.post("/api/settings", {"copilot_path": terminal_fake})
+    # The terminal launch resolves the CLI through the Copilot runtime row's own executable (the
+    # settings path is only the fallback for runtimes without one), so point the runtime at the
+    # wrapper, not the setting.
+    j.post("/api/runtimes/copilot", {"config": {"executable": terminal_fake}})
     j.note("Offline terminal transport adds a prompt to fake_agent; not real-native evidence.")
     j.post(f"/api/sessions/{sid}/open", {})
     m3_gate(j, sid, "terminal-report", run=1)
@@ -3245,7 +3247,7 @@ def m3_terminal(j):
     j.release_gate("terminal-report")
     m3_gate(j, sid, "terminal-close", run=1)
     j.check(not j.task(j.desk(), b["id"]).get("owner_session"), "B bound while terminal owned reservation")
-    j.post("/api/settings", {"copilot_path": OPTIONS.fake})
+    j.post("/api/runtimes/copilot", {"config": {"executable": OPTIONS.fake}})
     j.release_gate("terminal-close")
     b, _, _ = j.wait_mission(b["id"], runs=3)
     j.check(b["owner_session"] == sid, "clean terminal close did not release standing lane for B")

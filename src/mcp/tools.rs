@@ -122,8 +122,9 @@ pub fn definitions(names: &Names, assistant: bool, host_tools: &[String]) -> Val
         tool("remember", "Save a finding others will need, so nobody has to work it out again.", obj(&["title", "body"], json!({"title": s("Title"), "body": s("Finding with evidence"), "kind": s("finding, decision, howto or gotcha"), "tags": s("Comma-separated tags")}))),
         tool("recall", "Search saved findings before working something out again.", obj(&["query"], json!({"query": s("Words to search"), "limit": {"type": "integer"}}))),
         // ---- Host tools ----
-        tool("create_session", "Starts a conversation for the operator, nested under this one, with your CLI, model and permissions, and sends it `prompt`. With `schedule`, makes a recurring routine instead and answers its id.",
+        tool("create_session", "Starts a conversation for the operator, nested under this one, with your CLI (or `tool`, when you name a runtime the desk knows), model and permissions, and sends it `prompt`. With `schedule`, makes a recurring routine instead and answers its id.",
             obj(&["name", "prompt"], json!({"name": s("Conversation name"), "prompt": s("First prompt"),
+                "tool": s("Runtime id for the new conversation, such as copilot; defaults to your CLI"),
                 "worktree_mode": s("\"current\" (default), \"new:<branch>\" (the conversation gets its own worktree) or \"existing:<path>\""),
                 "repo": s("Project folder instead of yours"), "schedule": schedule.clone()}))),
         tool("list_sessions", "Conversations this conversation, or the one that started it, started, newest first, with their status.", obj(&[], json!({"name_prefix": s("Filter by name prefix")}))),

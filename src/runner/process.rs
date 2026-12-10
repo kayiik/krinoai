@@ -100,10 +100,24 @@ pub fn spawn_suspended(cmd: &mut Command, new_console: bool, kill_on_close: bool
     }
     #[cfg(not(windows))]
     {
-        // No suspended start here: the process runs right away.
+        // `kill_on_close` is the Linux half of the Windows job: when the tree must die with
+        // Krino, the child asks for SIGKILL on parent death (PR_SET_PDEATHSIG). Without it a
+        // killed or restarted server orphans its agents, which keep running (and looking
+        // alive to waiters) under init. This is a plain prctl, not a stop: the child execs
+        // at once, so the parent's spawn handshake cannot deadlock on it.
         use std::os::unix::process::CommandExt;
-        let _ = (new_console, kill_on_close);
+        let _ = new_console;
         cmd.process_group(0);
+        if kill_on_close {
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
         let child = cmd.spawn()?;
         let pid = child.id();
         Ok(Suspended { child, job: Job { pid, signals_closed: Default::default() } })
@@ -749,6 +763,55 @@ mod tests {
         if let Some(output) = std::env::var_os("KRINO_CONSOLE_ARGUMENTS") {
             let args: Vec<_> = std::env::args().skip(1).collect();
             std::fs::write(output, serde_json::to_vec(&args).unwrap()).unwrap();
+        }
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::*;
+    use std::process::Stdio;
+
+    #[test]
+    fn pdeathsig_parent() {
+        if std::env::var_os("KRINO_TEST_PDEATHSIG").is_none() {
+            return;
+        }
+        let dir = std::env::var_os("KRINO_TEST_PDEATHSIG_DIR").unwrap();
+        let pid_file = std::path::PathBuf::from(dir).join("sleeper.pid");
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", &format!("echo $$ > {}; sleep 30", pid_file.display())]);
+        let _suspended = spawn_suspended(&mut cmd, false, true).unwrap();
+        // Stay alive until the sleeper has recorded its pid: exiting at once can kill it
+        // (that is the point of the test) before it has written the file.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !pid_file.exists() {
+            assert!(std::time::Instant::now() < deadline, "sleeper never wrote its pid");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // Return without waiting: exiting this process must kill the sleeper.
+    }
+
+    #[test]
+    fn kill_on_close_dies_with_its_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "runner::process::tests::pdeathsig_parent", "--nocapture"])
+            .env("KRINO_TEST_PDEATHSIG", "1")
+            .env("KRINO_TEST_PDEATHSIG_DIR", dir.path())
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "pdeathsig parent failed: {}", String::from_utf8_lossy(&output.stderr));
+        let pid: i32 = std::fs::read_to_string(dir.path().join("sleeper.pid")).unwrap().trim().parse().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let alive = unsafe { libc::kill(pid, 0) } == 0;
+            if !alive {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "sleeper {pid} survived its parent's death");
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
 }

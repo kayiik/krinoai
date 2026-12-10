@@ -89,6 +89,11 @@ fn native_command(exe: &Path, spec: &RunSpec<'_>, agency: bool) -> Result<Comman
         if s.permissions == "read-only" { cmd.args(["--deny-tool","write"]); }
     }
     cmd.arg("--additional-mcp-config").arg(format!("@{}",cfg.display()));
+    // An Agency run loads Agency's own MCP setup, which already supplies the Krino server, so
+    // the per-run config's legacy entry would be a second server of the same name: disable it by
+    // name. A bare Copilot run has no other krino server, so it keeps the entry. This is a
+    // harness concern, not a profile one: the agent preview must not carry it.
+    if agency { cmd.args(["--disable-mcp-server", MCP_NAME]); }
     if prompt.is_some() && *first { cmd.args(["--name",&s.name]); }
     if let Some(m) = s.model.as_deref().filter(|m|!m.is_empty()) { cmd.args(["--model",m]); }
     if prompt.is_some() { cmd.args(*grants); }

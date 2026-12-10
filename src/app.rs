@@ -102,10 +102,34 @@ impl Tokens {
         t
     }
     pub fn bind_run(&self, token: &str, session: &str, run: i64) -> Result<()> {
-        let map = self.map.lock().unwrap();
-        let handle = map.get(&digest(token)).ok_or_else(|| conflict("PENDING_CHANGED", "The startup token was revoked"))?;
+        let handle = {
+            self.map.lock().unwrap().get(&digest(token)).cloned()
+                .ok_or_else(|| conflict("PENDING_CHANGED", "The startup token was revoked"))?
+        };
+        // The agent can fire its first MCP call before this binding runs (on Linux the
+        // process starts at once, so its handshake may already be admitted); wait briefly
+        // for those pre-bind calls to finish so the handover is still clean, instead of
+        // rejecting the launch. The bound is short: a handshake answers in milliseconds,
+        // while genuinely still-running blocking work (see the admission tests) must keep
+        // the binding refused. Never wait on a closed admission, and never hold the
+        // token-map lock while waiting.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         let mut state = handle.0.state.lock().unwrap();
-        if state.closed || state.active != 0 || !matches!(&state.bound, Bound::Session(id) if id.as_str() == session) {
+        while state.active != 0 {
+            if state.closed || !matches!(&state.bound, Bound::Session(id) if id.as_str() == session) {
+                return Err(conflict("PENDING_CHANGED", "The startup token no longer belongs to this session"));
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(conflict("PENDING_CHANGED", "The startup token no longer belongs to this session"));
+            }
+            let (next, timeout) = handle.0.settled.wait_timeout(state, remaining).unwrap();
+            state = next;
+            if timeout.timed_out() {
+                return Err(conflict("PENDING_CHANGED", "The startup token no longer belongs to this session"));
+            }
+        }
+        if state.closed || !matches!(&state.bound, Bound::Session(id) if id.as_str() == session) {
             return Err(conflict("PENDING_CHANGED", "The startup token no longer belongs to this session"));
         }
         state.bound = Bound::Native { session:session.to_owned(), run };
@@ -209,5 +233,23 @@ mod tests {
         drop(handler);
         drain_finished.recv_timeout(Duration::from_secs(5)).unwrap();
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn bind_run_waits_for_pre_bind_calls_to_finish() {
+        let tokens = Tokens::default();
+        let token = tokens.mint("s");
+        let handle = tokens.lookup(&token).unwrap();
+        let lease = handle.admit().unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            drop(lease);
+        });
+        let started = std::time::Instant::now();
+        tokens.bind_run(&token, "s", 7).unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(100), "bind returned before the call finished");
+        releaser.join().unwrap();
+        assert_eq!(tokens.lookup(&token).unwrap().admit().unwrap().bound(),
+            &Bound::Native { session: "s".into(), run: 7 });
     }
 }

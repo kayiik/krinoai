@@ -589,7 +589,14 @@ fn dispatch(app: &Shared, me: &SessionRow, name: &str, args: &Value, native_run:
             let mode = str_arg(args, "worktree_mode").unwrap_or("current");
             let base = str_arg(args, "repo").unwrap_or(&me.workspace).to_owned();
             let schedule = args.get("schedule").filter(|v| v.is_object());
-            let tool = me.tool.clone();
+            // An explicit runtime wins when the desk knows it: a caller on an unlaunchable
+            // CLI (a wired "other" session) can still start a launchable child. Otherwise
+            // the child inherits the caller's CLI, as the tool promises.
+            let tool = match str_arg(args, "tool") {
+                Some(t) if store.runtime(t).is_ok() => t.to_owned(),
+                Some(t) => return Err(bad(format!("Unknown runtime \"{t}\". Pick one listed in Settings → Runtimes."))),
+                None => me.tool.clone(),
+            };
             let (folder, effective_mode) = if let Some(p) = mode.strip_prefix("existing:") {
                 (p.to_owned(), mode.to_owned())
             } else if let Some(branch) = mode.strip_prefix("new:") {
@@ -1217,6 +1224,33 @@ mod tests {
         let (err, _) = call_tool(&app, Bound::Session(me), "set_schedule", json!({"id": id, "schedule": {"env": {"GIT_DIR": "x"}}}));
         assert!(err);
         assert!(app.store.schedule(&id).unwrap().spec["env"].get("GIT_DIR").is_none());
+    }
+
+    #[test]
+    fn create_session_honours_an_explicit_runtime_and_inherits_otherwise() {
+        let (app, d) = app();
+        app.store.ensure_builtins("copilot", &d.path().join("assistant")).unwrap();
+        // A wired session runs on the unlaunchable "other" CLI, so its child must be able
+        // to name a real runtime; without the argument the child still inherits the caller.
+        let wired = app.store.create_session(NewSession {
+            name: "legacy".into(), workspace: d.path().to_string_lossy().to_string(),
+            origin: "wired".into(), tool: "other".into(), permissions: "guarded".into(),
+            ..Default::default()
+        }).unwrap();
+        app.store.take_pending(&wired.id).unwrap();
+        let (err, made) = call_tool(&app, Bound::Session(wired.id.clone()), "create_session",
+            json!({"name": "Owned", "prompt": "Work", "tool": "copilot"}));
+        assert!(!err, "{made}");
+        let id = serde_json::from_str::<Value>(&made).unwrap()["id"].as_str().unwrap().to_owned();
+        assert_eq!(app.store.session(&id).unwrap().tool, "copilot");
+        let (err, text) = call_tool(&app, Bound::Session(wired.id.clone()), "create_session",
+            json!({"name": "Ghost", "prompt": "Work", "tool": "ghost"}));
+        assert!(err && text.contains("Unknown runtime"), "{text}");
+        let (err, made) = call_tool(&app, Bound::Session(wired.id.clone()), "create_session",
+            json!({"name": "Inherited", "prompt": "Work"}));
+        assert!(!err, "{made}");
+        let id = serde_json::from_str::<Value>(&made).unwrap()["id"].as_str().unwrap().to_owned();
+        assert_eq!(app.store.session(&id).unwrap().tool, "other");
     }
 
     #[test]
