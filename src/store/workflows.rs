@@ -458,6 +458,12 @@ pub enum StepKind {
         title: String,
         brief: String,
         done_when: String,
+        /// GitHub Connections slice: when "github", the step's agent
+        /// works through a GitHub connection (a run binding, the
+        /// task's connection, or the agent's unique grant). Templates
+        /// must NOT pin a concrete connection id — only the kind.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        connection_kind: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         permissions: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -491,6 +497,12 @@ pub enum StepKind {
         title: String,
         brief: String,
         done_when: String,
+        /// GitHub Connections slice: when "github", the step needs a
+        /// bound connection at run start (explicit per-role binding,
+        /// or the bound agent's unique grant). Absent means no
+        /// connection. A concrete connection id is never declared here.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        connection_kind: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         permissions: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -750,6 +762,41 @@ impl WorkflowDef {
             })
         }
         contains(&self.steps)
+    }
+
+    /// GitHub Connections slice: does any step declare
+    /// `connection_kind: "github"` (task, mission, loop body, or
+    /// parallel branch)?
+    pub fn needs_github(&self) -> bool {
+        fn contains(steps: &[WorkflowStep]) -> bool {
+            steps.iter().any(|s| match &s.kind {
+                StepKind::Task {
+                    connection_kind: Some(kind),
+                    ..
+                }
+                | StepKind::Mission {
+                    connection_kind: Some(kind),
+                    ..
+                } => kind == "github",
+                StepKind::Parallel { steps } => contains(steps),
+                StepKind::Loop { body_steps, .. } => contains(body_steps),
+                _ => false,
+            })
+        }
+        contains(&self.steps)
+    }
+
+    /// The connection kind a step declares, if any.
+    pub fn step_connection_kind(step: &WorkflowStep) -> Option<&str> {
+        match &step.kind {
+            StepKind::Task {
+                connection_kind, ..
+            }
+            | StepKind::Mission {
+                connection_kind, ..
+            } => connection_kind.as_deref(),
+            _ => None,
+        }
     }
 
     pub(crate) fn needs_configuration(&self) -> bool {
@@ -1200,6 +1247,18 @@ fn validate_against_schema_at(value: &Value, schema: &Value, path: &str) -> Resu
 /// evaluated yet). A `runtime` evaluator decides deterministically, so
 /// it requires a `condition` to evaluate. A `condition` is allowed only
 /// where it is evaluated: `when: conditional`, or a `runtime` evaluator.
+/// GitHub Connections slice: a step's `connection_kind` is "github"
+/// or absent. A concrete connection id is never declared in a
+/// template — the binding picks it at run start.
+fn check_connection_kind(kind: &Option<String>) -> Result<()> {
+    if let Some(kind) = kind {
+        if kind != "github" {
+            return Err(bad("connection_kind must be github or absent"));
+        }
+    }
+    Ok(())
+}
+
 fn check_gate_policy(policy: &GatePolicy, producing_role: Option<&str>) -> Result<()> {
     match policy.when {
         GateWhen::Always => {}
@@ -1516,10 +1575,12 @@ fn normalize_steps(
                 title,
                 brief,
                 done_when,
+                connection_kind,
                 permissions,
                 isolation,
                 stance, extra_addons, model, tool, ..
             } => {
+                check_connection_kind(connection_kind)?;
                 let resolved = Store::agent_in(c, agent).map_err(|e| {
                     if e.status == 404 || e.status == 409 {
                         bad(e.message)
@@ -1552,6 +1613,7 @@ fn normalize_steps(
                 title,
                 brief,
                 done_when,
+                connection_kind,
                 permissions,
                 isolation,
                 model,
@@ -1560,6 +1622,7 @@ fn normalize_steps(
                 constraints,
                 ..
             } => {
+                check_connection_kind(connection_kind)?;
                 // A role is a free-text requirement, not a named agent:
                 // it resolves to an agent at run start (slice 3.10), so
                 // definition time checks only the name itself. The agent

@@ -29,6 +29,10 @@ unicode-normalization = "0.1"
 
 tempfile = "3"
 ureq = { version = "3", default-features = false, features = ["json", "rustls"] }
+# GitHub App JWTs are RS256-signed with ring (already a transitive dep via
+# rustls); no extra JWT crate is pulled in. ring's RsaKeyPair signs PKCS#8
+# and PKCS#1 DER directly.
+ring = "0.17"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

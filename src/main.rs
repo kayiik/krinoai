@@ -3,6 +3,7 @@ mod app;
 mod auth;
 mod clock;
 mod compat;
+mod github;
 mod mcp;
 mod runner;
 mod service;

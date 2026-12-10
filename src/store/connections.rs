@@ -1,0 +1,1474 @@
+//! First-class GitHub Connections (`connections` table).
+//!
+//! A Connection is one GitHub account in one workspace: either a
+//! GitHub App (shared by every agent that is granted it) or an OAuth
+//! account. Per-agent GitHub identity was dropped by design — agents
+//! share the connection's bot identity and attribute their work to
+//! the run/task in the commit or PR body. Only ONE connection per
+//! account per workspace ever exists, even a revoked one, so a
+//! revoked account cannot be silently re-created under a new id.
+//!
+//! Secrets live in `connection_secrets` (same protection as runtime
+//! secrets: plaintext in Krino's local SQLite database, redacted from
+//! every public read). There is no separate vault yet; the UI says so
+//! honestly. The seam is `connection_secret_in` /
+//! `set_connection_secret_in` in this file — a vault plugs in there.
+//! Installation / OAuth access tokens are never stored at all: they
+//! live only in the in-memory cache in `Store::github_tokens`
+//! (55-minute TTL, cleared on revoke).
+use super::*;
+use crate::github;
+
+pub const CONNECTION_KINDS: [&str; 1] = ["github"];
+pub const CONNECTION_AUTH_KINDS: [&str; 2] = ["github_app", "oauth"];
+pub const CONNECTION_SECRET_KINDS: [&str; 4] = [
+    "app_private_key",
+    "oauth_refresh_token",
+    "oauth_client_secret",
+    "webhook_secret",
+];
+
+#[derive(Clone, Debug)]
+pub struct ConnectionRow {
+    pub id: String,
+    pub kind: String,
+    pub auth_kind: String,
+    pub account_login: Option<String>,
+    pub account_id: Option<i64>,
+    pub display_name: String,
+    pub workspace_id: i64,
+    pub app_id: Option<String>,
+    pub installation_id: Option<i64>,
+    pub client_id: Option<String>,
+    pub scopes: Vec<String>,
+    pub repos: Vec<String>,
+    pub status: String,
+    pub last_verified_at: Option<i64>,
+    pub last_error: Option<String>,
+    pub created_by: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+const CONNECTION_COLS: &str = "id,kind,auth_kind,account_login,account_id,display_name,workspace_id,app_id,installation_id,client_id,scopes,repos,status,last_verified_at,last_error,created_by,created_at,updated_at";
+
+fn connection_row(r: &rusqlite::Row) -> rusqlite::Result<ConnectionRow> {
+    Ok(ConnectionRow {
+        id: r.get(0)?,
+        kind: r.get(1)?,
+        auth_kind: r.get(2)?,
+        account_login: r.get(3)?,
+        account_id: r.get(4)?,
+        display_name: r.get(5)?,
+        workspace_id: r.get(6)?,
+        app_id: r.get(7)?,
+        installation_id: r.get(8)?,
+        client_id: r.get(9)?,
+        scopes: serde_json::from_str(&r.get::<_, String>(10)?).unwrap_or_default(),
+        repos: serde_json::from_str(&r.get::<_, String>(11)?).unwrap_or_default(),
+        status: r.get(12)?,
+        last_verified_at: r.get(13)?,
+        last_error: r.get(14)?,
+        created_by: r.get(15)?,
+        created_at: r.get(16)?,
+        updated_at: r.get(17)?,
+    })
+}
+
+/// Public JSON: never contains a secret value, a PEM block, or a
+/// refresh token — only `has_*` flags.
+pub struct SecretFlags {
+    pub has_app_key: bool,
+    pub has_refresh_token: bool,
+    pub has_webhook_secret: bool,
+    pub has_client_secret: bool,
+}
+
+impl ConnectionRow {
+    pub fn to_public_json(&self, secrets: &SecretFlags) -> Value {
+        json!({
+            "id": self.id, "kind": self.kind, "auth_kind": self.auth_kind,
+            "account_login": self.account_login, "account_id": self.account_id,
+            "display_name": self.display_name, "workspace_id": self.workspace_id,
+            "app_id": self.app_id, "installation_id": self.installation_id,
+            "client_id": self.client_id, "scopes": self.scopes, "repos": self.repos,
+            "status": self.status,
+            "last_verified_at": self.last_verified_at.map(rfc3339),
+            "last_error": self.last_error,
+            "has_app_key": secrets.has_app_key,
+            "has_refresh_token": secrets.has_refresh_token,
+            "has_webhook_secret": secrets.has_webhook_secret,
+            "has_client_secret": secrets.has_client_secret,
+            "created_by": self.created_by,
+            "created_at": rfc3339(self.created_at), "updated_at": rfc3339(self.updated_at),
+        })
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct TrustGrantRow {
+    pub id: String,
+    pub workflow_id: String,
+    pub definition_revision: i64,
+    pub workspace_id: i64,
+    pub connection_ids: Vec<String>,
+    pub script_trust: bool,
+    pub granted_by: String,
+    pub granted_at: String,
+    pub expires_at: Option<String>,
+    pub revoked_at: Option<String>,
+}
+
+fn trust_grant_row(r: &rusqlite::Row) -> rusqlite::Result<TrustGrantRow> {
+    let connection_ids: Vec<String> =
+        serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_default();
+    Ok(TrustGrantRow {
+        id: r.get(0)?,
+        workflow_id: r.get(1)?,
+        definition_revision: r.get(2)?,
+        workspace_id: r.get(3)?,
+        connection_ids,
+        script_trust: r.get::<_, i64>(5)? != 0,
+        granted_by: r.get(6)?,
+        granted_at: rfc3339(r.get(7)?),
+        expires_at: r.get::<_, Option<i64>>(8)?.map(rfc3339),
+        revoked_at: r.get::<_, Option<i64>>(9)?.map(rfc3339),
+    })
+}
+
+fn clean_repos(v: Option<&Value>) -> Result<Vec<String>> {
+    let Some(v) = v else { return Ok(vec![]) };
+    if v.is_null() {
+        return Ok(vec![]);
+    }
+    let arr = v
+        .as_array()
+        .ok_or_else(|| bad("repos must be a list of owner/repo strings"))?;
+    let mut out = Vec::new();
+    for item in arr {
+        let s = item
+            .as_str()
+            .ok_or_else(|| bad("repos must be a list of owner/repo strings"))?
+            .trim();
+        if s.is_empty() || s.len() > 200 || s.contains('\0') || s.contains(char::is_whitespace) {
+            return Err(bad("repos entries must be owner/repo without spaces"));
+        }
+        let parts: Vec<&str> = s.split('/').collect();
+        if parts.len() != 2 || parts.iter().any(|p| p.is_empty()) {
+            return Err(bad("repos entries must be owner/repo"));
+        }
+        if !out.iter().any(|x: &String| x.eq_ignore_ascii_case(s)) {
+            out.push(s.to_owned());
+        }
+    }
+    Ok(out)
+}
+
+fn clean_scopes(v: Option<&Value>) -> Vec<String> {
+    v.and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn conn_err(code: &str, status: u16, message: impl Into<String>) -> Error {
+    Error::new(status, code, message)
+}
+
+impl Store {
+    pub(crate) fn connection_in(c: &Connection, id: &str) -> Result<ConnectionRow> {
+        c.query_row(
+            &format!("SELECT {CONNECTION_COLS} FROM connections WHERE id=?1"),
+            [id],
+            connection_row,
+        )
+        .optional()?
+        .ok_or_else(|| conn_err("CONNECTION_NOT_FOUND", 404, format!("No connection {id}")))
+    }
+
+    pub fn connection(&self, id: &str) -> Result<ConnectionRow> {
+        Self::connection_in(&self.db(), id)
+    }
+
+    pub(crate) fn connection_secret_in(
+        c: &Connection,
+        connection_id: &str,
+        secret_kind: &str,
+    ) -> Result<Option<String>> {
+        Ok(c.query_row(
+            "SELECT secret_value FROM connection_secrets WHERE connection_id=?1 AND secret_kind=?2",
+            params![connection_id, secret_kind],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?)
+    }
+
+    pub(crate) fn set_connection_secret_in(
+        c: &Connection,
+        connection_id: &str,
+        secret_kind: &str,
+        secret_value: &str,
+    ) -> Result<()> {
+        if !CONNECTION_SECRET_KINDS.contains(&secret_kind) {
+            return Err(bad(format!("Unknown secret kind {secret_kind}")));
+        }
+        c.execute(
+            "INSERT INTO connection_secrets(connection_id,secret_kind,secret_value) VALUES(?1,?2,?3)
+             ON CONFLICT(connection_id,secret_kind) DO UPDATE SET secret_value=excluded.secret_value",
+            params![connection_id, secret_kind, secret_value],
+        )?;
+        Ok(())
+    }
+
+    fn secret_flags_in(c: &Connection, connection_id: &str) -> Result<SecretFlags> {
+        let mut st = c.prepare(
+            "SELECT secret_kind FROM connection_secrets WHERE connection_id=?1",
+        )?;
+        let kinds = st
+            .query_map([connection_id], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(SecretFlags {
+            has_app_key: kinds.iter().any(|k| k == "app_private_key"),
+            has_refresh_token: kinds.iter().any(|k| k == "oauth_refresh_token"),
+            has_webhook_secret: kinds.iter().any(|k| k == "webhook_secret"),
+            has_client_secret: kinds.iter().any(|k| k == "oauth_client_secret"),
+        })
+    }
+
+    pub fn connection_public_json(&self, id: &str) -> Result<Value> {
+        let row = self.connection(id)?;
+        let flags = Self::secret_flags_in(&self.db(), id)?;
+        Ok(row.to_public_json(&flags))
+    }
+
+    pub fn connections_json(
+        &self,
+        workspace_id: Option<i64>,
+        kind: Option<&str>,
+    ) -> Result<Vec<Value>> {
+        let rows = self.connections(workspace_id, kind)?;
+        let db = self.db();
+        rows.iter()
+            .map(|row| {
+                let flags = Self::secret_flags_in(&db, &row.id)?;
+                Ok(row.to_public_json(&flags))
+            })
+            .collect()
+    }
+
+    pub fn connections(
+        &self,
+        workspace_id: Option<i64>,
+        kind: Option<&str>,
+    ) -> Result<Vec<ConnectionRow>> {
+        let db = self.db();
+        let mut sql = format!("SELECT {CONNECTION_COLS} FROM connections");
+        let mut conds = vec![];
+        if workspace_id.is_some() {
+            conds.push("workspace_id=?");
+        }
+        if kind.is_some() {
+            conds.push("kind=?");
+        }
+        if !conds.is_empty() {
+            sql.push_str(&format!(" WHERE {}", conds.join(" AND ")));
+        }
+        sql.push_str(" ORDER BY account_login COLLATE NOCASE, id");
+        let mut st = db.prepare(&sql)?;
+        let rows = match (workspace_id, kind) {
+            (Some(ws), Some(k)) => st
+                .query_map(params![ws, k], connection_row)?
+                .collect::<std::result::Result<Vec<_>, _>>()?,
+            (Some(ws), None) => st
+                .query_map(params![ws], connection_row)?
+                .collect::<std::result::Result<Vec<_>, _>>()?,
+            (None, Some(k)) => st
+                .query_map(params![k], connection_row)?
+                .collect::<std::result::Result<Vec<_>, _>>()?,
+            (None, None) => st
+                .query_map([], connection_row)?
+                .collect::<std::result::Result<Vec<_>, _>>()?,
+        };
+        Ok(rows)
+    }
+
+    /// The existing connection for an account in a workspace, if any —
+    /// matched by account id first, then by login (case-insensitive).
+    /// Revoked rows still count: a revoked account is not freed.
+    pub(crate) fn existing_connection_for_account_in(
+        c: &Connection,
+        kind: &str,
+        account_id: Option<i64>,
+        account_login: Option<&str>,
+        workspace_id: i64,
+    ) -> Result<Option<ConnectionRow>> {
+        if let Some(account_id) = account_id {
+            let found: Option<ConnectionRow> = c
+                .query_row(
+                    &format!("SELECT {CONNECTION_COLS} FROM connections WHERE kind=?1 AND account_id=?2 AND workspace_id=?3"),
+                    params![kind, account_id, workspace_id],
+                    connection_row,
+                )
+                .optional()?;
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+        if let Some(login) = account_login.filter(|l| !l.trim().is_empty()) {
+            let found: Option<ConnectionRow> = c
+                .query_row(
+                    &format!("SELECT {CONNECTION_COLS} FROM connections WHERE kind=?1 AND account_login=?2 COLLATE NOCASE AND workspace_id=?3"),
+                    params![kind, login.trim(), workspace_id],
+                    connection_row,
+                )
+                .optional()?;
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Create a connection. GitHub App rows carry `app_id`,
+    /// `installation_id` and a one-time `private_key` body field (stored
+    /// in `connection_secrets`, never echoed). OAuth rows start pending:
+    /// no account yet — the callback fills `account_login` /
+    /// `account_id` and stores the refresh token. A second create for
+    /// the same account (either auth kind) is 409 CONNECTION_EXISTS
+    /// naming the existing id, revoked rows included.
+    pub fn create_connection(&self, body: &Value, actor: &str) -> Result<ConnectionRow> {
+        let row = self.tx(|c| Self::create_connection_in(c, body, actor))?;
+        self.notify();
+        Ok(row)
+    }
+
+    pub(crate) fn create_connection_in(
+        c: &Connection,
+        body: &Value,
+        actor: &str,
+    ) -> Result<ConnectionRow> {
+        let kind = body
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("github");
+        if kind != "github" {
+            return Err(bad("kind must be github (the only connection kind in this slice)"));
+        }
+        let auth_kind = req_str(body, "auth_kind")?;
+        if !CONNECTION_AUTH_KINDS.contains(&auth_kind) {
+            return Err(bad("auth_kind must be github_app or oauth"));
+        }
+        let workspace_id = match body.get("workspace_id").and_then(Value::as_i64) {
+            Some(id) => {
+                let _: String = c
+                    .query_row("SELECT path FROM workspaces WHERE id=?1", [id], |r| r.get(0))
+                    .optional()?
+                    .ok_or_else(|| not_found(format!("No workspace {id}")))?;
+                id
+            }
+            None => {
+                let workspace = req_str(body, "workspace")?;
+                Self::workspace_id_in(c, workspace)?
+            }
+        };
+        let account_login = body
+            .get("account_login")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let account_id = body.get("account_id").and_then(Value::as_i64);
+        if let Some(existing) = Self::existing_connection_for_account_in(
+            c,
+            kind,
+            account_id,
+            account_login.as_deref(),
+            workspace_id,
+        )? {
+            return Err(conn_err(
+                "CONNECTION_EXISTS",
+                409,
+                format!(
+                    "Account {} already has a connection in this workspace: {}",
+                    existing.account_login.as_deref().unwrap_or("?"),
+                    existing.id
+                ),
+            ));
+        }
+        let display_name = match body.get("display_name").and_then(Value::as_str) {
+            Some(s) if !s.trim().is_empty() => s.trim().to_owned(),
+            _ => account_login.clone().unwrap_or_else(|| "GitHub".to_owned()),
+        };
+        if display_name.chars().count() > 120 || display_name.chars().any(char::is_control) {
+            return Err(bad("display_name must be 1-120 printable characters"));
+        }
+        let repos = clean_repos(body.get("repos"))?;
+        let scopes = match auth_kind {
+            "oauth" => {
+                let mut scopes = clean_scopes(body.get("scopes"));
+                if scopes.is_empty() {
+                    scopes = vec!["repo".into(), "read:user".into()];
+                }
+                for s in &scopes {
+                    if s.starts_with("admin:") || s == "delete_repo" {
+                        return Err(bad(
+                            "OAuth scopes never include admin:* or delete_repo",
+                        ));
+                    }
+                }
+                scopes
+            }
+            _ => clean_scopes(body.get("scopes")),
+        };
+        let now = now_ms();
+        let id = format!("conn_{}", random_alnum(12));
+        let (app_id, installation_id, client_id) = match auth_kind {
+            "github_app" => {
+                let app_id = req_str(body, "app_id")?;
+                if app_id.trim().is_empty() || app_id.len() > 32 || !app_id.chars().all(|c| c.is_ascii_digit()) {
+                    return Err(bad("app_id must be the GitHub App's numeric id"));
+                }
+                let installation_id = body
+                    .get("installation_id")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| bad("installation_id is required for a GitHub App connection"))?;
+                (Some(app_id.to_owned()), Some(installation_id), None)
+            }
+            "oauth" => {
+                let client_id = body
+                    .get("client_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                (None, None, client_id)
+            }
+            _ => unreachable!(),
+        };
+        c.execute(
+            &format!("INSERT INTO connections({CONNECTION_COLS})
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'active',NULL,NULL,?13,?14,?14)"),
+            params![
+                id, kind, auth_kind, account_login, account_id, display_name, workspace_id,
+                app_id, installation_id, client_id,
+                serde_json::to_string(&scopes)?, serde_json::to_string(&repos)?,
+                actor, now
+            ],
+        )?;
+        if auth_kind == "github_app" {
+            let private_key = body
+                .get("private_key")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| bad("private_key is required for a GitHub App connection"))?;
+            Self::set_connection_secret_in(c, &id, "app_private_key", private_key.trim())?;
+        }
+        if let Some(secret) = body
+            .get("webhook_secret")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            Self::set_connection_secret_in(c, &id, "webhook_secret", secret.trim())?;
+        }
+        Self::audit_in(
+            c,
+            actor,
+            "connection.create",
+            &id,
+            &json!({"kind":kind,"auth_kind":auth_kind,"account_login":account_login,"workspace_id":workspace_id}).to_string(),
+        )?;
+        Self::connection_in(c, &id)
+    }
+
+    /// Complete a pending OAuth connection after the callback verified
+    /// the account via GET /user. Only the refresh token is stored.
+    pub(crate) fn complete_oauth_connection_in(
+        c: &Connection,
+        id: &str,
+        account_login: &str,
+        account_id: i64,
+        refresh_token: &str,
+        client_secret: Option<&str>,
+        actor: &str,
+    ) -> Result<ConnectionRow> {
+        let row = Self::connection_in(c, id)?;
+        if row.auth_kind != "oauth" {
+            return Err(bad("Only an OAuth connection completes through the OAuth callback"));
+        }
+        if row.status == "revoked" {
+            return Err(conn_err(
+                "CONNECTION_REVOKED",
+                409,
+                format!("Connection {id} was revoked"),
+            ));
+        }
+        // The callback may be completing an account that already has a
+        // (revoked or live) connection: still 409, never a second row.
+        if let Some(existing) = Self::existing_connection_for_account_in(
+            c,
+            &row.kind,
+            Some(account_id),
+            Some(account_login),
+            row.workspace_id,
+        )? {
+            if existing.id != id {
+                return Err(conn_err(
+                    "CONNECTION_EXISTS",
+                    409,
+                    format!(
+                        "Account {account_login} already has a connection in this workspace: {}",
+                        existing.id
+                    ),
+                ));
+            }
+        }
+        let now = now_ms();
+        c.execute(
+            "UPDATE connections SET account_login=?2, account_id=?3, status='active', last_verified_at=?4, last_error=NULL, updated_at=?4 WHERE id=?1",
+            params![id, account_login, account_id, now],
+        )?;
+        Self::set_connection_secret_in(c, id, "oauth_refresh_token", refresh_token)?;
+        if let Some(secret) = client_secret.filter(|s| !s.is_empty()) {
+            Self::set_connection_secret_in(c, id, "oauth_client_secret", secret)?;
+        }
+        Self::audit_in(
+            c,
+            actor,
+            "connection.create",
+            id,
+            &json!({"kind":row.kind,"auth_kind":"oauth","account_login":account_login,"workspace_id":row.workspace_id}).to_string(),
+        )?;
+        Self::connection_in(c, id)
+    }
+
+    /// Edit display name / repos. Repos may only narrow without
+    /// re-approval; widening needs `confirm_widen: true` and is
+    /// audited. Secrets are never accepted here.
+    pub fn update_connection(&self, id: &str, body: &Value, actor: &str) -> Result<ConnectionRow> {
+        if body.get("private_key").is_some()
+            || body.get("refresh_token").is_some()
+            || body.get("webhook_secret").is_some()
+            || body.get("secret").is_some()
+        {
+            return Err(bad(
+                "Secrets are never accepted on update; use rotate-secret",
+            ));
+        }
+        let row = self.tx(|c| {
+            let existing = Self::connection_in(c, id)?;
+            if existing.status == "revoked" {
+                return Err(conn_err(
+                    "CONNECTION_REVOKED",
+                    409,
+                    format!("Connection {id} was revoked"),
+                ));
+            }
+            let display_name = match body.get("display_name").and_then(Value::as_str) {
+                Some(s) if !s.trim().is_empty() => {
+                    if s.trim().chars().count() > 120 || s.chars().any(char::is_control) {
+                        return Err(bad("display_name must be 1-120 printable characters"));
+                    }
+                    s.trim().to_owned()
+                }
+                _ => existing.display_name.clone(),
+            };
+            let repos = match body.get("repos") {
+                Some(_) => {
+                    let next = clean_repos(body.get("repos"))?;
+                    let widening = next
+                        .iter()
+                        .any(|r| !existing.repos.iter().any(|o| o.eq_ignore_ascii_case(r)));
+                    if widening && body.get("confirm_widen").and_then(Value::as_bool) != Some(true) {
+                        return Err(conn_err(
+                            "CONNECTION_SCOPE_DENIED",
+                            409,
+                            "Widening the repo list needs confirm_widen: true (re-approval)",
+                        ));
+                    }
+                    if widening {
+                        Self::audit_in(
+                            c,
+                            actor,
+                            "connection.repos_widened",
+                            id,
+                            &json!({"from":existing.repos,"to":next}).to_string(),
+                        )?;
+                    }
+                    next
+                }
+                None => existing.repos.clone(),
+            };
+            c.execute(
+                "UPDATE connections SET display_name=?2, repos=?3, updated_at=?4 WHERE id=?1",
+                params![id, display_name, serde_json::to_string(&repos)?, now_ms()],
+            )?;
+            Self::audit_in(
+                c,
+                actor,
+                "connection.update",
+                id,
+                &json!({"display_name":display_name,"repos":repos}).to_string(),
+            )?;
+            Self::connection_in(c, id)
+        })?;
+        self.notify();
+        Ok(row)
+    }
+
+    /// Delete = revoke: status flips, secrets and grants are deleted
+    /// in the same transaction, the row stays for audit, the id is
+    /// never reused, and the account stays claimed (still 409).
+    pub fn revoke_connection(&self, id: &str, actor: &str) -> Result<ConnectionRow> {
+        let row = self.tx(|c| {
+            let existing = Self::connection_in(c, id)?;
+            if existing.status != "revoked" {
+                c.execute(
+                    "UPDATE connections SET status='revoked', updated_at=?2 WHERE id=?1",
+                    params![id, now_ms()],
+                )?;
+                c.execute("DELETE FROM connection_secrets WHERE connection_id=?1", [id])?;
+                c.execute("DELETE FROM agent_connections WHERE connection_id=?1", [id])?;
+                Self::audit_in(c, actor, "connection.revoke", id, &existing.display_name)?;
+            }
+            Self::connection_in(c, id)
+        })?;
+        self.clear_github_token(&id);
+        self.notify();
+        Ok(row)
+    }
+
+    /// Rotate / set one secret (private key, refresh token, webhook
+    /// secret, OAuth client secret). Clears the cached access token.
+    pub fn rotate_connection_secret(
+        &self,
+        id: &str,
+        secret_kind: &str,
+        secret_value: &str,
+        actor: &str,
+    ) -> Result<()> {
+        if secret_value.trim().is_empty() || secret_value.len() > 16_384 {
+            return Err(bad("secret must be 1..=16384 characters"));
+        }
+        self.tx(|c| {
+            let row = Self::connection_in(c, id)?;
+            if row.status == "revoked" {
+                return Err(conn_err(
+                    "CONNECTION_REVOKED",
+                    409,
+                    format!("Connection {id} was revoked"),
+                ));
+            }
+            Self::set_connection_secret_in(c, id, secret_kind, secret_value.trim())?;
+            Self::audit_in(c, actor, "connection.rotate_secret", id, secret_kind)?;
+            Ok(())
+        })?;
+        self.clear_github_token(id);
+        self.notify();
+        Ok(())
+    }
+
+    /// Record a verification outcome: success stamps
+    /// `last_verified_at` (and clears the error); failure keeps the
+    /// status active and records `last_error`.
+    pub fn set_connection_verified(&self, id: &str, error: Option<&str>) -> Result<ConnectionRow> {
+        let row = self.tx(|c| {
+            if let Some(error) = error {
+                c.execute(
+                    "UPDATE connections SET last_error=?2, updated_at=?3 WHERE id=?1",
+                    params![id, error, now_ms()],
+                )?;
+            } else {
+                c.execute(
+                    "UPDATE connections SET last_verified_at=?2, last_error=NULL, updated_at=?2 WHERE id=?1",
+                    params![id, now_ms()],
+                )?;
+            }
+            Self::connection_in(c, id)
+        })?;
+        self.notify();
+        Ok(row)
+    }
+
+    // ---- agent grants -------------------------------------------------
+
+    /// Grant an agent use of a connection (same workspace only).
+    pub fn grant_agent_connection(
+        &self,
+        agent_id: &str,
+        connection_id: &str,
+        actor: &str,
+    ) -> Result<()> {
+        self.tx(|c| {
+            let agent = Store::agent_in(c, agent_id)?;
+            let conn = Self::connection_in(c, connection_id)?;
+            if conn.status == "revoked" {
+                return Err(conn_err(
+                    "CONNECTION_REVOKED",
+                    409,
+                    format!("Connection {connection_id} was revoked"),
+                ));
+            }
+            let agent_ws = agent.workspace_id.ok_or_else(|| {
+                bad("Agent has no workspace; grant the connection after the agent has one")
+            })?;
+            if agent_ws != conn.workspace_id {
+                return Err(bad(
+                    "Connection and agent are in different workspaces",
+                ));
+            }
+            c.execute(
+                "INSERT OR IGNORE INTO agent_connections(agent_id,connection_id,workspace_id,granted_by,granted_at)
+                 VALUES(?1,?2,?3,?4,?5)",
+                params![agent_id, connection_id, conn.workspace_id, actor, now_ms()],
+            )?;
+            Self::audit_in(
+                c,
+                actor,
+                "connection.grant",
+                connection_id,
+                &json!({"agent_id":agent_id}).to_string(),
+            )?;
+            Ok(())
+        })?;
+        self.notify();
+        Ok(())
+    }
+
+    pub fn ungrant_agent_connection(
+        &self,
+        agent_id: &str,
+        connection_id: &str,
+        actor: &str,
+    ) -> Result<()> {
+        self.tx(|c| {
+            c.execute(
+                "DELETE FROM agent_connections WHERE agent_id=?1 AND connection_id=?2",
+                params![agent_id, connection_id],
+            )?;
+            Self::audit_in(
+                c,
+                actor,
+                "connection.ungrant",
+                connection_id,
+                &json!({"agent_id":agent_id}).to_string(),
+            )?;
+            Ok(())
+        })?;
+        self.notify();
+        Ok(())
+    }
+
+    pub fn agent_connections(&self, agent_id: &str) -> Result<Vec<ConnectionRow>> {
+        let db = self.db();
+        let mut st = db.prepare(&format!(
+            "SELECT {CONNECTION_COLS} FROM connections c JOIN agent_connections ac ON ac.connection_id=c.id
+             WHERE ac.agent_id=?1 ORDER BY c.account_login COLLATE NOCASE"
+        ))?;
+        let rows = st
+            .query_map([agent_id], connection_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn connection_agent_ids(&self, connection_id: &str) -> Result<Vec<String>> {
+        let db = self.db();
+        let mut st = db.prepare(
+            "SELECT agent_id FROM agent_connections WHERE connection_id=?1 ORDER BY agent_id",
+        )?;
+        let rows = st
+            .query_map([connection_id], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// The active connections an agent is granted in a workspace.
+    pub(crate) fn granted_connections_in(
+        c: &Connection,
+        agent_id: &str,
+        workspace_id: i64,
+    ) -> Result<Vec<ConnectionRow>> {
+        let mut st = c.prepare(&format!(
+            "SELECT {CONNECTION_COLS} FROM connections c JOIN agent_connections ac ON ac.connection_id=c.id
+             WHERE ac.agent_id=?1 AND c.workspace_id=?2 AND c.status='active' ORDER BY c.id"
+        ))?;
+        let rows = st
+            .query_map(params![agent_id, workspace_id], connection_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Validate a connection for one agent: it exists, is active, is
+    /// in the agent's workspace, and the agent is granted it.
+    pub(crate) fn validate_connection_for_agent_in(
+        c: &Connection,
+        connection_id: &str,
+        agent_id: &str,
+        workspace_id: i64,
+    ) -> Result<ConnectionRow> {
+        let conn = Self::connection_in(c, connection_id)?;
+        if conn.status == "revoked" {
+            return Err(conn_err(
+                "CONNECTION_REVOKED",
+                409,
+                format!("Connection {connection_id} was revoked"),
+            ));
+        }
+        if conn.status != "active" {
+            return Err(conn_err(
+                "CONNECTION_NOT_GRANTED",
+                409,
+                format!("Connection {connection_id} is {}", conn.status),
+            ));
+        }
+        if conn.workspace_id != workspace_id {
+            return Err(bad("Connection is in a different workspace"));
+        }
+        let granted: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_connections WHERE agent_id=?1 AND connection_id=?2)",
+            params![agent_id, connection_id],
+            |r| r.get(0),
+        )?;
+        if !granted {
+            return Err(conn_err(
+                "CONNECTION_NOT_GRANTED",
+                409,
+                format!("Agent {agent_id} is not granted connection {connection_id}"),
+            ));
+        }
+        Ok(conn)
+    }
+
+    /// Resolve the connection a role's agent uses: an explicit id is
+    /// validated; otherwise the agent's grants decide — exactly one
+    /// grant wins, several are ambiguous (None: the step blocks with
+    /// CONNECTION_MISSING so the operator picks), zero is None.
+    pub(crate) fn resolve_connection_for_agent_in(
+        c: &Connection,
+        agent_id: &str,
+        workspace_id: i64,
+        explicit: Option<&str>,
+    ) -> Result<Option<String>> {
+        if let Some(id) = explicit.filter(|s| !s.trim().is_empty()) {
+            let conn = Self::validate_connection_for_agent_in(c, id, agent_id, workspace_id)?;
+            return Ok(Some(conn.id));
+        }
+        let granted = Self::granted_connections_in(c, agent_id, workspace_id)?;
+        match granted.as_slice() {
+            [] => Ok(None),
+            [one] => Ok(Some(one.id.clone())),
+            _ => Ok(None),
+        }
+    }
+
+    /// Validate a list of connection ids for a run/schedule/trigger:
+    /// each exists, is active, and is in this workspace. Returns the
+    /// ids as given. (Grant-to-agent is checked per role at bind time.)
+    pub(crate) fn validate_connection_ids_in(
+        c: &Connection,
+        ids: &[String],
+        workspace_id: i64,
+    ) -> Result<()> {
+        for id in ids {
+            let conn = Self::connection_in(c, id)?;
+            if conn.status == "revoked" {
+                return Err(conn_err(
+                    "CONNECTION_REVOKED",
+                    409,
+                    format!("Connection {id} was revoked"),
+                ));
+            }
+            if conn.status != "active" {
+                return Err(conn_err(
+                    "CONNECTION_NOT_GRANTED",
+                    409,
+                    format!("Connection {id} is {}", conn.status),
+                ));
+            }
+            if conn.workspace_id != workspace_id {
+                return Err(bad(format!("Connection {id} is in a different workspace")));
+            }
+        }
+        Ok(())
+    }
+
+    /// Is `repo` (owner/repo) inside the connection's repo list? An
+    /// empty list means "no repo restriction declared" — the list is
+    /// a scope the operator narrows, not a default-allow.
+    pub fn connection_allows_repo(conn: &ConnectionRow, repo: &str) -> bool {
+        conn.repos
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(repo.trim()))
+    }
+
+    // ---- trust grants -------------------------------------------------
+
+    /// Record (or replace) the live trust grant for one
+    /// (workflow, revision, workspace): the exact definition revision
+    /// a schedule/trigger may start, and the connections that run may
+    /// bind. Editing the workflow (new revision) voids it — the
+    /// unique live index is per revision.
+    pub fn create_trust_grant(
+        &self,
+        workflow_id: &str,
+        definition_revision: i64,
+        workspace_id: i64,
+        connection_ids: &[String],
+        script_trust: bool,
+        actor: &str,
+    ) -> Result<TrustGrantRow> {
+        let row = self.tx(|c| {
+            let workflow = Self::workflow_in(c, workflow_id)?;
+            if workflow.revision != definition_revision {
+                return Err(bad(format!(
+                    "Trust grants are per revision: workflow is at revision {}, not {definition_revision}",
+                    workflow.revision
+                )));
+            }
+            Self::validate_connection_ids_in(c, connection_ids, workspace_id)?;
+            let now = now_ms();
+            let id = format!("tg_{}", random_alnum(12));
+            c.execute(
+                "INSERT INTO workflow_trust_grants(id,workflow_id,definition_revision,workspace_id,connection_ids,script_trust,granted_by,granted_at,expires_at,revoked_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,NULL,NULL)
+                 ON CONFLICT(workflow_id,definition_revision,workspace_id) WHERE revoked_at IS NULL
+                 DO UPDATE SET connection_ids=excluded.connection_ids, script_trust=excluded.script_trust,
+                   granted_by=excluded.granted_by, granted_at=excluded.granted_at, id=excluded.id",
+                params![id, workflow_id, definition_revision, workspace_id,
+                    serde_json::to_string(connection_ids)?, script_trust as i64, actor, now],
+            )?;
+            Self::audit_in(
+                c,
+                actor,
+                "workflow.trust_grant",
+                workflow_id,
+                &json!({"revision":definition_revision,"workspace_id":workspace_id,"connection_ids":connection_ids,"script_trust":script_trust}).to_string(),
+            )?;
+            Self::live_trust_grant_in(c, workflow_id, definition_revision, workspace_id)?
+                .ok_or_else(|| internal("Trust grant was not recorded"))
+        })?;
+        self.notify();
+        Ok(row)
+    }
+
+    pub(crate) fn live_trust_grant_in(
+        c: &Connection,
+        workflow_id: &str,
+        definition_revision: i64,
+        workspace_id: i64,
+    ) -> Result<Option<TrustGrantRow>> {
+        Ok(c.query_row(
+            "SELECT id,workflow_id,definition_revision,workspace_id,connection_ids,script_trust,granted_by,granted_at,expires_at,revoked_at
+             FROM workflow_trust_grants
+             WHERE workflow_id=?1 AND definition_revision=?2 AND workspace_id=?3 AND revoked_at IS NULL
+               AND (expires_at IS NULL OR expires_at>?4)",
+            params![workflow_id, definition_revision, workspace_id, now_ms()],
+            trust_grant_row,
+        )
+        .optional()?)
+    }
+
+    pub fn live_trust_grant(
+        &self,
+        workflow_id: &str,
+        definition_revision: i64,
+        workspace_id: i64,
+    ) -> Result<Option<TrustGrantRow>> {
+        Self::live_trust_grant_in(&self.db(), workflow_id, definition_revision, workspace_id)
+    }
+
+    pub fn revoke_trust_grant(
+        &self,
+        workflow_id: &str,
+        definition_revision: i64,
+        workspace_id: i64,
+        actor: &str,
+    ) -> Result<()> {
+        self.tx(|c| {
+            c.execute(
+                "UPDATE workflow_trust_grants SET revoked_at=?4 WHERE workflow_id=?1 AND definition_revision=?2 AND workspace_id=?3 AND revoked_at IS NULL",
+                params![workflow_id, definition_revision, workspace_id, now_ms()],
+            )?;
+            Self::audit_in(
+                c,
+                actor,
+                "workflow.trust_grant_revoked",
+                workflow_id,
+                &json!({"revision":definition_revision,"workspace_id":workspace_id}).to_string(),
+            )?;
+            Ok(())
+        })?;
+        self.notify();
+        Ok(())
+    }
+
+    // ---- in-memory access tokens --------------------------------------
+
+    /// Clear the cached access token for a connection (revoke, rotate,
+    /// OAuth invalidation).
+    pub fn clear_github_token(&self, connection_id: &str) {
+        self.github_tokens
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(connection_id);
+    }
+
+    /// The access token for a connection, minted on demand and cached
+    /// in memory for 55 minutes. Never persisted, never returned by
+    /// any API. A GitHub App mints an installation token from its JWT;
+    /// OAuth refreshes its stored refresh token (and stores a rotated
+    /// refresh token when GitHub returns one). On `invalid_grant` the
+    /// OAuth connection is revoked, audited, and the operator is
+    /// notified — the token is dead, not retryable.
+    pub fn github_token(&self, connection_id: &str) -> Result<String> {
+        {
+            let cache = self.github_tokens.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((token, expires_at)) = cache.get(connection_id) {
+                if *expires_at > now_ms() + 60_000 {
+                    return Ok(token.clone());
+                }
+            }
+        }
+        let (auth_kind, app_id, installation_id, client_id, workspace_id) = {
+            let db = self.db();
+            let row = Self::connection_in(&db, connection_id)?;
+            if row.status == "revoked" {
+                return Err(conn_err(
+                    "CONNECTION_REVOKED",
+                    409,
+                    format!("Connection {connection_id} was revoked"),
+                ));
+            }
+            if row.status != "active" {
+                return Err(conn_err(
+                    "CONNECTION_NOT_GRANTED",
+                    409,
+                    format!("Connection {connection_id} is {}", row.status),
+                ));
+            }
+            (
+                row.auth_kind,
+                row.app_id,
+                row.installation_id,
+                row.client_id,
+                row.workspace_id,
+            )
+        };
+        let minted: Result<(String, i64, Option<String>)> = (|| {
+            let db = self.db();
+            match auth_kind.as_str() {
+                "github_app" => {
+                    let app_id = app_id.ok_or_else(|| bad("GitHub App connection has no app_id"))?;
+                    let installation_id = installation_id
+                        .ok_or_else(|| bad("GitHub App connection has no installation_id"))?;
+                    let key = Self::connection_secret_in(&db, connection_id, "app_private_key")?
+                        .ok_or_else(|| bad("GitHub App connection has no private key"))?;
+                    let (token, expires) =
+                        github::mint_installation_token(&app_id, &key, installation_id)?;
+                    Ok((token, expires, None))
+                }
+                "oauth" => {
+                    let client_id = client_id
+                        .ok_or_else(|| bad("OAuth connection has no client_id"))?;
+                    let client_secret =
+                        Self::connection_secret_in(&db, connection_id, "oauth_client_secret")?;
+                    let refresh = Self::connection_secret_in(
+                        &db,
+                        connection_id,
+                        "oauth_refresh_token",
+                    )?
+                    .ok_or_else(|| bad("OAuth connection has no refresh token"))?;
+                    let (token, new_refresh, expires) =
+                        github::refresh_oauth_token(&client_id, client_secret.as_deref(), &refresh)?;
+                    Ok((token, expires, new_refresh))
+                }
+                other => Err(bad(format!("Unknown auth kind {other}"))),
+            }
+        })();
+        let (token, expires, new_refresh) = match minted {
+            Ok(v) => v,
+            Err(e) if e.code == "CONNECTION_REVOKED" && auth_kind == "oauth" => {
+                // The refresh token is dead: revoke, audit, notify.
+                let _ = self.tx(|c| {
+                    c.execute(
+                        "UPDATE connections SET status='revoked', last_error='OAuth refresh token rejected (invalid_grant)', updated_at=?2 WHERE id=?1",
+                        params![connection_id, now_ms()],
+                    )?;
+                    c.execute("DELETE FROM connection_secrets WHERE connection_id=?1", [connection_id])?;
+                    c.execute("DELETE FROM agent_connections WHERE connection_id=?1", [connection_id])?;
+                    Self::audit_in(c, "system", "connection.revoke", connection_id, "OAuth refresh token rejected (invalid_grant)")?;
+                    Self::post_system_channel_in(c, workspace_id, "GitHub connection revoked", &format!("Connection {connection_id} was revoked: GitHub rejected its OAuth refresh token."), now_ms())?;
+                    Ok(())
+                });
+                self.clear_github_token(connection_id);
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
+        if let Some(refresh) = new_refresh {
+            let db = self.db();
+            let _ = Self::set_connection_secret_in(&db, connection_id, "oauth_refresh_token", &refresh);
+        }
+        self.github_tokens
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(connection_id.to_owned(), (token.clone(), expires));
+        Ok(token)
+    }
+
+    /// Verify a connection end to end (mint + one API read) and record
+    /// the outcome. A failure sets `last_error` and leaves the status
+    /// active — verification never revokes on its own, except the
+    /// OAuth `invalid_grant` path inside `github_token`.
+    pub fn test_connection(&self, id: &str) -> Result<ConnectionRow> {
+        let verified = (|| -> Result<()> {
+            let token = self.github_token(id)?;
+            let row = self.connection(id)?;
+            let probe = if row.auth_kind == "github_app" {
+                "/app"
+            } else {
+                "/user"
+            };
+            github::api_get(&token, probe)?;
+            Ok(())
+        })();
+        match verified {
+            Ok(()) => self.set_connection_verified(id, None),
+            Err(e) => {
+                let msg = e.message.clone();
+                let _ = self.set_connection_verified(id, Some(&msg));
+                Err(e)
+            }
+        }
+    }
+
+    // ---- OAuth state nonces -------------------------------------------
+
+    /// Store a single-use OAuth state nonce (10-minute expiry).
+    /// The value is the JSON the callback needs (workspace, client,
+    /// scopes, pending connection id).
+    pub fn store_oauth_state(&self, nonce: &str, value: &Value) -> Result<()> {
+        let db = self.db();
+        db.execute(
+            "INSERT INTO meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![
+                format!("oauth_state:{nonce}"),
+                json!({"value":value,"expires_at":now_ms()+600_000}).to_string()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Take (consume) a stored OAuth state nonce; None when unknown
+    /// or expired.
+    pub fn take_oauth_state(&self, nonce: &str) -> Result<Option<Value>> {
+        let db = self.db();
+        let raw: Option<String> = db
+            .query_row(
+                "SELECT value FROM meta WHERE key=?1",
+                [format!("oauth_state:{nonce}")],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(raw) = raw else { return Ok(None) };
+        db.execute(
+            "DELETE FROM meta WHERE key=?1",
+            [format!("oauth_state:{nonce}")],
+        )?;
+        let parsed: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        let expired = parsed
+            .get("expires_at")
+            .and_then(Value::as_i64)
+            .is_some_and(|exp| exp <= now_ms());
+        if expired {
+            return Ok(None);
+        }
+        Ok(parsed.get("value").cloned())
+    }
+}
+
+/// Parse a `connection_ids` JSON body field into a clean id list.
+pub fn parse_connection_ids(v: Option<&Value>) -> Result<Vec<String>> {
+    let Some(v) = v else { return Ok(vec![]) };
+    if v.is_null() {
+        return Ok(vec![]);
+    }
+    let arr = v
+        .as_array()
+        .ok_or_else(|| bad("connection_ids must be a list of connection ids"))?;
+    let mut out = Vec::new();
+    for item in arr {
+        let s = item
+            .as_str()
+            .ok_or_else(|| bad("connection_ids must be a list of connection ids"))?
+            .trim();
+        if s.is_empty() || s.len() > 64 || s.contains('\0') {
+            return Err(bad("connection_ids entries must be non-empty ids"));
+        }
+        if !out.contains(&s.to_owned()) {
+            out.push(s.to_owned());
+        }
+    }
+    Ok(out)
+}
+
+/// Parse per-role connection bindings from a run-start body:
+/// `[{"role": "...", "connection_id": "..."}]`.
+pub fn parse_role_bindings(v: Option<&Value>) -> Result<Vec<(String, Option<String>)>> {
+    let Some(v) = v else { return Ok(vec![]) };
+    if v.is_null() {
+        return Ok(vec![]);
+    }
+    let arr = v
+        .as_array()
+        .ok_or_else(|| bad("bindings must be a list of {role, agent_id?, connection_id?}"))?;
+    let mut out = Vec::new();
+    for item in arr {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| bad("bindings entries must be objects"))?;
+        let role = obj
+            .get("role")
+            .and_then(Value::as_str)
+            .ok_or_else(|| bad("bindings entries need a role"))?
+            .trim()
+            .to_owned();
+        if role.is_empty() {
+            return Err(bad("bindings entries need a non-empty role"));
+        }
+        let connection_id = obj
+            .get("connection_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        out.push((role, connection_id));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn workspace(s: &Db, dir: &tempfile::TempDir) -> i64 {
+        Store::workspace_id_in(&s.db(), &dir.path().to_string_lossy()).unwrap()
+    }
+
+    fn app_body(ws: i64) -> Value {
+        json!({
+            "kind": "github", "auth_kind": "github_app",
+            "workspace_id": ws, "account_login": "octo-org", "account_id": 42,
+            "app_id": "12345", "installation_id": 678,
+            "private_key": "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----",
+            "repos": ["octo-org/repo-a"]
+        })
+    }
+
+    #[test]
+    fn per_account_uniqueness_survives_revocation_and_case() {
+        let (s, d) = test_store();
+        let ws = workspace(&s, &d);
+        let row = s.create_connection(&app_body(ws), "operator").unwrap();
+        assert_eq!(row.id.len(), 17); // conn_ + 12
+        assert_eq!(row.status, "active");
+        // Same account, other auth kind: still 409 with the existing id.
+        let mut oauth = app_body(ws);
+        oauth["auth_kind"] = json!("oauth");
+        oauth.as_object_mut().unwrap().remove("app_id");
+        oauth.as_object_mut().unwrap().remove("installation_id");
+        oauth.as_object_mut().unwrap().remove("private_key");
+        oauth["client_id"] = json!("cid");
+        let err = s.create_connection(&oauth, "operator").unwrap_err();
+        assert_eq!(err.code, "CONNECTION_EXISTS");
+        assert!(err.message.contains(&row.id));
+        // Case-only login rename still conflicts.
+        let mut renamed = app_body(ws);
+        renamed["account_login"] = json!("Octo-Org");
+        renamed.as_object_mut().unwrap().remove("account_id");
+        assert_eq!(
+            s.create_connection(&renamed, "operator").unwrap_err().code,
+            "CONNECTION_EXISTS"
+        );
+        // Revocation does NOT free the account.
+        s.revoke_connection(&row.id, "operator").unwrap();
+        assert_eq!(
+            s.create_connection(&app_body(ws), "operator").unwrap_err().code,
+            "CONNECTION_EXISTS"
+        );
+        // Same account in another workspace is fine.
+        let mut other_ws = app_body(ws + 100);
+        other_ws["workspace_id"] = json!(ws + 100);
+        s.db()
+            .execute(
+                "INSERT INTO workspaces(id,path,name,created_at) VALUES(?1,?2,'other',?3)",
+                params![ws + 100, "/tmp/other-ws", now_ms()],
+            )
+            .unwrap();
+        let _ = other_ws;
+        let ok = s
+            .create_connection(
+                &json!({"kind":"github","auth_kind":"github_app","workspace_id":ws+100,
+                    "account_login":"octo-org","account_id":42,"app_id":"12345","installation_id":678,
+                    "private_key":"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----"}),
+                "operator",
+            )
+            .unwrap();
+        assert_eq!(ok.account_login.as_deref(), Some("octo-org"));
+
+        // Revoke deleted the secrets and kept the row for audit.
+        let revoked = s.connection(&row.id).unwrap();
+        assert_eq!(revoked.status, "revoked");
+        assert!(Store::connection_secret_in(&s.db(), &row.id, "app_private_key")
+            .unwrap()
+            .is_none());
+        assert!(s.verify_audit().unwrap().is_ok());
+    }
+
+    #[test]
+    fn public_json_never_contains_secrets() {
+        let (s, d) = test_store();
+        let ws = workspace(&s, &d);
+        let row = s.create_connection(&app_body(ws), "operator").unwrap();
+        let pub_json = s.connection_public_json(&row.id).unwrap();
+        assert_eq!(pub_json["has_app_key"], true);
+        assert_eq!(pub_json["has_refresh_token"], false);
+        let rendered = pub_json.to_string();
+        assert!(!rendered.contains("AAAA"));
+        assert!(!rendered.contains("PRIVATE KEY"));
+        assert!(!rendered.contains("secret_value"));
+        // Bad key: verification records last_error, status stays active.
+        let tested = s.test_connection(&row.id);
+        assert!(tested.is_err());
+        let after = s.connection(&row.id).unwrap();
+        assert_eq!(after.status, "active");
+        assert!(after.last_error.is_some());
+    }
+
+    #[test]
+    fn repos_narrow_without_approval_widen_needs_confirm() {
+        let (s, d) = test_store();
+        let ws = workspace(&s, &d);
+        let row = s.create_connection(&app_body(ws), "operator").unwrap();
+        let narrowed = s
+            .update_connection(&row.id, &json!({"repos": []}), "operator")
+            .unwrap();
+        assert!(narrowed.repos.is_empty());
+        let err = s
+            .update_connection(&row.id, &json!({"repos": ["octo-org/repo-b"]}), "operator")
+            .unwrap_err();
+        assert_eq!(err.code, "CONNECTION_SCOPE_DENIED");
+        let widened = s
+            .update_connection(
+                &row.id,
+                &json!({"repos": ["octo-org/repo-b"], "confirm_widen": true}),
+                "operator",
+            )
+            .unwrap();
+        assert_eq!(widened.repos, vec!["octo-org/repo-b"]);
+        // Secrets are never accepted on update.
+        assert!(s
+            .update_connection(&row.id, &json!({"private_key": "x"}), "operator")
+            .is_err());
+    }
+
+    #[test]
+    fn agent_grants_gate_use() {
+        let (s, d) = test_store();
+        let ws = workspace(&s, &d);
+        s.ensure_builtins("copilot", &d.path().join("assistant")).unwrap();
+        let agent = s
+            .create_agent(
+                &json!({"name": "Coder", "role": "Builds", "tool": "copilot", "project": d.path().to_string_lossy()}),
+                "operator",
+            )
+            .unwrap();
+        let conn = s.create_connection(&app_body(ws), "operator").unwrap();
+        // Not granted yet: validation refuses with CONNECTION_NOT_GRANTED.
+        let err = Store::validate_connection_for_agent_in(&s.db(), &conn.id, &agent.id, ws)
+            .unwrap_err();
+        assert_eq!(err.code, "CONNECTION_NOT_GRANTED");
+        assert_eq!(
+            Store::resolve_connection_for_agent_in(&s.db(), &agent.id, ws, None)
+                .unwrap(),
+            None
+        );
+        s.grant_agent_connection(&agent.id, &conn.id, "operator").unwrap();
+        assert_eq!(
+            Store::validate_connection_for_agent_in(&s.db(), &conn.id, &agent.id, ws)
+                .unwrap()
+                .id,
+            conn.id
+        );
+        assert_eq!(
+            Store::resolve_connection_for_agent_in(&s.db(), &agent.id, ws, None)
+                .unwrap(),
+            Some(conn.id.clone())
+        );
+        // A second grant makes resolution ambiguous (None) instead of guessing.
+        let conn2 = s
+            .create_connection(
+                &json!({"kind":"github","auth_kind":"github_app","workspace_id":ws,
+                    "account_login":"other-org","account_id":43,"app_id":"12345","installation_id":679,
+                    "private_key":"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----"}),
+                "operator",
+            )
+            .unwrap();
+        s.grant_agent_connection(&agent.id, &conn2.id, "operator").unwrap();
+        assert_eq!(
+            Store::resolve_connection_for_agent_in(&s.db(), &agent.id, ws, None)
+                .unwrap(),
+            None
+        );
+        // Explicit is still fine, and ungrant restores the unique grant.
+        assert_eq!(
+            Store::resolve_connection_for_agent_in(&s.db(), &agent.id, ws, Some(&conn.id))
+                .unwrap(),
+            Some(conn.id.clone())
+        );
+        s.ungrant_agent_connection(&agent.id, &conn2.id, "operator").unwrap();
+        assert_eq!(
+            Store::resolve_connection_for_agent_in(&s.db(), &agent.id, ws, None)
+                .unwrap(),
+            Some(conn.id.clone())
+        );
+    }
+
+    #[test]
+    fn trust_grant_is_per_revision_and_covers_connections() {
+        let (s, d) = test_store();
+        let ws = workspace(&s, &d);
+        let wf = s
+            .create_workflow(
+                &json!({"name":"W","definition":{"steps":[{"key":"t","kind":"task","role":"coder",
+                    "title":"T","brief":"B","done_when":"Done","connection_kind":"github"}]}}),
+                now_ms(),
+            )
+            .unwrap();
+        let conn = s.create_connection(&app_body(ws), "operator").unwrap();
+        let grant = s
+            .create_trust_grant(&wf.id, wf.revision, ws, &[conn.id.clone()], true, "operator")
+            .unwrap();
+        assert!(grant.script_trust);
+        assert_eq!(grant.connection_ids, vec![conn.id.clone()]);
+        assert!(s
+            .live_trust_grant(&wf.id, wf.revision, ws)
+            .unwrap()
+            .is_some());
+        // A new revision voids it.
+        assert!(s
+            .live_trust_grant(&wf.id, wf.revision + 1, ws)
+            .unwrap()
+            .is_none());
+        s.revoke_trust_grant(&wf.id, wf.revision, ws, "operator").unwrap();
+        assert!(s
+            .live_trust_grant(&wf.id, wf.revision, ws)
+            .unwrap()
+            .is_none());
+    }
+}

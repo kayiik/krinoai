@@ -2094,6 +2094,7 @@ fn branch_step_for_row(
                 .done_when
                 .clone()
                 .unwrap_or_else(|| "The branch output is complete".to_string()),
+            connection_kind: None,
             permissions: None,
             isolation: isolation.clone(),
             stance: None,

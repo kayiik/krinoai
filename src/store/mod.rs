@@ -2,6 +2,7 @@
 mod agents;
 mod approvals;
 mod artifacts;
+mod connections;
 mod desk;
 mod external_intents;
 mod knowledge;
@@ -25,6 +26,7 @@ pub use agents::*;
 #[allow(unused_imports)]
 pub use approvals::*;
 pub use artifacts::*;
+pub use connections::*;
 #[allow(unused_imports)]
 pub use external_intents::*;
 #[allow(unused_imports)]
@@ -445,6 +447,45 @@ CREATE TABLE IF NOT EXISTS runtimes(
   models TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT '{}',
   -- "seeded" only (ordering/compatibility): it no longer grants or blocks anything.
   builtin INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+-- GitHub Connections slice: GitHub is a first-class Connection. One
+-- GitHub App per account shared by agents; OAuth is the second auth
+-- option; only ONE connection per account per workspace. Secrets live
+-- in connection_secrets (same protection as runtime secrets: plaintext
+-- in Krino's local database, redacted from every public read; there is
+-- no separate vault yet — see connections.rs). agent_connections is the
+-- explicit grant: a connection is usable by an agent only when a row
+-- exists here. workflow_trust_grants is the recorded, revocable,
+-- exact-match grant that lets a schedule/trigger start a run carrying
+-- script trust / connections for one (workflow, revision, workspace).
+CREATE TABLE IF NOT EXISTS connections(
+  id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('github')),
+  auth_kind TEXT NOT NULL CHECK(auth_kind IN ('github_app','oauth')),
+  account_login TEXT, account_id INTEGER, display_name TEXT NOT NULL,
+  workspace_id INTEGER NOT NULL REFERENCES workspaces(id),
+  app_id TEXT, installation_id INTEGER, client_id TEXT,
+  scopes TEXT NOT NULL DEFAULT '[]', repos TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','revoked','suspended')),
+  last_verified_at INTEGER, last_error TEXT,
+  created_by TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+  UNIQUE(kind,account_id,workspace_id),
+  UNIQUE(kind,account_login COLLATE NOCASE,workspace_id));
+CREATE TABLE IF NOT EXISTS connection_secrets(
+  connection_id TEXT NOT NULL REFERENCES connections(id),
+  secret_kind TEXT NOT NULL CHECK(secret_kind IN ('app_private_key','oauth_refresh_token','oauth_client_secret','webhook_secret')),
+  secret_value TEXT NOT NULL,
+  PRIMARY KEY(connection_id,secret_kind));
+CREATE TABLE IF NOT EXISTS agent_connections(
+  agent_id TEXT NOT NULL, connection_id TEXT NOT NULL REFERENCES connections(id),
+  workspace_id INTEGER NOT NULL REFERENCES workspaces(id),
+  granted_by TEXT NOT NULL, granted_at INTEGER NOT NULL,
+  PRIMARY KEY(agent_id,connection_id));
+CREATE TABLE IF NOT EXISTS workflow_trust_grants(
+  id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, definition_revision INTEGER NOT NULL,
+  workspace_id INTEGER NOT NULL REFERENCES workspaces(id),
+  connection_ids TEXT NOT NULL DEFAULT '[]', script_trust INTEGER NOT NULL DEFAULT 0,
+  granted_by TEXT NOT NULL, granted_at INTEGER NOT NULL, expires_at INTEGER, revoked_at INTEGER);
+CREATE UNIQUE INDEX IF NOT EXISTS workflow_trust_grants_live
+  ON workflow_trust_grants(workflow_id,definition_revision,workspace_id) WHERE revoked_at IS NULL;
 "#;
 
 /// Events kept per session; older ones are pruned.
@@ -465,6 +506,10 @@ pub struct Store {
     pub events: broadcast::Sender<Value>,
     /// Wakes the dispatcher after a relevant write.
     pub wake: Arc<Notify>,
+    /// GitHub installation / OAuth access tokens, in memory only:
+    /// (token, expires_at_ms). Never persisted; cleared on revoke.
+    /// See src/store/connections.rs (`github_token`).
+    pub(crate) github_tokens: Mutex<std::collections::HashMap<String, (String, i64)>>,
 }
 
 pub type Db = Arc<Store>;
@@ -871,6 +916,7 @@ impl Store {
             root: root.to_path_buf(),
             events,
             wake: Arc::new(Notify::new()),
+            github_tokens: Mutex::new(std::collections::HashMap::new()),
         }))
     }
 
@@ -980,6 +1026,12 @@ impl Store {
             ("workflow_runs", "trigger", "TEXT NOT NULL DEFAULT 'manual'"),
             ("workflow_runs", "parent_run_id", "TEXT"),
             ("workflow_runs", "mission_id", "INTEGER"),
+            // GitHub Connections slice: connection columns on
+            // subscriptions, schedules, triggers and tasks.
+            ("event_subscriptions", "connection_id", "TEXT"),
+            ("schedules", "connection_ids", "TEXT NOT NULL DEFAULT '[]'"),
+            ("workflow_triggers", "connection_ids", "TEXT NOT NULL DEFAULT '[]'"),
+            ("tasks", "connection_id", "TEXT"),
         ] {
             if !has_column(table, column)? {
                 conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind};"))?;
@@ -1084,7 +1136,7 @@ impl Store {
                 [],
             )?;
         }
-        conn.pragma_update(None, "user_version", 8)?;
+        conn.pragma_update(None, "user_version", 9)?;
         tx.commit()?;
         Ok(())
     }
