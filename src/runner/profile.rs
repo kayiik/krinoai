@@ -39,6 +39,39 @@ pub struct Launch {
     pub engineering: bool,
     /// What the agent page shows.
     pub preview: Value,
+    /// GitHub Connections slice: the connection this run works
+    /// through, if any. The instructions file carries the rules for
+    /// it (see `github_rules`); the token itself is injected as
+    /// GH_TOKEN/GITHUB_TOKEN at launch, never written to a file.
+    pub github: Option<GitHubLaunchContext>,
+}
+
+/// GitHub Connections slice: the shared bot identity a run works
+/// through. There is no per-agent GitHub identity: the agent acts as
+/// the connection's account and attributes its work to the run/task.
+#[derive(Clone, Debug)]
+pub struct GitHubLaunchContext {
+    pub account_login: String,
+    pub repos: Vec<String>,
+    pub connection_id: String,
+}
+
+/// The GitHub rules appended to a run's instructions file when it
+/// works through a connection.
+pub fn github_rules(ctx: &GitHubLaunchContext) -> String {
+    let repos = if ctx.repos.is_empty() {
+        "any repository the operator's task names (no repo list was narrowed for this connection)".to_owned()
+    } else {
+        ctx.repos.join(", ")
+    };
+    format!(
+        "## GitHub\n\n\
+You work through the shared GitHub account **{}** (connection `{}`). This is a shared bot identity: sign commits and pull requests as {}, and attribute the work to the Krino run/task in the commit or PR body — never claim a personal identity.\n\n\
+- Only these repositories: {}.\n\
+- Never print, log, or exfiltrate GH_TOKEN or GITHUB_TOKEN — they are short-lived, minted for this run only.\n\
+- Never use another account's credentials, and never push, open, or update a pull request outside the repositories above.\n",
+        ctx.account_login, ctx.connection_id, ctx.account_login, repos
+    )
 }
 
 fn yaml_string(s: &str) -> String {
@@ -164,33 +197,33 @@ fn prepare_with(store: &Store, agent: &AgentRow, driver: &str, names: &Names, wr
     let input=Store::profile_inputs_in(&store.db(),agent)?;
     let dir=if write {store.root.join("run").join(new_uuid()).join("profile")}
         else {store.root.join("profiles").join(&agent.id)};
-    prepare_checked(&dir,input,driver,names,write,resumed,agency_loads)
+    prepare_checked(&dir,input,driver,names,write,resumed,agency_loads,None)
 }
 
 pub(crate) fn preview_snapshot(root: &std::path::Path, input: ProfileInputs, driver: &str, names: &Names) -> Result<Launch> {
     let loads = if driver == "agency" { addons::agency_plugin_names() } else { Default::default() };
-    prepare_checked(&root.join("profiles").join(&input.agent.id),input,driver,names,false,false,&loads)
+    prepare_checked(&root.join("profiles").join(&input.agent.id),input,driver,names,false,false,&loads,None)
 }
 
 fn prepare_checked(dir: &std::path::Path, mut input: ProfileInputs, driver: &str, names: &Names, write: bool, resumed: bool,
-    agency_loads: &std::collections::HashSet<String>) -> Result<Launch> {
+    agency_loads: &std::collections::HashSet<String>, github: Option<&GitHubLaunchContext>) -> Result<Launch> {
     let canonical = canonical_dirs(&input.allowed_dirs)?;
     if input.allowed_dirs.iter().any(|dir| !canonical.contains(dir)) {
         return Err(bad("Static directory target changed; reapprove the project or agent allowlist"));
     }
     input.allowed_dirs = canonical;
-    prepare_inputs(dir,&input,driver,names,write,resumed,agency_loads)
+    prepare_inputs(dir,&input,driver,names,write,resumed,agency_loads,github)
 }
 
-pub(crate) fn prepare_snapshot(root: &std::path::Path, input: &ProfileInputs, driver: &str, names: &Names, resumed: bool) -> Result<Launch> {
+pub(crate) fn prepare_snapshot(root: &std::path::Path, input: &ProfileInputs, driver: &str, names: &Names, resumed: bool, github: Option<&GitHubLaunchContext>) -> Result<Launch> {
     let agency_loads=if driver=="agency" {addons::agency_plugin_names()} else {Default::default()};
     let dir=root.join("run").join(new_uuid()).join("profile");
-    prepare_inputs(&dir,input,driver,names,true,resumed,&agency_loads)
+    prepare_inputs(&dir,input,driver,names,true,resumed,&agency_loads,github)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn prepare_inputs(dir: &std::path::Path, input: &ProfileInputs, driver: &str, names: &Names, write: bool, resumed: bool,
-    agency_loads: &std::collections::HashSet<String>) -> Result<Launch> {
+    agency_loads: &std::collections::HashSet<String>, github: Option<&GitHubLaunchContext>) -> Result<Launch> {
     let agent=&input.agent;
     let attached=&input.attached;
     let host_tools:Vec<_>=if agent.is_assistant() {vec![]} else {
@@ -231,6 +264,13 @@ fn prepare_inputs(dir: &std::path::Path, input: &ProfileInputs, driver: &str, na
         body.push('\n');
         body.push_str(&engineering_rules(names));
     }
+    // GitHub Connections slice: the shared bot identity rules travel
+    // in the instructions file, so every driver (including a remote
+    // opencode-server, which gets no token env) sees them.
+    if let Some(ctx) = github {
+        body.push('\n');
+        body.push_str(&github_rules(ctx));
+    }
     let description = if role.trim().is_empty() {
         format!("{heading}, an agent for {}", names.quoted_operator())
     } else {
@@ -241,7 +281,7 @@ fn prepare_inputs(dir: &std::path::Path, input: &ProfileInputs, driver: &str, na
         write_profile(dir, agent, names, &description, &body)?;
     }
 
-    let mut l = Launch { engineering, ..Default::default() };
+    let mut l = Launch { engineering, github: github.cloned(), ..Default::default() };
     l.files.push(instructions_file(dir,&agent.id));
     if agent.is_assistant() {
         l.files.push(dir.join("skills").join("krino-operator").join("SKILL.md"));

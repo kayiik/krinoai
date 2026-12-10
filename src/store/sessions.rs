@@ -3,7 +3,7 @@ use super::*;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum InputContext {
-    Mission { task_id: i64, assignment: String },
+    Mission { task_id: i64, assignment: String, #[serde(default)] connection_id: Option<String> },
     Conversation,
 }
 
@@ -478,7 +478,8 @@ impl Store {
     pub(super) fn receipt_mission_context_in(c: &Connection, run: i64) -> Result<Option<InputContext>> {
         let receipt = Self::native_receipt_identity_in(c, run)?;
         Ok(receipt["task_id"].as_i64().zip(receipt["assignment"].as_str())
-            .map(|(task_id, assignment)| InputContext::Mission { task_id, assignment:assignment.into() }))
+            .map(|(task_id, assignment)| InputContext::Mission { task_id, assignment:assignment.into(),
+                connection_id: Self::task_in(c, task_id).ok().and_then(|t| t.connection_id) }))
     }
 
     pub(crate) fn input_context_in(c: &Connection, id: &str) -> Result<InputContext> {
@@ -490,7 +491,13 @@ impl Store {
         Ok(match task {
             Some(task) => InputContext::Mission { task_id:task.id,
                 assignment:c.query_row("SELECT value FROM meta WHERE key=?1",
-                    [format!("task-assignment:{}", task.id)], |r| r.get(0)).optional()?.unwrap_or_default() },
+                    [format!("task-assignment:{}", task.id)], |r| r.get(0)).optional()?.unwrap_or_default(),
+                // GitHub Connections slice: the task's connection is
+                // part of the deferred-input context, so a rebind or
+                // grant change between stamping and delivery trips the
+                // APPROVAL_CONTEXT_CHANGED fence instead of delivering
+                // work under a connection the operator no longer chose.
+                connection_id: task.connection_id.clone() },
             None => InputContext::Conversation,
         })
     }
@@ -1632,7 +1639,8 @@ impl Store {
                 let session=identity["session_id"].as_str().ok_or_else(||internal("Missing native session"))?;
                 let context=match identity["task_id"].as_i64() {
                     Some(task_id)=>InputContext::Mission{task_id,assignment:identity["assignment"].as_str()
-                        .ok_or_else(||internal("Missing native assignment"))?.into()},
+                        .ok_or_else(||internal("Missing native assignment"))?.into(),
+                        connection_id: Self::task_in(c, task_id).ok().and_then(|t| t.connection_id)},
                     None=>InputContext::Conversation,
                 };
                 Self::hold_native_authority_in(c,session,Some(run),&context)?;

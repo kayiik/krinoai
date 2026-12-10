@@ -455,7 +455,7 @@ impl Store {
             &format!("INSERT INTO connections({CONNECTION_COLS})
                  VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'active',NULL,NULL,?13,?14,?14)"),
             params![
-                id, kind, auth_kind, account_login, account_id, display_name, workspace_id,
+                id.clone(), kind, auth_kind, account_login, account_id, display_name, workspace_id,
                 app_id, installation_id, client_id,
                 serde_json::to_string(&scopes)?, serde_json::to_string(&repos)?,
                 actor, now
@@ -468,6 +468,14 @@ impl Store {
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| bad("private_key is required for a GitHub App connection"))?;
             Self::set_connection_secret_in(c, &id, "app_private_key", private_key.trim())?;
+        }
+        if auth_kind == "oauth" && account_login.is_none() {
+            // A pending OAuth row has no account yet: it is suspended
+            // (not active) until the callback verifies the account.
+            c.execute(
+                "UPDATE connections SET status='suspended', last_error='OAuth authorisation pending' WHERE id=?1",
+                [&id],
+            )?;
         }
         if let Some(secret) = body
             .get("webhook_secret")
@@ -904,6 +912,29 @@ impl Store {
         conn.repos
             .iter()
             .any(|r| r.eq_ignore_ascii_case(repo.trim()))
+    }
+
+    /// Resolve the connection a task works through: the task's own
+    /// connection first (set at materialisation from its run binding,
+    /// or on the direct task at creation), else the task agent's
+    /// unique grant. Several grants with no explicit pick resolve to
+    /// None — the launch then has no GitHub context, exactly like a
+    /// task with no connection at all.
+    pub(crate) fn resolve_task_connection_in(
+        c: &Connection,
+        task: &TaskRow,
+    ) -> Result<Option<ConnectionRow>> {
+        if let Some(id) = &task.connection_id {
+            return Ok(Some(Self::connection_in(c, id)?));
+        }
+        let Some(agent_id) = &task.agent_id else {
+            return Ok(None);
+        };
+        let granted = Self::granted_connections_in(c, agent_id, task.workspace_id)?;
+        match granted.as_slice() {
+            [one] => Ok(Some(one.clone())),
+            _ => Ok(None),
+        }
     }
 
     // ---- trust grants -------------------------------------------------

@@ -7382,7 +7382,7 @@ mod tests {
             assert_eq!(owner.permissions, permissions);
             let input = s.native_launch_inputs(&owner).unwrap();
             let launch = crate::runner::profile::prepare_snapshot(&s.root,&input.profile.unwrap(),
-                &owner.tool,&s.settings().unwrap().names(),false).unwrap();
+                &owner.tool,&s.settings().unwrap().names(),false,None).unwrap();
             let file = &launch.files[0];
             assert!(file.starts_with(s.root.join("run")));
             let body = std::fs::read_to_string(file).unwrap();

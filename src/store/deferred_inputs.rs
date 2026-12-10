@@ -12,6 +12,10 @@ pub(crate) struct NativeLaunchInputs {
     pub first_run: bool,
     pub conversation_route: bool,
     pub ceilings: Value,
+    /// GitHub Connections slice: the connection id this launch works
+    /// through, resolved from the task under the same lock as the
+    /// rest of the capture (see `resolve_task_connection_in`).
+    pub connection_id: Option<String>,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -68,6 +72,10 @@ impl Store {
             first_run,conversation_route:c.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key=?1)",
                 [format!("conversation-route:{}",session.id)],|r|r.get(0))?,
             ceilings:Self::native_input_ceiling_in(&c,session)?,
+            connection_id: match &task {
+                Some(t) => Self::resolve_task_connection_in(&c, t)?.map(|r| r.id),
+                None => None,
+            },
         };
         c.commit()?;
         Ok(input)
@@ -298,7 +306,8 @@ impl Store {
                 if !read {continue;}
                 let native=Self::native_receipt_identity_in(c,run)?;
                 let context=match native["task_id"].as_i64() {
-                    Some(task_id)=>InputContext::Mission{task_id,assignment:native["assignment"].as_str().unwrap_or_default().into()},
+                    Some(task_id)=>InputContext::Mission{task_id,assignment:native["assignment"].as_str().unwrap_or_default().into(),
+                        connection_id: Self::task_in(c, task_id).ok().and_then(|t| t.connection_id)},
                     None=>InputContext::Conversation,
                 };
                 DeliveredInput{native,context,attempt:None}

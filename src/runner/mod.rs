@@ -948,6 +948,20 @@ impl Runner {
             let hook=self.during_profile.lock().unwrap().take();
             if let Some(hook)=hook {hook();}
         }
+        // GitHub Connections slice: the run's connection (resolved
+        // under the same lock as the rest of the launch capture)
+        // becomes the shared bot identity in the instructions file.
+        let github = match &input.connection_id {
+            Some(id) => {
+                let conn = self.store.connection(id)?;
+                Some(profile::GitHubLaunchContext {
+                    account_login: conn.account_login.clone().unwrap_or_else(|| conn.display_name.clone()),
+                    repos: conn.repos.clone(),
+                    connection_id: conn.id.clone(),
+                })
+            }
+            None => None,
+        };
         let launch=match &input.profile {
             Some(p) => {
                 let names = input.settings.names();
@@ -965,6 +979,7 @@ impl Runner {
                     &driver,
                     &names,
                     !input.first_run,
+                    github.as_ref(),
                 )
                 .map(Some)
                 .map_err(|e| bad(format!("Could not prepare {name}'s profile: {}", e.message)))
@@ -977,6 +992,50 @@ impl Runner {
             if let Some(hook)=hook {hook();}
         }
         Ok(launch)
+    }
+
+    /// GitHub Connections slice: mint (cached) the access token for
+    /// a launch's connection and re-validate it at launch time —
+    /// still active, agent still granted. Returns the env pairs to
+    /// inject. Krino-injected only: spec.env can never carry GH_*
+    /// (see `agent_env_allowed`). A revoked connection fails the
+    /// launch with CONNECTION_REVOKED; the run's step stays blocked
+    /// (materialisation re-checks before the next launch) rather
+    /// than failing the run.
+    fn github_env(&self, input: &NativeLaunchInputs) -> Result<Vec<(String, String)>> {
+        let Some(conn_id) = &input.connection_id else {
+            return Ok(vec![]);
+        };
+        let conn = self.store.connection(conn_id)?;
+        if conn.status == "revoked" {
+            return Err(Error::new(
+                409,
+                "CONNECTION_REVOKED",
+                format!("Connection {conn_id} was revoked"),
+            ));
+        }
+        if conn.status != "active" {
+            return Err(Error::new(
+                409,
+                "CONNECTION_NOT_GRANTED",
+                format!("Connection {conn_id} is {}", conn.status),
+            ));
+        }
+        if let Some(task) = &input.task {
+            if let Some(agent_id) = &task.agent_id {
+                Store::validate_connection_for_agent_in(
+                    &self.store.db(),
+                    conn_id,
+                    agent_id,
+                    task.workspace_id,
+                )?;
+            }
+        }
+        let token = self.store.github_token(conn_id)?;
+        Ok(vec![
+            ("GH_TOKEN".into(), token.clone()),
+            ("GITHUB_TOKEN".into(), token),
+        ])
     }
 
     /// Start one headless run of a session with `prompt` and its selected queue snapshot.
@@ -1072,6 +1131,9 @@ impl Runner {
                 }
             }
         }
+        // GitHub Connections slice: Krino-injected only, never from
+        // spec.env — agent_env_allowed already rejects GH_* there.
+        run_env.extend(self.github_env(&input)?);
         let prepared_launch = (|| {
             let spec = |text| harness::RunSpec::Native {session:&s,prompt:Some(text),
                 first:first_run,cfg:&cfg,grants:&grant_args,profile:launch.as_ref(),env:&run_env};
@@ -1363,6 +1425,14 @@ impl Runner {
                     cmd.env(k, val);
                 }
             }
+        }
+        // GitHub Connections slice: the token reaches the ACP child
+        // process as env, exactly like the native path. (A remote
+        // opencode-server run gets no token env — its process is not
+        // ours — but its instructions file still carries the GitHub
+        // rules; see profile_for.)
+        for (k, v) in self.github_env(input)? {
+            cmd.env(k, v);
         }
         let child = match cmd.spawn() {
             Ok(c) => c,

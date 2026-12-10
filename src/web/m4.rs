@@ -27,6 +27,30 @@ pub(super) fn routes() -> Router<Shared> {
         .route("/api/watches", get(watches).post(create_watch))
         .route("/api/watches/{id}", axum::routing::delete(delete_watch))
         .route("/api/watches/budget/acknowledge", post(acknowledge_budget))
+        // GitHub Connections slice: first-class connections, their
+        // agent grants, trust grants, OAuth and the webhook receiver.
+        // The webhook and the OAuth callback are the only routes here
+        // without the operator() gate (the webhook is HMAC-verified,
+        // the callback is state-nonce verified).
+        .route("/api/connections", get(list_connections).post(create_connection))
+        .route("/api/connections/oauth/start", get(oauth_start))
+        .route("/api/connections/oauth/callback", post(oauth_callback))
+        .route(
+            "/api/connections/{id}",
+            get(get_connection).post(update_connection).delete(revoke_connection),
+        )
+        .route("/api/connections/{id}/test", post(test_connection))
+        .route("/api/connections/{id}/rotate-secret", post(rotate_connection_secret))
+        .route("/api/connections/{id}/webhook", post(connection_webhook))
+        .route("/api/agents/{id}/connections", post(grant_agent_connection))
+        .route(
+            "/api/agents/{id}/connections/{conn}",
+            axum::routing::delete(ungrant_agent_connection),
+        )
+        .route("/api/workflows/{id}/trust-grant", post(grant_workflow_trust).delete(revoke_workflow_trust))
+        .route("/api/workflows/{id}/trust-grant", get(get_workflow_trust))
+        .route("/api/workflow-triggers", get(list_workflow_triggers).post(create_workflow_trigger))
+        .route("/api/workflow-triggers/{id}", axum::routing::delete(delete_workflow_trigger))
 }
 
 fn project_filter(query: &HashMap<String, String>) -> Result<Option<i64>> {
@@ -172,11 +196,24 @@ fn authority_in(
         for step in steps {
             match &step.kind {
                 StepKind::Mission {
-                    agent, permissions, ..
+                    agent, permissions, connection_kind, ..
                 } => {
                     let agent = Store::agent_in(c, agent)?;
                     out.push(json!({"step":step.key,"agent":agent.id,
-                        "permissions":permissions.as_ref().unwrap_or(&agent.permissions)}));
+                        "permissions":permissions.as_ref().unwrap_or(&agent.permissions),
+                        "connection_kind":connection_kind}));
+                }
+                StepKind::Task {
+                    role, permissions, connection_kind, ..
+                } => {
+                    // GitHub Connections slice: a task step's
+                    // connection kind is part of the authority the
+                    // operator approved — a run binding a connection
+                    // to a step that declared none (or vice versa)
+                    // changes the context, so it is recorded here.
+                    out.push(json!({"step":step.key,"role":role,
+                        "permissions":permissions,
+                        "connection_kind":connection_kind}));
                 }
                 StepKind::Parallel { steps } => permissions(c, steps, out)?,
                 // Slice 3.6: a mission inside a loop body binds its
@@ -188,8 +225,7 @@ fn authority_in(
                 // run as the operator or the local machine. Split branch
                 // roles bind at run start too, and joins and waits bind
                 // no agent at all.
-                StepKind::Task { .. }
-                | StepKind::HumanTask { .. }
+                StepKind::HumanTask { .. }
                 | StepKind::Gate { .. }
                 | StepKind::Script { .. }
                 | StepKind::Split { .. }
@@ -282,7 +318,7 @@ async fn start_workflow(
     bytes: Bytes,
 ) -> ApiResult {
     operator(&app, &h)?;
-    let input = body(&bytes, &["workspace", "inputs", "request_id", "script_trust", "mission_id"])?;
+    let input = body(&bytes, &["workspace", "inputs", "request_id", "script_trust", "mission_id", "bindings", "connection_ids"])?;
     let assistant = MUTATION_AUTHORITY.try_with(|_| ()).is_ok() || authority.is_some();
     let workspace = req_str(&input, "workspace")?.to_owned();
     let request_id = input["request_id"]
@@ -291,8 +327,14 @@ async fn start_workflow(
         .to_owned();
     // Slice 3.10: a run may be started for a mission (a task id).
     let mission_id = input.get("mission_id").and_then(Value::as_i64);
+    // GitHub Connections slice: per-role bindings and run-level
+    // connection ids. A non-manual run needs a live trust grant
+    // covering them (see start_workflow_run_in); a manual start is
+    // the operator's own approval.
+    let mut requested = parse_role_bindings(input.get("bindings"))?;
+    requested.connection_ids = parse_connection_ids(input.get("connection_ids"))?;
     blocking(move || {
-        let run = app.store.start_workflow_run_with_trigger(
+        let run = app.store.start_workflow_run_with_trigger_and_connections(
             &id,
             &workspace,
             &input["inputs"],
@@ -305,6 +347,7 @@ async fn start_workflow(
                 if let Some(Extension(a)) = authority { a.check(c, &row.definition, row.revision)?; }
                 Ok(if assistant { None } else { input.get("script_trust").cloned() })
             },
+            &requested,
         )?;
         Ok(Json(json!({"run":app.store.workflow_run(&run.id)?})))
     })
@@ -396,15 +439,594 @@ async fn rebind_workflow_role(
     bytes: Bytes,
 ) -> ApiResult {
     operator(&app, &h)?;
-    let input = body(&bytes, &["role", "agent_id", "reason"])?;
+    let input = body(&bytes, &["role", "agent_id", "reason", "connection_id"])?;
     let role = req_str(&input, "role")?.to_owned();
     let agent_id = req_str(&input, "agent_id")?.to_owned();
     let reason = input["reason"].as_str().map(str::to_owned);
+    // GitHub Connections slice: an optional connection rebinds the
+    // role onto that connection (validated against the new agent);
+    // absent keeps the binding's current connection.
+    let connection_id = input["connection_id"].as_str().map(str::to_owned);
     blocking(move || {
         let (binding, run) = app
             .store
-            .rebind_workflow_role(&id, &role, &agent_id, "operator", reason.as_deref(), now_ms())?;
+            .rebind_workflow_role_with_connection(&id, &role, &agent_id, connection_id.as_deref(), "operator", reason.as_deref(), now_ms())?;
         Ok(Json(json!({"binding":binding,"run":app.store.workflow_run(&run.id)?})))
+    })
+    .await
+}
+
+// ---- GitHub Connections ----------------------------------------------
+///
+/// A Connection is one GitHub account in one workspace. Secrets are
+/// accepted once (private key at create, refresh token at the OAuth
+/// callback, webhook secret at create/rotate) and never rendered or
+/// returned: public JSON carries only has_* flags. Tokens are never
+/// stored and never returned by any route here.
+
+async fn list_connections(
+    State(app): State<Shared>,
+    h: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
+    operator(&app, &h)?;
+    let workspace_id = q
+        .get("workspace_id")
+        .map(|s| s.parse().map_err(|_| bad("workspace_id must be an integer")))
+        .transpose()?;
+    let kind = q.get("kind").cloned();
+    blocking(move || {
+        Ok(Json(json!({"connections": app.store.connections_json(workspace_id, kind.as_deref())?})))
+    })
+    .await
+}
+
+async fn create_connection(
+    State(app): State<Shared>,
+    h: HeaderMap,
+    bytes: Bytes,
+) -> ApiResult {
+    operator(&app, &h)?;
+    let input = body(
+        &bytes,
+        &[
+            "kind",
+            "auth_kind",
+            "workspace_id",
+            "workspace",
+            "account_login",
+            "account_id",
+            "display_name",
+            "app_id",
+            "installation_id",
+            "client_id",
+            "scopes",
+            "repos",
+            "private_key",
+            "webhook_secret",
+        ],
+    )?;
+    let a = app.clone();
+    blocking(move || {
+        let row = a.store.create_connection(&input, "operator")?;
+        // Best-effort verification before 201: a bad key records
+        // last_error and leaves the status active — the row is still
+        // created so the operator can fix the secret and re-test.
+        let verified = a.store.test_connection(&row.id).is_ok();
+        Ok(Json(json!({
+            "connection": a.store.connection_public_json(&row.id)?,
+            "verified": verified,
+        })))
+    })
+    .await
+}
+
+async fn get_connection(
+    State(app): State<Shared>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult {
+    operator(&app, &h)?;
+    blocking(move || {
+        let conn = app.store.connection_public_json(&id)?;
+        let agents = app.store.connection_agent_ids(&id)?;
+        Ok(Json(json!({"connection": conn, "agents": agents})))
+    })
+    .await
+}
+
+async fn update_connection(
+    State(app): State<Shared>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    bytes: Bytes,
+) -> ApiResult {
+    operator(&app, &h)?;
+    let input = body(&bytes, &["display_name", "repos", "confirm_widen"])?;
+    blocking(move || {
+        let row = app.store.update_connection(&id, &input, "operator")?;
+        Ok(Json(json!({"connection": app.store.connection_public_json(&row.id)?})))
+    })
+    .await
+}
+
+async fn revoke_connection(
+    State(app): State<Shared>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult {
+    operator(&app, &h)?;
+    blocking(move || {
+        let row = app.store.revoke_connection(&id, "operator")?;
+        Ok(Json(json!({"connection": app.store.connection_public_json(&row.id)?, "revoked": true})))
+    })
+    .await
+}
+
+async fn test_connection(
+    State(app): State<Shared>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult {
+    operator(&app, &h)?;
+    blocking(move || {
+        // Verification never returns a token. A failure records
+        // last_error on the row and is reported as verified:false
+        // (status stays active) instead of an HTTP error, so the UI
+        // can show the reason next to the connection.
+        let verified = app.store.test_connection(&id).is_ok();
+        Ok(Json(json!({
+            "connection": app.store.connection_public_json(&id)?,
+            "verified": verified,
+        })))
+    })
+    .await
+}
+
+async fn rotate_connection_secret(
+    State(app): State<Shared>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    bytes: Bytes,
+) -> ApiResult {
+    operator(&app, &h)?;
+    let input = body(&bytes, &["secret_kind", "secret_value"])?;
+    let kind = req_str(&input, "secret_kind")?.to_owned();
+    let value = req_str(&input, "secret_value")?.to_owned();
+    blocking(move || {
+        app.store.rotate_connection_secret(&id, &kind, &value, "operator")?;
+        Ok(Json(json!({"connection": app.store.connection_public_json(&id)?})))
+    })
+    .await
+}
+
+fn query_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Start GitHub OAuth: creates the pending connection row and returns
+/// the authorize URL. The operator (or their browser) follows it;
+/// GitHub redirects to the operator-configured redirect URI, which
+/// must POST the code + state to the callback below. The state nonce
+/// is single-use, stored server-side, and expires after 10 minutes.
+async fn oauth_start(
+    State(app): State<Shared>,
+    h: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
+    operator(&app, &h)?;
+    let workspace_id = q
+        .get("workspace_id")
+        .ok_or_else(|| bad("workspace_id is required"))?
+        .parse::<i64>()
+        .map_err(|_| bad("workspace_id must be an integer"))?;
+    let client_id = q
+        .get("client_id")
+        .ok_or_else(|| bad("client_id is required"))?
+        .to_owned();
+    let redirect_uri = q
+        .get("redirect_uri")
+        .ok_or_else(|| bad("redirect_uri is required"))?
+        .to_owned();
+    let public_only = q.get("public_only").is_some_and(|s| s == "1" || s == "true");
+    let scopes: Vec<String> = if public_only {
+        vec!["public_repo".into(), "read:user".into()]
+    } else {
+        vec!["repo".into(), "read:user".into()]
+    };
+    let client_secret = q.get("client_secret").cloned();
+    let nonce = random_alnum(24);
+    let a = app.clone();
+    blocking(move || {
+        let row = a.store.create_connection(
+            &json!({
+                "kind": "github", "auth_kind": "oauth",
+                "workspace_id": workspace_id, "client_id": client_id,
+                "scopes": scopes, "repos": [],
+            }),
+            "operator",
+        )?;
+        if let Some(secret) = &client_secret {
+            a.store.rotate_connection_secret(&row.id, "oauth_client_secret", secret, "operator")?;
+        }
+        a.store.store_oauth_state(
+            &nonce,
+            &json!({
+                "connection_id": row.id, "workspace_id": workspace_id,
+                "client_id": client_id, "redirect_uri": redirect_uri, "scopes": scopes,
+            }),
+        )?;
+        let scope_param = scopes.join("%20");
+        let url = format!(
+            "https://github.com/login/oauth/authorize?client_id={}&redirect_uri={}&scope={}&state={}",
+            query_encode(&client_id),
+            query_encode(&redirect_uri),
+            scope_param,
+            nonce,
+        );
+        Ok(Json(json!({"connection": a.store.connection_public_json(&row.id)?, "oauth_url": url})))
+    })
+    .await
+}
+
+/// Complete GitHub OAuth: validate the single-use state nonce,
+/// exchange the code, verify the account via GET /user, store ONLY
+/// the refresh token, and discard the access token. This is the one
+/// non-operator() route in this module — the state nonce is the
+/// credential, and it is consumed here.
+async fn oauth_callback(
+    State(app): State<Shared>,
+    bytes: Bytes,
+) -> ApiResult {
+    let input = body(&bytes, &["state", "code"])?;
+    let state = req_str(&input, "state")?.to_owned();
+    let code = req_str(&input, "code")?.to_owned();
+    let a = app.clone();
+    blocking(move || {
+        let stored = a
+            .store
+            .take_oauth_state(&state)?
+            .ok_or_else(|| bad("OAuth state is unknown or expired; restart authorisation"))?;
+        let connection_id = stored["connection_id"]
+            .as_str()
+            .ok_or_else(|| bad("OAuth state has no connection"))?
+            .to_owned();
+        let client_id = stored["client_id"].as_str().unwrap_or("").to_owned();
+        let redirect_uri = stored["redirect_uri"].as_str().unwrap_or("").to_owned();
+        let client_secret = {
+            let db = a.store.db();
+            Store::connection_secret_in(&db, &connection_id, "oauth_client_secret").ok().flatten()
+        };
+        let tokens = crate::github::exchange_oauth_code(
+            &client_id,
+            client_secret.as_deref(),
+            &code,
+            &redirect_uri,
+        )?;
+        let refresh = tokens
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| {
+                Error::new(
+                    409,
+                    "CONNECTION_NOT_GRANTED",
+                    "GitHub did not return a refresh token; enable refresh tokens for this OAuth App and retry",
+                )
+            })?
+            .to_owned();
+        // Verify the account with the access token, then drop it.
+        let access = tokens
+            .get("access_token")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let user = crate::github::api_get(&access, "/user")?;
+        drop(access);
+        let login = user
+            .get("login")
+            .and_then(Value::as_str)
+            .ok_or_else(|| internal("GitHub /user returned no login"))?
+            .to_owned();
+        let account_id = user.get("id").and_then(Value::as_i64).ok_or_else(|| {
+            internal("GitHub /user returned no id")
+        })?;
+        let row = a.store.tx(|c| {
+            Store::complete_oauth_connection_in(
+                c,
+                &connection_id,
+                &login,
+                account_id,
+                &refresh,
+                client_secret.as_deref(),
+                "operator",
+            )
+        })?;
+        a.store.notify();
+        Ok(Json(json!({"connection": a.store.connection_public_json(&row.id)?})))
+    })
+    .await
+}
+
+/// GitHub webhook receiver: HMAC-SHA256 verified against the
+/// connection's webhook secret, then emitted onto the bus as
+/// `github.<event>` with the delivery id as the dedup uid. No
+/// operator auth (GitHub calls it), JSON only, rate-limited to 60
+/// deliveries a minute per connection. A bad signature writes no
+/// event. Unknown connection ids are rejected. No new trigger kinds,
+/// no PR-comment commands, no CI polling, no auto-merge — the bus
+/// only.
+async fn connection_webhook(
+    State(app): State<Shared>,
+    Path(id): Path<String>,
+    h: HeaderMap,
+    bytes: Bytes,
+) -> ApiResult {
+    let event = h
+        .get("x-github-event")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    let delivery = h
+        .get("x-github-delivery")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    let signature = h
+        .get("x-hub-signature-256")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    if event.is_empty() || event.len() > 64 || delivery.is_empty() || delivery.len() > 128 {
+        return Err(bad("Webhook needs X-GitHub-Event and X-GitHub-Delivery headers"));
+    }
+    let content_type = h
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !content_type.contains("application/json") {
+        return Err(bad("Webhook payload must be JSON"));
+    }
+    let a = app.clone();
+    let body_bytes = bytes.to_vec();
+    blocking(move || {
+        // Rate limit: 60 deliveries a minute per connection.
+        static WEBHOOK_LIMIT: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashMap<String, (i64, i64)>>,
+        > = std::sync::OnceLock::new();
+        {
+            let mut guard = WEBHOOK_LIMIT
+                .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let now = now_ms();
+            let entry = guard.entry(id.clone()).or_insert((0, 0));
+            if now - entry.1 > 60_000 {
+                *entry = (0, now);
+            }
+            entry.0 += 1;
+            if entry.0 > 60 {
+                return Err(Error::new(429, "RATE_LIMITED", "Too many webhook deliveries for this connection"));
+            }
+        }
+        let secret = {
+            let db = a.store.db();
+            let row = Store::connection_in(&db, &id)?;
+            if row.status == "revoked" {
+                return Err(Error::new(409, "CONNECTION_REVOKED", format!("Connection {id} was revoked")));
+            }
+            Store::connection_secret_in(&db, &id, "webhook_secret")?
+        };
+        let Some(secret) = secret else {
+            return Err(Error::new(
+                401,
+                "CONNECTION_NOT_GRANTED",
+                "This connection has no webhook secret configured",
+            ));
+        };
+        if !crate::github::verify_webhook_signature(&secret, &body_bytes, &signature) {
+            return Err(Error::new(401, "CONNECTION_NOT_GRANTED", "Webhook signature verification failed"));
+        }
+        let payload: Value = serde_json::from_slice(&body_bytes)
+            .map_err(|_| bad("Webhook payload is not valid JSON"))?;
+        let mut event_payload = json!({
+            "connection_id": id,
+            "event": event,
+            "action": payload.get("action").cloned().unwrap_or(Value::Null),
+            "repository": payload.get("repository").and_then(|r| r.get("full_name")).cloned().unwrap_or(Value::Null),
+            "sender": payload.get("sender").and_then(|s| s.get("login")).cloned().unwrap_or(Value::Null),
+        });
+        event_payload["payload"] = payload;
+        let emitted = a.store.emit_event_with_uid(
+            &format!("github.{event}"),
+            None,
+            Some(&delivery),
+            &event_payload,
+        )?;
+        Ok(Json(json!({"event": emitted})))
+    })
+    .await
+}
+
+async fn grant_agent_connection(
+    State(app): State<Shared>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    bytes: Bytes,
+) -> ApiResult {
+    operator(&app, &h)?;
+    let input = body(&bytes, &["connection_id"])?;
+    let connection_id = req_str(&input, "connection_id")?.to_owned();
+    blocking(move || {
+        app.store.grant_agent_connection(&id, &connection_id, "operator")?;
+        Ok(Json(json!({"agent": id, "connection_id": connection_id, "granted": true})))
+    })
+    .await
+}
+
+async fn ungrant_agent_connection(
+    State(app): State<Shared>,
+    h: HeaderMap,
+    Path((id, conn)): Path<(String, String)>,
+) -> ApiResult {
+    operator(&app, &h)?;
+    blocking(move || {
+        app.store.ungrant_agent_connection(&id, &conn, "operator")?;
+        Ok(Json(json!({"agent": id, "connection_id": conn, "granted": false})))
+    })
+    .await
+}
+
+async fn grant_workflow_trust(
+    State(app): State<Shared>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    bytes: Bytes,
+) -> ApiResult {
+    operator(&app, &h)?;
+    let input = body(&bytes, &["workspace_id", "workspace", "connection_ids", "script_trust", "revision"])?;
+    let connection_ids = parse_connection_ids(input.get("connection_ids"))?;
+    let script_trust = input.get("script_trust").and_then(Value::as_bool).unwrap_or(false);
+    blocking(move || {
+        let workflow = app.store.workflow(&id)?;
+        let revision = input
+            .get("revision")
+            .and_then(Value::as_i64)
+            .unwrap_or(workflow.revision);
+        let workspace_id = match input.get("workspace_id").and_then(Value::as_i64) {
+            Some(ws) => ws,
+            None => {
+                let workspace = req_str(&input, "workspace")?;
+                Store::workspace_id_in(&app.store.db(), workspace)?
+            }
+        };
+        let grant = app.store.create_trust_grant(
+            &id,
+            revision,
+            workspace_id,
+            &connection_ids,
+            script_trust,
+            "operator",
+        )?;
+        Ok(Json(json!({"grant": grant})))
+    })
+    .await
+}
+
+async fn get_workflow_trust(
+    State(app): State<Shared>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
+    operator(&app, &h)?;
+    let workspace_id = q
+        .get("workspace_id")
+        .and_then(|s| s.parse().ok());
+    let revision = q.get("revision").and_then(|s| s.parse().ok());
+    blocking(move || {
+        let workflow = app.store.workflow(&id)?;
+        let revision = revision.unwrap_or(workflow.revision);
+        let grant = match workspace_id {
+            Some(ws) => app.store.live_trust_grant(&id, revision, ws)?,
+            None => None,
+        };
+        Ok(Json(json!({"grant": grant})))
+    })
+    .await
+}
+
+async fn revoke_workflow_trust(
+    State(app): State<Shared>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    bytes: Bytes,
+) -> ApiResult {
+    operator(&app, &h)?;
+    let input = body(&bytes, &["workspace_id", "workspace", "revision"])?;
+    blocking(move || {
+        let workflow = app.store.workflow(&id)?;
+        let revision = input
+            .get("revision")
+            .and_then(Value::as_i64)
+            .unwrap_or(workflow.revision);
+        let workspace_id = match input.get("workspace_id").and_then(Value::as_i64) {
+            Some(ws) => ws,
+            None => {
+                let workspace = req_str(&input, "workspace")?;
+                Store::workspace_id_in(&app.store.db(), workspace)?
+            }
+        };
+        app.store.revoke_trust_grant(&id, revision, workspace_id, "operator")?;
+        Ok(Json(json!({"revoked": true})))
+    })
+    .await
+}
+
+async fn list_workflow_triggers(
+    State(app): State<Shared>,
+    h: HeaderMap,
+) -> ApiResult {
+    operator(&app, &h)?;
+    blocking(move || {
+        Ok(Json(json!({"triggers": app.store.list_workflow_triggers()?})))
+    })
+    .await
+}
+
+async fn create_workflow_trigger(
+    State(app): State<Shared>,
+    h: HeaderMap,
+    bytes: Bytes,
+) -> ApiResult {
+    operator(&app, &h)?;
+    let input = body(
+        &bytes,
+        &[
+            "workflow_id",
+            "event_key",
+            "correlation_key",
+            "workspace",
+            "inputs_template",
+            "artifact_grants",
+            "connection_ids",
+        ],
+    )?;
+    let connection_ids = parse_connection_ids(input.get("connection_ids"))?;
+    blocking(move || {
+        let row = app.store.create_workflow_trigger_with_connections(
+            req_str(&input, "workflow_id")?,
+            req_str(&input, "event_key")?,
+            input["correlation_key"].as_str(),
+            req_str(&input, "workspace")?,
+            input.get("inputs_template").unwrap_or(&json!({})),
+            input.get("artifact_grants").unwrap_or(&json!([])),
+            &connection_ids,
+            "operator",
+        )?;
+        Ok(Json(json!({"trigger": row})))
+    })
+    .await
+}
+
+async fn delete_workflow_trigger(
+    State(app): State<Shared>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult {
+    operator(&app, &h)?;
+    blocking(move || {
+        app.store.delete_workflow_trigger(&id)?;
+        Ok(Json(json!({"deleted": true})))
     })
     .await
 }
