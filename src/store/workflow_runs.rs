@@ -6063,6 +6063,94 @@ impl Store {
                     "A trust grant may only decide trust gates",
                 ));
             }
+            // Multi-user: separation of duties by identity. A gate
+            // whose policy names a reviewer role must be decided by
+            // that role's reviewer, never by the operator — and a
+            // reviewer may not decide work their own role/agent
+            // produced. An operator-evaluator gate may be decided by
+            // the operator (or a trust grant, on a trust gate), never
+            // by a reviewer agent.
+            if let Some(role) = policy.evaluator.evaluator_role() {
+                match &actor {
+                    GateActor::Operator(_) => {
+                        return Err(Error::new(
+                            403,
+                            "GATE_ACTOR_FORBIDDEN",
+                            format!(
+                                "Gate {step_key} is evaluated by the {role} role, not by the operator"
+                            ),
+                        ));
+                    }
+                    GateActor::Reviewer(name) => {
+                        let reviewer = name.trim().trim_start_matches("agent:").to_lowercase();
+                        // Where a binding exists for the evaluator
+                        // role, the reviewer must be the bound agent
+                        // (by id or by name).
+                        if let Some(bound) = c
+                            .query_row(
+                                "SELECT agent_id FROM run_role_bindings WHERE run_id=?1 AND role=?2 COLLATE NOCASE",
+                                params![run_id, role],
+                                |r| r.get::<_, String>(0),
+                            )
+                            .optional()?
+                        {
+                            let bound_name = Store::agent_in(c, &bound)
+                                .map(|a| a.name.to_lowercase())
+                                .unwrap_or_default();
+                            if reviewer != bound.to_lowercase() && reviewer != bound_name {
+                                return Err(Error::new(
+                                    403,
+                                    "GATE_ACTOR_FORBIDDEN",
+                                    format!(
+                                        "Gate {step_key} is evaluated by the {role} role, bound to {bound}, not {name}"
+                                    ),
+                                ));
+                            }
+                        }
+                        // The producing role cannot hold the evaluator
+                        // role by identity: the reviewer must not be
+                        // the agent that produced any upstream output
+                        // (or, for a task gate, the step's own task).
+                        let mut producing: std::collections::BTreeSet<String> =
+                            std::collections::BTreeSet::new();
+                        let mut producer_keys: Vec<String> =
+                            ancestor_keys(&definitions, step_key).into_iter().collect();
+                        producer_keys.push(step_key.to_owned());
+                        for key in producer_keys {
+                            if let Some(row) = rows.get(&key) {
+                                if let Some(task_id) = row.task_id {
+                                    if let Ok(task) = Store::task_in(c, task_id) {
+                                        if let Some(agent) = &task.agent_id {
+                                            producing.insert(agent.to_lowercase());
+                                            if let Ok(agent_row) = Store::agent_in(c, agent) {
+                                                producing.insert(agent_row.name.to_lowercase());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if producing.contains(&reviewer) {
+                            return Err(Error::new(
+                                403,
+                                "GATE_ACTOR_FORBIDDEN",
+                                format!(
+                                    "The agent that produced the work cannot evaluate gate {step_key}"
+                                ),
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            } else if matches!(policy.evaluator, GateEvaluator::Builtin(BuiltinEvaluator::Operator)) {
+                if matches!(&actor, GateActor::Reviewer(_)) {
+                    return Err(Error::new(
+                        403,
+                        "GATE_ACTOR_FORBIDDEN",
+                        format!("Gate {step_key} is evaluated by the operator, not by a reviewer agent"),
+                    ));
+                }
+            }
             let send_back_targets: &[String] =
                 policy.route_back_to.as_deref().unwrap_or_default();
             let (action_name, action_note) = match &action {
@@ -11608,6 +11696,115 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!((err.status, err.code.as_str()), (403, "GATE_ACTOR_FORBIDDEN"));
+    }
+
+    #[test]
+    fn gate_decision_enforces_reviewer_role_and_producer_identity() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let def = create_def(
+            &s,
+            v2def(json!([
+                task("spec", &[]),
+                {"key":"g","kind":"gate","prompt":"Review","depends_on":["spec"],
+                 "gate_policy":{"evaluator":{"role":"reviewer"},"route_back_to":["spec"]}},
+                task("ship", &["g"])
+            ])),
+        );
+        let run = start_def(&s, dir.path(), &def, json!({}), "req-1");
+        settle(&s, &run.id, "spec", "Ready");
+        assert_eq!(step(&s, &run.id, "g")["status"], "gate");
+        let decision = step(&s, &run.id, "g")["decision_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let approve = GateAction::Approve { route: None, note: None };
+        // The operator cannot decide a reviewer-role gate, even
+        // under a named identity.
+        let err = s
+            .decide_workflow_gate_as(&run.id, "g", &decision, approve.clone(), GateActor::Operator("ada".into()), 40)
+            .unwrap_err();
+        assert_eq!((err.status, err.code.as_str()), (403, "GATE_ACTOR_FORBIDDEN"));
+        // The agent that produced the spec cannot evaluate it either,
+        // by identity (its bound agent id, whatever it resolved to).
+        let producer: String = s
+            .db()
+            .query_row(
+                "SELECT agent_id FROM run_role_bindings WHERE run_id=?1 AND role='writer'",
+                [&run.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let err = s
+            .decide_workflow_gate_as(&run.id, "g", &decision, approve.clone(), GateActor::Reviewer(producer), 40)
+            .unwrap_err();
+        assert_eq!((err.status, err.code.as_str()), (403, "GATE_ACTOR_FORBIDDEN"));
+        // The gate is untouched by the rejected attempts.
+        assert_eq!(step(&s, &run.id, "g")["status"], "gate");
+        // A reviewer who did not produce the work may decide it, and
+        // the approval records their identity.
+        s.decide_workflow_gate_as(&run.id, "g", &decision, approve, GateActor::Reviewer("reviewer".into()), 40)
+            .unwrap();
+        assert_eq!(s.gate_approvals(&run.id).unwrap()[0].actor, "agent:reviewer");
+
+        // An operator-evaluator gate rejects a reviewer agent, and
+        // records the named operator who decides it.
+        let def = create_def(
+            &s,
+            v2def(json!([
+                task("spec2", &[]),
+                {"key":"g2","kind":"gate","prompt":"Review","depends_on":["spec2"],
+                 "gate_policy":{"evaluator":"operator","route_back_to":["spec2"]}},
+                task("ship2", &["g2"])
+            ])),
+        );
+        let run = start_def(&s, dir.path(), &def, json!({}), "req-2");
+        settle(&s, &run.id, "spec2", "Ready");
+        let decision = step(&s, &run.id, "g2")["decision_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let err = s
+            .decide_workflow_gate_as(&run.id, "g2", &decision, GateAction::Approve { route: None, note: None }, GateActor::Reviewer("reviewer".into()), 40)
+            .unwrap_err();
+        assert_eq!((err.status, err.code.as_str()), (403, "GATE_ACTOR_FORBIDDEN"));
+        s.decide_workflow_gate_as(&run.id, "g2", &decision, GateAction::Approve { route: None, note: None }, GateActor::Operator("ada".into()), 40)
+            .unwrap();
+        assert_eq!(s.gate_approvals(&run.id).unwrap()[0].actor, "ada");
+    }
+
+    #[test]
+    fn verdict_rejects_a_person_evaluating_their_own_human_task() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let def = create_def(
+            &s,
+            v2def(json!([
+                {"key":"h","kind":"human_task","title":"Merge","brief":"Merge the PR",
+                 "done_when":"Merged","depends_on":[],"assignee":"Ada",
+                 "due_after_seconds":0,"on_overdue":"remind"},
+                task("ship", &["h"])
+            ])),
+        );
+        let run = start_def(&s, dir.path(), &def, json!({}), "req-1");
+        let task_id = human_task_id(&s, &run.id);
+        s.complete_human_task_as(task_id, "{\"merged\": true}", "ada", 20)
+            .unwrap();
+        let per_criterion = json!([{"criterion_id":"done_when","result":"achieved",
+            "evidence":[{"artifact_id":"a","version":"v1"}]}]);
+        // Ada did the work, so Ada cannot judge it — by identity,
+        // case-insensitively.
+        let err = s
+            .record_mission_verdict(task_id, "Ada", "operator", &per_criterion, "achieved", 30)
+            .unwrap_err();
+        assert_eq!((err.status, err.code.as_str()), (403, "VERDICT_SELF_EVALUATION"));
+        // Another person may evaluate it.
+        let (row, _) = s
+            .record_mission_verdict(task_id, "bob", "operator", &per_criterion, "achieved", 40)
+            .unwrap();
+        assert_eq!(row.evaluator, "bob");
     }
 
     // Slice 3.7: human tasks — assignment, due dates, overdue actions,

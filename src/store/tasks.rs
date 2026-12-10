@@ -1706,8 +1706,14 @@ impl Store {
     /// assistant and the Assistant executed any task in the tree
     /// (owner session or agent), and whenever the evaluator string
     /// names or ids an agent that executed any task in the tree.
-    /// Owner and operator evaluators are always allowed in the
-    /// single-operator model: the operator never executes tasks.
+    /// Multi-user: a person likewise never evaluates work they
+    /// personally did — when the evaluator is a human (kind
+    /// operator) and their identity matches a human task's
+    /// `completed_by` or `assigned_to` anywhere in the tree, the
+    /// verdict is rejected. Owner and operator evaluators are always
+    /// allowed in the single-operator model: the operator never
+    /// executes tasks — except a human task they personally saved,
+    /// which is exactly what the identity check above catches.
     fn check_verdict_self_evaluation_in(
         c: &Connection,
         task: &TaskRow,
@@ -1717,6 +1723,7 @@ impl Store {
         let tree = Self::task_tree_ids_in(c, task.id)?;
         let mut executor_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         let mut executor_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut human_producers: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         let mut assistant_executed = false;
         let assistant_session: Option<String> = c
             .query_row("SELECT value FROM meta WHERE key='assistant_session'", [], |r| r.get(0))
@@ -1726,6 +1733,13 @@ impl Store {
             .optional()?;
         for id in &tree {
             let t = Self::task_in(c, *id)?;
+            if t.owner_kind == "person" {
+                for person in [&t.assigned_to, &t.completed_by] {
+                    if let Some(person) = person {
+                        human_producers.insert(person.to_lowercase());
+                    }
+                }
+            }
             if let Some(owner) = &t.owner_session {
                 if assistant_session.as_deref() == Some(owner.as_str()) {
                     assistant_executed = true;
@@ -1764,6 +1778,29 @@ impl Store {
                 "VERDICT_SELF_EVALUATION",
                 "The agent that did the work cannot evaluate its own mission",
             ));
+        }
+        // Multi-user: a person cannot evaluate work they personally
+        // did. The generic `operator` actor and the desk's display
+        // name are the same desk operator under two names, so a
+        // human task saved by one matches an evaluator named the
+        // other.
+        if evaluator_kind == "operator" {
+            let display = Self::settings_in(c)?.operator_display().to_lowercase();
+            let desk_names: std::collections::BTreeSet<&str> =
+                ["operator", display.as_str()].into_iter().collect();
+            let evaluator_is_desk = desk_names.contains(evaluator_lower.as_str());
+            let produced_by_desk = human_producers
+                .iter()
+                .any(|p| desk_names.contains(p.as_str()));
+            if human_producers.contains(&evaluator_lower)
+                || (evaluator_is_desk && produced_by_desk)
+            {
+                return Err(Error::new(
+                    403,
+                    "VERDICT_SELF_EVALUATION",
+                    "A person cannot evaluate work they personally did",
+                ));
+            }
         }
         Ok(())
     }
