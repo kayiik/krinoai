@@ -15,6 +15,9 @@ pub(super) fn routes() -> Router<Shared> {
         .route("/api/workflow-runs", get(workflow_runs))
         .route("/api/workflow-runs/{id}", get(workflow_run))
         .route("/api/workflow-runs/{id}/gates/{step}", post(gate))
+        .route("/api/workflow-runs/{id}/pause", post(pause_workflow_run))
+        .route("/api/workflow-runs/{id}/resume", post(resume_workflow_run))
+        .route("/api/workflow-runs/{id}/cancel", post(cancel_workflow_run))
         .route("/api/approvals", get(approvals))
         .route("/api/approvals/{id}", get(approval_receipt))
         .route("/api/approvals/{id}/decision", post(decide_approval))
@@ -339,6 +342,51 @@ async fn workflow_run(
 ) -> ApiResult {
     operator(&app, &h)?;
     blocking(move || Ok(Json(json!({"run":app.store.workflow_run(&id)?})))).await
+}
+
+/// Operator run controls (ontology p.25 state machine). Pause, resume and
+/// cancel are operator-only: they move the run between states, never
+/// decide a gate or rewrite history.
+async fn pause_workflow_run(
+    State(app): State<Shared>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult {
+    operator(&app, &h)?;
+    blocking(move || {
+        let run = app.store.pause_workflow_run(&id, now_ms())?;
+        Ok(Json(json!({"run":app.store.workflow_run(&run.id)?})))
+    })
+    .await
+}
+
+async fn resume_workflow_run(
+    State(app): State<Shared>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult {
+    operator(&app, &h)?;
+    blocking(move || {
+        let run = app.store.resume_workflow_run(&id, now_ms())?;
+        Ok(Json(json!({"run":app.store.workflow_run(&run.id)?})))
+    })
+    .await
+}
+
+async fn cancel_workflow_run(
+    State(app): State<Shared>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    bytes: Bytes,
+) -> ApiResult {
+    operator(&app, &h)?;
+    let input = body(&bytes, &["note"])?;
+    let note = input["note"].as_str().map(str::to_owned);
+    blocking(move || {
+        let run = app.store.cancel_workflow_run(&id, note.as_deref(), now_ms())?;
+        Ok(Json(json!({"run":app.store.workflow_run(&run.id)?})))
+    })
+    .await
 }
 
 async fn gate(
@@ -1074,6 +1122,54 @@ mod tests {
         ] {
             assert!(!desk[key].is_null(), "{key}");
         }
+    }
+
+    /// Slice 3.2: the pause / resume / cancel run endpoints move the run
+    /// through the state machine and reject illegal moves with 409.
+    #[tokio::test]
+    async fn run_pause_resume_cancel_endpoints() {
+        let (app, dir) = fixture();
+        let created = ok(
+            &app,
+            "POST",
+            "/api/workflows",
+            json!({"name":"Pause","definition":{"steps":[
+                {"key":"spec","kind":"mission","agent":"writer","title":"Spec","brief":"Write","done_when":"Done"}
+            ]}}),
+        )
+        .await;
+        let id = created["workflow"]["id"].as_str().unwrap().to_owned();
+        let started = ok(
+            &app,
+            "POST",
+            &format!("/api/workflows/{id}/runs"),
+            json!({"workspace":dir.path(),"inputs":{},"request_id":"req-pause"}),
+        )
+        .await;
+        let run_id = started["run"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(started["run"]["status"], "running");
+        let base = format!("/api/workflow-runs/{run_id}");
+        let paused = ok(&app, "POST", &format!("{base}/pause"), json!({})).await;
+        assert_eq!(paused["run"]["status"], "paused");
+        let (status, error) = request(&app, "POST", &format!("{base}/pause"), json!({}), true).await;
+        assert_eq!(status, 409);
+        assert_eq!(error["error"]["code"], "RUN_TRANSITION_ILLEGAL");
+        let resumed = ok(&app, "POST", &format!("{base}/resume"), json!({})).await;
+        assert_eq!(resumed["run"]["status"], "running");
+        let cancelled = ok(
+            &app,
+            "POST",
+            &format!("{base}/cancel"),
+            json!({"note": "stopping"}),
+        )
+        .await;
+        assert_eq!(cancelled["run"]["status"], "cancelled");
+        assert_eq!(cancelled["run"]["error"], "stopping");
+        let (status, error) = request(&app, "POST", &format!("{base}/resume"), json!({}), true).await;
+        assert_eq!(status, 409);
+        assert_eq!(error["error"]["code"], "RUN_TRANSITION_ILLEGAL");
+        let (status, _) = request(&app, "POST", "/api/workflow-runs/missing/pause", json!({}), true).await;
+        assert_eq!(status, 404);
     }
 
     #[tokio::test]

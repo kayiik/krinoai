@@ -546,6 +546,72 @@ fn mission_state_in(c: &Connection, task: i64, accepted: &BTreeSet<i64>) -> Resu
     Ok(None)
 }
 
+/// Run state machine (ontology p.25, docs/ontology-naming.md). The stored
+/// name for the ontology's "gated" state is `gate`, matching the step
+/// status. Illegal transitions are rejected, never silently coerced:
+/// a caller that gets an error must decide what to do instead of assuming
+/// the run moved.
+///
+/// Legal moves:
+/// - pending: first task starts (running), or a role cannot be bound
+///   (blocked); the operator may cancel before it starts.
+/// - running: waiting, awaiting_human, gate, blocked, paused,
+///   compensating, completed, failed, cancelled.
+/// - waiting: running on its event or timeout routing; cancelled.
+/// - awaiting_human: running on save, blocked or cancelled if reassigned
+///   or stopped, paused when on_overdue says pause.
+/// - gate: running (approve / request-changes) or cancelled.
+/// - blocked: running when resolved, or cancelled. Blocked means something
+///   is missing; it never becomes paused — a missing runtime with
+///   pause_for_operator stays blocked until fixed.
+/// - paused: running on resume, or cancelled.
+/// - compensating: failed (compensated, or compensation impossible).
+/// - failed: running on resume (resumable), or cancelled. completed and
+///   cancelled are terminal.
+pub(crate) fn validate_run_transition(from: &str, to: &str) -> Result<()> {
+    if from == to {
+        return Err(conflict(
+            "RUN_TRANSITION_ILLEGAL",
+            format!("A {from} run is already {to}; no transition applies"),
+        ));
+    }
+    let allowed: &[&str] = match from {
+        "pending" => &["running", "blocked", "cancelled"],
+        "running" => &[
+            "waiting",
+            "awaiting_human",
+            "gate",
+            "blocked",
+            "paused",
+            "compensating",
+            "completed",
+            "failed",
+            "cancelled",
+        ],
+        "waiting" => &["running", "cancelled"],
+        "awaiting_human" => &["running", "blocked", "paused", "cancelled"],
+        "gate" => &["running", "cancelled"],
+        "blocked" => &["running", "cancelled"],
+        "paused" => &["running", "cancelled"],
+        "compensating" => &["failed"],
+        "failed" => &["running", "cancelled"],
+        "completed" | "cancelled" => &[],
+        _ => {
+            return Err(internal(format!(
+                "Unknown run status \"{from}\"; the run record is corrupt"
+            )))
+        }
+    };
+    if allowed.contains(&to) {
+        Ok(())
+    } else {
+        Err(conflict(
+            "RUN_TRANSITION_ILLEGAL",
+            format!("A {from} run cannot move to {to}"),
+        ))
+    }
+}
+
 fn advance_run_in(
     c: &Connection,
     run: &WorkflowRunRow,
@@ -553,7 +619,7 @@ fn advance_run_in(
     settle: bool,
     occupied: &impl Fn(&str) -> bool,
 ) -> Result<bool> {
-    if !matches!(run.status.as_str(), "running" | "gate" | "blocked") {
+    if !matches!(run.status.as_str(), "pending" | "running" | "gate" | "blocked") {
         return Ok(false);
     }
     if cleanup_pending(c,&run.id)? { return Ok(false); }
@@ -802,6 +868,23 @@ fn advance_run_in(
         "running"
     };
     let error = blocker.map(|(_, reason)| reason);
+    // The engine derives the run status from its steps in one pass. A run
+    // that was gated or blocked first returns to running — the gate was
+    // decided, the block cleared — and only then settles into the derived
+    // state, so gate -> running -> completed is two legal moves, not one
+    // illegal jump. Accept the composed move, but only for the states the
+    // engine can derive (running/gate/blocked/completed/failed): a derived
+    // paused/waiting/awaiting_human/compensating is still rejected, since
+    // only an operator action or a later slice may produce those.
+    if status != run.status {
+        let direct = validate_run_transition(&run.status, status);
+        let composed = matches!(status, "running" | "gate" | "blocked" | "completed" | "failed")
+            && validate_run_transition(&run.status, "running").is_ok()
+            && validate_run_transition("running", status).is_ok();
+        if direct.is_err() && !composed {
+            return Err(direct.unwrap_err());
+        }
+    }
     if status == "failed" {
         cancel_steps_in(c, rows.into_values(), now)?;
     }
@@ -1165,7 +1248,7 @@ impl Store {
                     &json!({"workflow":workflow_id,"revision":workflow.revision,"workspace_id":workspace_id}).to_string())?;
             }
             c.execute("INSERT INTO workflow_runs(id,workflow_id,definition_revision,definition,workspace_id,request_id,inputs,status,created_at,updated_at)
-                VALUES(?1,?2,?3,?4,?5,?6,?7,'running',?8,?8)",
+                VALUES(?1,?2,?3,?4,?5,?6,?7,'pending',?8,?8)",
                 params![id,workflow.id,workflow.revision,serde_json::to_string(&workflow.definition)?,workspace_id,request_id,inputs.to_string(),now_ms])?;
             let mut definitions = BTreeMap::new();
             definition_steps(&workflow.definition.steps, &mut definitions);
@@ -1188,7 +1271,11 @@ impl Store {
         occupied: impl Fn(&str) -> bool,
     ) -> Result<usize> {
         let count = self.tx(|c| {
-            let mut st = c.prepare(&format!("SELECT {RUN_COLS} FROM workflow_runs WHERE status IN ('running','gate','blocked') ORDER BY created_at,id"))?;
+            // Paused, failed, waiting, awaiting_human and compensating runs
+            // are not advanced by the tick: paused and failed runs move only
+            // on an operator resume, and the other states have no producer
+            // yet (later slices). See also the tick() comment in runner.
+            let mut st = c.prepare(&format!("SELECT {RUN_COLS} FROM workflow_runs WHERE status IN ('pending','running','gate','blocked') ORDER BY created_at,id"))?;
             let rows = st.query_map([], run_row)?.collect::<std::result::Result<Vec<_>, _>>()?;
             let mut changed = 0;
             for row in rows {
@@ -1273,9 +1360,7 @@ impl Store {
                     set_step_done(c, gate, &summary, now_ms)?;
                 }
                 GateAction::Stop { .. } => {
-                    cancel_steps_in(c, rows.values().cloned(), now_ms)?;
-                    c.execute("UPDATE workflow_runs SET status='cancelled',error=?2,updated_at=?3,completed_at=?3 WHERE id=?1",
-                        params![run_id,note,now_ms])?;
+                    Self::cancel_run_in(c, &run, rows.values().cloned().collect(), now_ms, note)?;
                 }
                 GateAction::SendBack { target_step, override_attempt_limit, .. } => {
                     if !send_back_targets.contains(target_step) {
@@ -1321,6 +1406,139 @@ impl Store {
                     "route":approved_route,
                     "override_attempt_limit":matches!(action, GateAction::SendBack { override_attempt_limit: true, .. })}).to_string())?;
             run_in(c, run_id)
+        })?;
+        self.notify();
+        Ok(row)
+    }
+
+    /// Shared cancel path (gate Stop and the operator cancel endpoint):
+    /// cancel the live steps, mark the run cancelled with the operator's
+    /// note as its error, and audit it. The gate path audits the decision
+    /// itself separately afterwards.
+    fn cancel_run_in(
+        c: &Connection,
+        run: &WorkflowRunRow,
+        rows: Vec<WorkflowStepRunRow>,
+        now: i64,
+        note: Option<&str>,
+    ) -> Result<()> {
+        cancel_steps_in(c, rows.into_iter(), now)?;
+        c.execute(
+            "UPDATE workflow_runs SET status='cancelled',error=?2,updated_at=?3,completed_at=?3 WHERE id=?1",
+            params![run.id, note, now],
+        )?;
+        Self::audit_in(
+            c,
+            "operator",
+            "workflow.cancel",
+            &run.id,
+            &json!({"from":run.status,"note":note}).to_string(),
+        )?;
+        Ok(())
+    }
+
+    /// Pause a runnable run. States only: the tick stops advancing the run
+    /// and no new script steps dispatch while it is paused, but pause does
+    /// not freeze a CLI call already in flight — pre-emption at a safe
+    /// point is a later slice (ontology p.21). Blocked runs cannot be
+    /// paused: something is missing and must be fixed first.
+    pub fn pause_workflow_run(&self, id: &str, now_ms: i64) -> Result<WorkflowRunRow> {
+        let row = self.tx(|c| {
+            let run = run_in(c, id)?;
+            validate_run_transition(&run.status, "paused")?;
+            c.execute(
+                "UPDATE workflow_runs SET status='paused',updated_at=?2 WHERE id=?1",
+                params![id, now_ms],
+            )?;
+            Self::audit_in(
+                c,
+                "operator",
+                "workflow.pause",
+                id,
+                &json!({"from":run.status}).to_string(),
+            )?;
+            run_in(c, id)
+        })?;
+        self.notify();
+        Ok(row)
+    }
+
+    /// Resume a paused run, or a failed run. A failed run re-enters
+    /// `running` from the failed point: the failed step rows stay in the
+    /// table as the record of the failure (and the run's error stays in
+    /// the audit entry below), done steps stand, and the failed and
+    /// cancelled-not-yet-run steps get fresh rows at the next attempt so
+    /// the next tick re-materialises them. Nothing is rewritten.
+    pub fn resume_workflow_run(&self, id: &str, now_ms: i64) -> Result<WorkflowRunRow> {
+        let row = self.tx(|c| {
+            let run = run_in(c, id)?;
+            validate_run_transition(&run.status, "running")?;
+            if cleanup_pending(c, id)? {
+                return Err(conflict(
+                    "SCRIPT_CLEANUP_PENDING",
+                    "Waiting for the owned script process tree to stop",
+                ));
+            }
+            if run.status == "failed" {
+                let rows = current_steps(c, id)?;
+                let mut definitions = BTreeMap::new();
+                definition_steps(&run.definition.steps, &mut definitions);
+                for row in rows.values() {
+                    if matches!(row.status.as_str(), "failed" | "cancelled") {
+                        let attempt = row
+                            .attempt
+                            .checked_add(1)
+                            .ok_or_else(|| internal("Workflow attempt overflow"))?;
+                        insert_step_in(
+                            c,
+                            id,
+                            definitions[row.step_key.as_str()],
+                            attempt,
+                            row.note.as_deref(),
+                            now_ms,
+                        )?;
+                    }
+                }
+                c.execute(
+                    "UPDATE workflow_runs SET status='running',updated_at=?2,completed_at=NULL WHERE id=?1",
+                    params![id, now_ms],
+                )?;
+            } else {
+                c.execute(
+                    "UPDATE workflow_runs SET status='running',updated_at=?2 WHERE id=?1",
+                    params![id, now_ms],
+                )?;
+            }
+            Self::audit_in(
+                c,
+                "operator",
+                "workflow.resume",
+                id,
+                &json!({"from":run.status,"error":run.error}).to_string(),
+            )?;
+            // Re-materialise immediately (as a fresh start does) so the
+            // returned run already shows the step the resume restarts.
+            let live = run_in(c, id)?;
+            advance_run_in(c, &live, now_ms, false, &|_| true)?;
+            run_in(c, id)
+        })?;
+        self.notify();
+        Ok(row)
+    }
+
+    /// Cancel a run from any non-terminal state.
+    pub fn cancel_workflow_run(
+        &self,
+        id: &str,
+        note: Option<&str>,
+        now_ms: i64,
+    ) -> Result<WorkflowRunRow> {
+        let row = self.tx(|c| {
+            let run = run_in(c, id)?;
+            validate_run_transition(&run.status, "cancelled")?;
+            let rows = current_steps(c, id)?;
+            Self::cancel_run_in(c, &run, rows.into_values().collect(), now_ms, note)?;
+            run_in(c, id)
         })?;
         self.notify();
         Ok(row)
@@ -2331,6 +2549,211 @@ mod tests {
             assert!(!s.workflow_stop_is_current(&other.id).unwrap());
             assert_eq!(s.task(unrelated.id).unwrap().status, "active");
         }
+    }
+
+    /// Slice 3.2: every row of the ontology p.25 transition table, plus the
+    /// illegal moves the table forbids (notably blocked -> paused).
+    #[test]
+    fn run_state_machine_transition_table() {
+        let states = [
+            "pending",
+            "running",
+            "waiting",
+            "awaiting_human",
+            "gate",
+            "blocked",
+            "paused",
+            "compensating",
+            "completed",
+            "failed",
+            "cancelled",
+        ];
+        let legal: std::collections::BTreeSet<(&str, &str)> = [
+            ("pending", "running"),
+            ("pending", "blocked"),
+            ("pending", "cancelled"),
+            ("running", "waiting"),
+            ("running", "awaiting_human"),
+            ("running", "gate"),
+            ("running", "blocked"),
+            ("running", "paused"),
+            ("running", "compensating"),
+            ("running", "completed"),
+            ("running", "failed"),
+            ("running", "cancelled"),
+            ("waiting", "running"),
+            ("waiting", "cancelled"),
+            ("awaiting_human", "running"),
+            ("awaiting_human", "blocked"),
+            ("awaiting_human", "paused"),
+            ("awaiting_human", "cancelled"),
+            ("gate", "running"),
+            ("gate", "cancelled"),
+            ("blocked", "running"),
+            ("blocked", "cancelled"),
+            ("paused", "running"),
+            ("paused", "cancelled"),
+            ("compensating", "failed"),
+            ("failed", "running"),
+            ("failed", "cancelled"),
+        ]
+        .into_iter()
+        .collect();
+        for from in states {
+            for to in states {
+                let allowed = legal.contains(&(from, to));
+                assert_eq!(
+                    validate_run_transition(from, to).is_ok(),
+                    allowed,
+                    "{from} -> {to} must be {}",
+                    if allowed { "legal" } else { "illegal" }
+                );
+            }
+        }
+        assert!(validate_run_transition("running", "nope").is_err());
+        assert!(validate_run_transition("nope", "running").is_err());
+    }
+
+    /// Slice 3.2: a run starts pending and advances to running; pause
+    /// holds it (the tick does not advance it), resume returns it to
+    /// running, and cancel from paused is terminal.
+    #[test]
+    fn run_pause_resume_round_trip() {
+        let (s, dir, def) = fixture();
+        let run = start(&s, dir.path(), &def);
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "running");
+        let paused = s.pause_workflow_run(&run.id, 20).unwrap();
+        assert_eq!(paused.status, "paused");
+        assert_eq!(s.advance_workflow_runs(30).unwrap(), 0, "a paused run is not advanced");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "paused");
+        assert_eq!(step(&s, &run.id, "spec")["status"], "running");
+        assert!(s.pause_workflow_run(&run.id, 31).is_err(), "pausing a paused run is illegal");
+        let resumed = s.resume_workflow_run(&run.id, 40).unwrap();
+        assert_eq!(resumed.status, "running");
+        s.advance_workflow_runs(50).unwrap();
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "running");
+        let cancelled = s.cancel_workflow_run(&run.id, Some("stopping"), 60).unwrap();
+        assert_eq!(cancelled.status, "cancelled");
+        assert_eq!(cancelled.error.as_deref(), Some("stopping"));
+        assert!(cancelled.completed_at.is_some());
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "cancelled");
+    }
+
+    /// Slice 3.2: blocked is not pausable (something is missing and must
+    /// be fixed first), and terminal runs take no further transition.
+    #[test]
+    fn run_pause_rejected_when_blocked_and_terminal() {
+        let (s, dir, def) = fixture();
+        let run = start(&s, dir.path(), &def);
+        // A run blocked on a missing runtime/agent (the materialisation
+        // failure path is covered by the blocked workflow tests); the
+        // transition guard is what this test exercises.
+        s.db()
+            .execute("UPDATE workflow_runs SET status='blocked' WHERE id=?1", [&run.id])
+            .unwrap();
+        let error = s.pause_workflow_run(&run.id, 20).unwrap_err();
+        assert_eq!(error.code, "RUN_TRANSITION_ILLEGAL", "{error:?}");
+        let cancelled = s.cancel_workflow_run(&run.id, None, 30).unwrap();
+        assert_eq!(cancelled.status, "cancelled");
+        for action in [
+            s.pause_workflow_run(&run.id, 40).err(),
+            s.resume_workflow_run(&run.id, 40).err(),
+            s.cancel_workflow_run(&run.id, None, 40).err(),
+        ] {
+            assert_eq!(action.unwrap().code, "RUN_TRANSITION_ILLEGAL");
+        }
+
+        let (s, dir) = route_store();
+        let def = routed(&s, json!({"steps": [mission("only", &[])]}));
+        let run = start(&s, dir.path(), &def);
+        finish(&s, &run.id, "only", "Done");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "completed");
+        assert!(s.pause_workflow_run(&run.id, 40).is_err());
+        assert!(s.resume_workflow_run(&run.id, 40).is_err());
+        assert!(s.cancel_workflow_run(&run.id, None, 40).is_err());
+    }
+
+    /// Slice 3.2: a failed run resumes from the failed point. The failed
+    /// step row, the failed task and the error stay in the record; done
+    /// steps stand; the failed and cancelled steps get fresh rows and the
+    /// run can complete afterwards.
+    #[test]
+    fn run_resume_from_failed_preserves_record() {
+        let (s, dir, def) = fixture();
+        let run = start(&s, dir.path(), &def);
+        finish(&s, &run.id, "spec", "Specification");
+        approve(&s, &run.id, "gate1");
+        let build = step(&s, &run.id, "build")["task_id"].as_i64().unwrap();
+        let build_row: i64 = s
+            .db()
+            .query_row(
+                "SELECT id FROM workflow_step_runs WHERE run_id=?1 AND step_key='build' ORDER BY id DESC LIMIT 1",
+                [&run.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let spec_row: i64 = s
+            .db()
+            .query_row(
+                "SELECT id FROM workflow_step_runs WHERE run_id=?1 AND step_key='spec' ORDER BY id DESC LIMIT 1",
+                [&run.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let (_, receipt) = native(&s, build);
+        s.finish_run(receipt, Some(2), "failed", |_, _| String::new())
+            .unwrap();
+        s.advance_workflow_runs(50).unwrap();
+        let failed = s.workflow_run(&run.id).unwrap();
+        assert_eq!(failed["status"], "failed");
+        let error = failed["error"].as_str().unwrap().to_owned();
+        assert!(!failed["completed_at"].is_null());
+        assert_eq!(step(&s, &run.id, "build")["status"], "failed");
+        assert_eq!(step(&s, &run.id, "docs")["status"], "cancelled");
+
+        let resumed = s.resume_workflow_run(&run.id, 60).unwrap();
+        assert_eq!(resumed.status, "running");
+        assert!(resumed.completed_at.is_none(), "resume clears the terminal stamp");
+        // The failed step row is still there, untouched.
+        let old: (String, i64) = s
+            .db()
+            .query_row(
+                "SELECT status,attempt FROM workflow_step_runs WHERE id=?1",
+                [build_row],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(old, ("failed".to_string(), 1));
+        // The current rows are fresh: the failed step restarts, the done
+        // step stands on its original row and task.
+        assert_eq!(step(&s, &run.id, "build")["attempt"], 2);
+        assert_eq!(step(&s, &run.id, "build")["status"], "running");
+        assert_ne!(step(&s, &run.id, "build")["task_id"].as_i64().unwrap(), build);
+        assert_eq!(step(&s, &run.id, "docs")["attempt"], 2);
+        let spec_now: i64 = s
+            .db()
+            .query_row(
+                "SELECT id FROM workflow_step_runs WHERE run_id=?1 AND step_key='spec' ORDER BY id DESC LIMIT 1",
+                [&run.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(spec_now, spec_row, "a done step is not rerun");
+        let audit: String = s
+            .db()
+            .query_row(
+                "SELECT detail FROM audit WHERE action='workflow.resume' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(audit.contains(&error), "the resume audit keeps the failure: {audit}");
+
+        finish(&s, &run.id, "build", "Rebuilt");
+        finish(&s, &run.id, "docs", "Documented");
+        finish(&s, &run.id, "review", "Reviewed");
+        approve(&s, &run.id, "gate2");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "completed");
     }
 
     #[test]
