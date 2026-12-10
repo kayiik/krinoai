@@ -3742,11 +3742,15 @@ def m4_delivery_recovery_lifecycles(j):
             if kind != "channel":
                 missing = os.path.join(j.root, "missing-recovery-cli.exe")
                 shutil.copyfile(OPTIONS.fake, missing)
-                j.post("/api/settings", {"copilot_path": missing})
+                # The launch resolves the CLI through the Copilot runtime row's own executable
+                # (the settings path is only the fallback for runtimes without one — see
+                # m2_initial_launch_retry), so break the runtime, not the setting.
+                j.post("/api/runtimes/copilot", {"config": {"executable": missing}})
                 os.rename(missing, missing + ".unavailable")
                 j.post(f"/api/sessions/{sid}/resume", {"text": "First explicit safe recovery."})
                 j.wait_session(sid, lambda s: s.get("waiting") == "failed", 20, "pre-start executable failure")
                 j.check(len(j.detail(sid)["runs"]) == 1, "failed recovery unexpectedly reached start_run")
+                j.post("/api/runtimes/copilot", {"config": {"executable": OPTIONS.fake}})
                 j.kill_server()
                 j.start_server()
         j.wait_until(lambda: j.post(f"/api/sessions/{sid}/resume", {
@@ -3823,7 +3827,11 @@ def m4_non_success_delivery_lifecycles(parent):
                             [{"say": "INDEPENDENT_NON_SUCCESS_PUBLICATION"}]])
         if kind == "prompt-timeout":
             wire = j.wired_session("non-success-timeout-scheduler")
-            schedule_id = j.tool(wire, "create_session", {"name": label, "prompt": prompt,
+            # The wired scheduler runs on the unlaunchable "other" CLI, so the
+            # schedule must name a real runtime explicitly — without it the
+            # child inherits "other" and can never launch (see
+            # create_session_honours_an_explicit_runtime_and_inherits_otherwise).
+            schedule_id = j.tool(wire, "create_session", {"name": label, "prompt": prompt, "tool": "copilot",
                 "schedule": {"kind": "interval", "every": "5m", "fresh_conversation": False,
                              "max_minutes": 1}})["id"]
             j.post(f"/api/schedules/{schedule_id}", {"run_now": True})
