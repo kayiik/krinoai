@@ -116,11 +116,20 @@ def relay_files(name):
     return found
 
 def session_state(sid, timeout=90, terminal=("idle", "needs_you")):
+    """Wait for a session to reach a terminal state — but only AFTER a run
+    has been observed. A freshly created session reports state=idle with
+    no runs yet; accepting that idle as 'done' is a race (gate run 2:
+    S15 returned instantly while its relay run had not started, so the
+    file check ran before the CLI wrote anything)."""
     t0 = time.time()
+    seen_run = False
     while time.time() - t0 < timeout:
         s, d = api("GET", f"/api/sessions/{sid}")
         sess = d.get("session", {}) if s == 200 else {}
-        if sess.get("state") in terminal:
+        runs = d.get("runs", []) if s == 200 else []
+        if runs or sess.get("state") == "running":
+            seen_run = True
+        if seen_run and sess.get("state") in terminal:
             return sess, d
         time.sleep(1)
     s, d = api("GET", f"/api/sessions/{sid}")
@@ -239,9 +248,13 @@ def smoke():
             if not gate:
                 rec("S8", "smoke", "fail", f"run={rid} gate never awaited a decision")
             else:
+                # Plain gate with no routes defined: approve with NO route.
+                # (Gate run 2 sent "route":"continue" and got 400
+                # 'Unknown route "continue" for gate gate' — that route
+                # only exists on gates that define it, as in the m6 journey.)
                 s4, d4 = api("POST", f"/api/workflow-runs/{rid}/gates/gate",
                              {"decision_id": gate["decision_id"], "action": "approve",
-                              "route": "continue", "note": "Gate check."})
+                              "note": "Gate check."})
                 rec("S8", "smoke", "pass" if s4 == 200 else "fail",
                     f"run={rid} gate decision -> {s4} {str(d4)[:200]}")
 
