@@ -483,7 +483,7 @@ pub fn run_relay_turn(
 mod tests {
     use super::*;
     use std::{
-        io::{Read, Write},
+        io::{BufRead, BufReader, Read, Write},
         net::TcpListener,
     };
 

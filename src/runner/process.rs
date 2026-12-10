@@ -784,8 +784,18 @@ mod tests {
         let _suspended = spawn_suspended(&mut cmd, false, true).unwrap();
         // Stay alive until the sleeper has recorded its pid: exiting at once can kill it
         // (that is the point of the test) before it has written the file.
+        // Poll the content, not just existence: `> file` creates the
+        // file empty and the reader can otherwise catch it before
+        // `echo` writes the pid (flaky under a loaded full suite).
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !pid_file.exists() {
+        loop {
+            let ready = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok())
+                .is_some();
+            if ready {
+                break;
+            }
             assert!(std::time::Instant::now() < deadline, "sleeper never wrote its pid");
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
