@@ -1626,6 +1626,7 @@ fn materialise_human_task_step_in(
         title,
         brief,
         done_when,
+        assignee,
         due_after_seconds,
         on_overdue,
     } = &step.kind
@@ -1666,6 +1667,7 @@ fn materialise_human_task_step_in(
             done_when: Some(rendered_done_when.clone()),
             criteria: Some(json!([{"id":"done_when","text":rendered_done_when}])),
             owner_kind: Some("person".into()),
+            assigned_to: assignee.clone(),
             due_at,
             on_overdue: Some(on_overdue_name.into()),
             revises_task_id: row.revises_task_id,
@@ -1713,16 +1715,17 @@ fn materialise_human_task_step_in(
         "system",
         "workflow.human_task.assigned",
         &run.id,
-        &json!({"step_key":key,"task_id":task,"due_at":due_at,"on_overdue":on_overdue_name}).to_string(),
+        &json!({"step_key":key,"task_id":task,"assignee":assignee,"due_at":due_at,"on_overdue":on_overdue_name}).to_string(),
     )?;
     Store::post_system_channel_in(
         c,
         run.workspace_id,
         &format!("Human task needs you: {}", title.trim()),
         &format!(
-            "Run {} step {key} ({}) is waiting on a person. Done when: {}. Due: {}. On overdue: {}. Save it from the task list.",
+            "Run {} step {key} ({}) is waiting on {}. Done when: {}. Due: {}. On overdue: {}. Save it from the task list.",
             run.id,
             code(task),
+            assignee.as_deref().unwrap_or("a person"),
             done_when.trim(),
             due,
             on_overdue_name,
@@ -6693,6 +6696,11 @@ impl Store {
                 match action {
                     "remind" | "escalate" => {
                         let escalated = action == "escalate";
+                        let addressed = task
+                            .assigned_to
+                            .as_deref()
+                            .map(|a| format!("Assigned to {a}: "))
+                            .unwrap_or_default();
                         Store::post_system_channel_in(
                             c,
                             task.workspace_id,
@@ -6702,7 +6710,8 @@ impl Store {
                                 code(id)
                             ),
                             &format!(
-                                "{} ({}) was due {}. The run is still waiting on a person.",
+                                "{}{} ({}) was due {}. The run is still waiting on a person.",
+                                addressed,
                                 task.title,
                                 code(id),
                                 rfc3339(task.due_at.unwrap_or(now_ms))
@@ -6714,7 +6723,7 @@ impl Store {
                             "system",
                             if escalated { "task.escalated" } else { "task.overdue_reminder" },
                             &code(id),
-                            &json!({"due_at":task.due_at,"on_overdue":action}).to_string(),
+                            &json!({"due_at":task.due_at,"on_overdue":action,"assigned_to":task.assigned_to}).to_string(),
                         )?;
                         c.execute(
                             "UPDATE tasks SET overdue_notified_at=?2 WHERE id=?1",
@@ -11636,6 +11645,60 @@ mod tests {
         assert_eq!(task.due_at, Some(10 + 3_600_000));
         assert_eq!(task.on_overdue.as_deref(), Some("remind"));
         assert_eq!(step(&s, &run.id, "h")["status"], "awaiting_human");
+    }
+
+    #[test]
+    fn human_task_named_assignee_is_recorded_and_completion_is_attributed() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let def = create_def(
+            &s,
+            v2def(json!([
+                {"key":"h","kind":"human_task","title":"Merge","brief":"Merge the PR",
+                 "done_when":"Merged","depends_on":[],"assignee":"Ada",
+                 "due_after_seconds":0,"on_overdue":"remind"},
+                task("ship", &["h"])
+            ])),
+        );
+        let run = start_def(&s, dir.path(), &def, json!({}), "req-1");
+        let task_id = human_task_id(&s, &run.id);
+        let task = s.task(task_id).unwrap();
+        assert_eq!(task.assigned_to.as_deref(), Some("Ada"));
+        assert_eq!(task.completed_by, None);
+        // The assignment audit names the assignee.
+        assert_eq!(
+            audit_detail(&s, "workflow.human_task.assigned", &run.id)["assignee"],
+            json!("Ada")
+        );
+        // Saving as Ada records who did it; the unassigned default
+        // still records the generic operator.
+        let saved = s
+            .complete_human_task_as(task_id, "{\"merged\": true}", "ada", 20)
+            .unwrap();
+        assert_eq!(saved.completed_by.as_deref(), Some("ada"));
+        assert_eq!(saved.status, "done");
+        let actor: String = s
+            .db()
+            .query_row(
+                "SELECT actor FROM audit WHERE action='task.human_saved' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(actor, "ada");
+        // An agent task cannot carry an assignee.
+        let err = s
+            .create_tasks(vec![NewTask {
+                workspace: dir.path().to_string_lossy().into(),
+                title: "Agent work".into(),
+                priority: "p2".into(),
+                created_by: "operator".into(),
+                assigned_to: Some("Ada".into()),
+                ..Default::default()
+            }])
+            .unwrap_err();
+        assert!(err.to_string().contains("Only a human task can be assigned"));
     }
 
     #[test]

@@ -135,9 +135,14 @@ pub struct TaskRow {
     /// GitHub Connections slice: the connection this task works
     /// through, if any.
     pub connection_id: Option<String>,
+    /// Multi-user: the named person a human task is assigned to
+    /// (None: any person / the operator).
+    pub assigned_to: Option<String>,
+    /// Multi-user: who saved a human task's output (None until saved).
+    pub completed_by: Option<String>,
 }
 
-const TASK_COLS: &str = "t.id,t.workspace_id,w.path,t.title,t.brief,t.priority,t.status,t.parent_id,t.auto,t.tool,t.model,t.permissions,t.owner_session,t.note,t.result,t.handoff,t.created_by,t.reviewed,t.created_at,t.updated_at,t.completed_at,t.isolation,t.agent_id,t.done_when,t.origin,(SELECT json_object('routine_id',rr.routine_id,'run_id',rr.id,'definition_revision',rr.definition_revision,'status',rr.status,'reason',rr.reason) FROM routine_runs rr WHERE rr.task_id=t.id),t.outcome,t.workflow_step_run_id,t.stance,t.extra_addons,t.inherited_fields,t.refs,t.route,t.revises_task_id,t.owner_kind,t.due_at,t.on_overdue,t.overdue_notified_at,t.criteria,t.connection_id";
+const TASK_COLS: &str = "t.id,t.workspace_id,w.path,t.title,t.brief,t.priority,t.status,t.parent_id,t.auto,t.tool,t.model,t.permissions,t.owner_session,t.note,t.result,t.handoff,t.created_by,t.reviewed,t.created_at,t.updated_at,t.completed_at,t.isolation,t.agent_id,t.done_when,t.origin,(SELECT json_object('routine_id',rr.routine_id,'run_id',rr.id,'definition_revision',rr.definition_revision,'status',rr.status,'reason',rr.reason) FROM routine_runs rr WHERE rr.task_id=t.id),t.outcome,t.workflow_step_run_id,t.stance,t.extra_addons,t.inherited_fields,t.refs,t.route,t.revises_task_id,t.owner_kind,t.due_at,t.on_overdue,t.overdue_notified_at,t.criteria,t.connection_id,t.assigned_to,t.completed_by";
 
 fn task_row(r: &rusqlite::Row) -> rusqlite::Result<TaskRow> {
     Ok(TaskRow {
@@ -184,6 +189,8 @@ fn task_row(r: &rusqlite::Row) -> rusqlite::Result<TaskRow> {
         criteria: r.get::<_, Option<String>>(38)?.map(|s| serde_json::from_str(&s).map_err(|e|
             rusqlite::Error::FromSqlConversionFailure(38, rusqlite::types::Type::Text, Box::new(e)))).transpose()?,
         connection_id: r.get(39)?,
+        assigned_to: r.get(40)?,
+        completed_by: r.get(41)?,
         routine: r.get::<_, Option<String>>(25)?.map(|s| serde_json::from_str(&s).map_err(|e|
             rusqlite::Error::FromSqlConversionFailure(25, rusqlite::types::Type::Text, Box::new(e)))).transpose()?,
     })
@@ -263,6 +270,8 @@ impl TaskRow {
         });
         let object = value.as_object_mut().expect("task json is an object");
         object.insert("owner_kind".into(), json!(self.owner_kind));
+        object.insert("assigned_to".into(), json!(self.assigned_to));
+        object.insert("completed_by".into(), json!(self.completed_by));
         object.insert("due_at".into(), json!(self.due_at.map(rfc3339)));
         object.insert("on_overdue".into(), json!(self.on_overdue));
         object.insert("overdue_notified_at".into(), json!(self.overdue_notified_at.map(rfc3339)));
@@ -353,6 +362,9 @@ pub struct NewTask {
     /// through (validated at creation: exists, active, same
     /// workspace, agent granted when an agent is named).
     pub connection_id: Option<String>,
+    /// Multi-user: the named person a human task is assigned to.
+    /// Only meaningful with owner_kind "person".
+    pub assigned_to: Option<String>,
 }
 
 pub enum ClaimOutcome {
@@ -821,6 +833,15 @@ impl Store {
                     return Err(bad("due_at must be an epoch-millisecond timestamp"));
                 }
             }
+            // Multi-user: a named assignee is a person name, and only
+            // a human task has one.
+            let assigned_to = match &n.assigned_to {
+                None => None,
+                Some(name) => Some(crate::auth::validate_person_name(name)?),
+            };
+            if assigned_to.is_some() && owner_kind != "person" {
+                return Err(bad("Only a human task can be assigned to a person"));
+            }
             if let Some(action) = &n.on_overdue {
                 if !matches!(action.as_str(), "remind" | "escalate" | "pause" | "cancel") {
                     return Err(bad("on_overdue must be remind, escalate, pause or cancel"));
@@ -852,13 +873,13 @@ impl Store {
             }
             let now = now_ms();
             c.execute(
-                "INSERT INTO tasks(workspace_id,title,brief,priority,parent_id,auto,tool,model,permissions,created_by,created_at,updated_at,isolation,agent_id,done_when,origin,stance,extra_addons,inherited_fields,revises_task_id,owner_kind,due_at,on_overdue,criteria,connection_id)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)",
+                "INSERT INTO tasks(workspace_id,title,brief,priority,parent_id,auto,tool,model,permissions,created_by,created_at,updated_at,isolation,agent_id,done_when,origin,stance,extra_addons,inherited_fields,revises_task_id,owner_kind,due_at,on_overdue,criteria,connection_id,assigned_to)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)",
                 params![ws, title, n.brief, n.priority, n.parent_id, n.auto as i64, n.tool, n.model, n.permissions, n.created_by, now,
                     n.isolation.as_deref().filter(|i| *i == "worktree"), agent_id,
                     n.done_when.as_deref().map(str::trim).filter(|d| !d.is_empty()).map(|d| clip(d, 2000)), n.origin,
                     n.stance,serde_json::to_string(&n.extra_addons)?,n.inherited_fields,n.revises_task_id,
-                    owner_kind, n.due_at, n.on_overdue, criteria.as_ref().map(|v| v.to_string()), n.connection_id],
+                    owner_kind, n.due_at, n.on_overdue, criteria.as_ref().map(|v| v.to_string()), n.connection_id, assigned_to],
             )?;
             let id = c.last_insert_rowid();
             if let Some(parent)=n.parent_id {
@@ -1506,9 +1527,9 @@ impl Store {
     }
 
     /// Save a Human Task's output as a named actor: the audit records
-    /// who saved it, and (once the column exists) `completed_by`
-    /// records it on the task. The store default actor is the generic
-    /// `operator`, so legacy callers behave exactly as before.
+    /// who saved it, and `completed_by` records it on the task. The
+    /// store default actor is the generic `operator`, so legacy
+    /// callers behave exactly as before.
     pub fn complete_human_task_as(&self, id: i64, result: &str, actor: &str, now_ms: i64) -> Result<TaskRow> {
         let result = result.trim();
         if result.is_empty() {
@@ -1549,8 +1570,8 @@ impl Store {
                 }
             }
             c.execute(
-                "UPDATE tasks SET status='done', result=?2, completed_at=?3, updated_at=?3 WHERE id=?1",
-                params![id, result, now_ms],
+                "UPDATE tasks SET status='done', result=?2, completed_at=?3, updated_at=?3, completed_by=?4 WHERE id=?1",
+                params![id, result, now_ms, actor],
             )?;
             Self::audit_in(c, actor, "task.human_saved", &code(id), &result)?;
             Self::invalidate_task_pending_in(c, &[id], false)?;

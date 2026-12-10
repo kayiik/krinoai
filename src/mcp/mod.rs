@@ -434,6 +434,8 @@ fn dispatch(app: &Shared, me: &SessionRow, name: &str, args: &Value, native_run:
                     owner_kind: Some("agent".into()),
                     due_at: None,
                     on_overdue: None,
+                    // Multi-user: delegation never assigns a person.
+                    assigned_to: None,
                     // Slice 3.8: no declared completion criteria.
                     criteria: None,
                     // Delegation never carries a connection: the

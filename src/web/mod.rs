@@ -1037,6 +1037,8 @@ async fn create_task(State(app): State<Shared>, h: HeaderMap, Json(b): Json<Valu
             owner_kind: Some("agent".into()),
             due_at: None,
             on_overdue: None,
+            // Multi-user: no named assignee on an agent task.
+            assigned_to: None,
             // Slice 3.8: no declared completion criteria.
             criteria: None,
         };

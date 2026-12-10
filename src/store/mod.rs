@@ -108,7 +108,11 @@ CREATE TABLE IF NOT EXISTS tasks(
   -- Mission is a tasks row with a completion contract: `criteria` is
   -- the declared criteria as JSON — an array of {"id","text"} — and
   -- only a `mission_verdicts` row moves the mission to achieved.
-  criteria TEXT);
+  criteria TEXT,
+  -- Multi-user: `assigned_to` names the person a human task is
+  -- assigned to (NULL: any person / the operator); `completed_by`
+  -- records who saved a human task's output.
+  assigned_to TEXT, completed_by TEXT);
 CREATE TABLE IF NOT EXISTS task_deps(
   task_id INTEGER NOT NULL, depends_on INTEGER NOT NULL, PRIMARY KEY(task_id, depends_on));
 CREATE TABLE IF NOT EXISTS claims(
@@ -1055,6 +1059,10 @@ impl Store {
             // Slice 3.8: the mission completion contract's declared
             // criteria live on the task itself.
             ("tasks", "criteria", "TEXT"),
+            // Multi-user: human-task assignment and completion
+            // attribution (strings, no users table yet).
+            ("tasks", "assigned_to", "TEXT"),
+            ("tasks", "completed_by", "TEXT"),
             ("workflow_step_runs", "artifact_id", "TEXT"),
             ("workflow_step_runs", "artifact_version", "TEXT"),
             // Slice 3.9: artifacts v2 (kind2 / reference / versioning /

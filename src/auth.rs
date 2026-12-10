@@ -194,14 +194,22 @@ pub fn operator_identity(session_label: Option<&str>, fallback: &str) -> String 
 /// `-` / `_` / `.` only. Matching is case-insensitive so "Ada" and
 /// "ada" are the same person.
 pub fn normalize_person_name(name: &str) -> Result<String> {
-    let name = name.trim().to_lowercase();
+    Ok(validate_person_name(name)?.to_lowercase())
+}
+
+/// Validate a person name (a human-task assignee, an operator
+/// scope) without lower-casing it: trimmed, 1..=64 characters,
+/// letters/digits/space/`-`/`_` (`.` also allowed). Callers compare
+/// names case-insensitively.
+pub fn validate_person_name(name: &str) -> Result<String> {
+    let name = name.trim();
     if name.is_empty() || name.len() > 64 {
         return Err(bad("A person name must be 1..=64 characters"));
     }
     if name.chars().any(|c| !(c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.'))) {
         return Err(bad("A person name may only use letters, digits, spaces, - _ and ."));
     }
-    Ok(name)
+    Ok(name.to_owned())
 }
 
 pub fn revoke_operator_session(store: &Store, raw: &str) -> Result<()> {

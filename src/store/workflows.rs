@@ -543,6 +543,11 @@ pub enum StepKind {
         title: String,
         brief: String,
         done_when: String,
+        /// Multi-user: the named person this task is assigned to
+        /// (a first-class identity string, no users table yet).
+        /// None means "any person / the operator".
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assignee: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         due_after_seconds: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1739,6 +1744,7 @@ fn normalize_steps(
                 title,
                 brief,
                 done_when,
+                assignee,
                 due_after_seconds,
                 on_overdue,
             } => {
@@ -1747,6 +1753,9 @@ fn normalize_steps(
                 nonempty(done_when, "done_when")?;
                 *title = title.trim().to_owned();
                 *done_when = done_when.trim().to_owned();
+                if let Some(assignee) = assignee {
+                    *assignee = crate::auth::validate_person_name(assignee)?;
+                }
                 // A due date is relative to assignment, so it is bounded
                 // to a year; an absolute date belongs in the task, not
                 // the reusable definition.
