@@ -495,6 +495,12 @@ CREATE TABLE IF NOT EXISTS workflow_trust_grants(
   id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, definition_revision INTEGER NOT NULL,
   workspace_id INTEGER NOT NULL REFERENCES workspaces(id),
   connection_ids TEXT NOT NULL DEFAULT '[]', script_trust INTEGER NOT NULL DEFAULT 0,
+  -- Trust-relaxation auto-send slice: the action kinds this grant
+  -- lets a `when: "trust"` gate auto-approve (see
+  -- src/store/workflow_runs.rs `try_trust_auto_send_in`). Empty
+  -- means no auto-send: Guarded stays the default, and an
+  -- irreversible kind is covered only when named here explicitly.
+  auto_send_kinds TEXT NOT NULL DEFAULT '[]',
   granted_by TEXT NOT NULL, granted_at INTEGER NOT NULL, expires_at INTEGER, revoked_at INTEGER);
 CREATE UNIQUE INDEX IF NOT EXISTS workflow_trust_grants_live
   ON workflow_trust_grants(workflow_id,definition_revision,workspace_id) WHERE revoked_at IS NULL;
@@ -1074,6 +1080,9 @@ impl Store {
             ("schedules", "connection_ids", "TEXT NOT NULL DEFAULT '[]'"),
             ("workflow_triggers", "connection_ids", "TEXT NOT NULL DEFAULT '[]'"),
             ("tasks", "connection_id", "TEXT"),
+            // Trust-relaxation auto-send slice: the action kinds a
+            // trust grant covers.
+            ("workflow_trust_grants", "auto_send_kinds", "TEXT NOT NULL DEFAULT '[]'"),
         ] {
             if !has_column(table, column)? {
                 conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind};"))?;

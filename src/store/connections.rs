@@ -28,6 +28,36 @@ pub const CONNECTION_SECRET_KINDS: [&str; 4] = [
     "webhook_secret",
 ];
 
+/// Trust-relaxation auto-send: the action kinds a trust grant may
+/// name, and that a `when: "trust"` gate's rule may declare. These
+/// are the only kinds an auto-send may ever cover — anything else is
+/// rejected at grant time and at workflow validation time, so a
+/// misspelled kind can never silently widen a grant.
+pub const AUTO_SEND_ACTION_KINDS: [&str; 4] =
+    ["external_publish", "git_push", "api_mutation", "message"];
+
+/// The auto-send kinds whose effect leaves Krino and cannot be
+/// undone by the runtime (ontology W21/W22: irreversible action,
+/// no double-file/pay). They are covered only when the grant names
+/// them explicitly — there is no blanket "all external actions"
+/// kind, and `message` is the only other named kind.
+pub const IRREVERSIBLE_AUTO_SEND_ACTION_KINDS: [&str; 3] =
+    ["external_publish", "git_push", "api_mutation"];
+
+/// Reject an unknown auto-send kind: a grant (or a gate rule) naming
+/// one is a caller error, never a silent widening.
+pub fn validate_auto_send_kinds(kinds: &[String]) -> Result<()> {
+    for kind in kinds {
+        if !AUTO_SEND_ACTION_KINDS.contains(&kind.as_str()) {
+            return Err(bad(format!(
+                "Unknown auto-send action kind \"{kind}\"; known kinds are {}",
+                AUTO_SEND_ACTION_KINDS.join(", ")
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug)]
 pub struct ConnectionRow {
     pub id: String,
@@ -116,6 +146,10 @@ pub struct TrustGrantRow {
     pub workspace_id: i64,
     pub connection_ids: Vec<String>,
     pub script_trust: bool,
+    /// Trust-relaxation auto-send: the action kinds a `when:
+    /// "trust"` gate may auto-approve under this grant. Empty means
+    /// no auto-send — Guarded stays the default.
+    pub auto_send_kinds: Vec<String>,
     pub granted_by: String,
     pub granted_at: String,
     pub expires_at: Option<String>,
@@ -125,6 +159,8 @@ pub struct TrustGrantRow {
 fn trust_grant_row(r: &rusqlite::Row) -> rusqlite::Result<TrustGrantRow> {
     let connection_ids: Vec<String> =
         serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_default();
+    let auto_send_kinds: Vec<String> =
+        serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or_default();
     Ok(TrustGrantRow {
         id: r.get(0)?,
         workflow_id: r.get(1)?,
@@ -132,10 +168,11 @@ fn trust_grant_row(r: &rusqlite::Row) -> rusqlite::Result<TrustGrantRow> {
         workspace_id: r.get(3)?,
         connection_ids,
         script_trust: r.get::<_, i64>(5)? != 0,
-        granted_by: r.get(6)?,
-        granted_at: rfc3339(r.get(7)?),
-        expires_at: r.get::<_, Option<i64>>(8)?.map(rfc3339),
-        revoked_at: r.get::<_, Option<i64>>(9)?.map(rfc3339),
+        auto_send_kinds,
+        granted_by: r.get(7)?,
+        granted_at: rfc3339(r.get(8)?),
+        expires_at: r.get::<_, Option<i64>>(9)?.map(rfc3339),
+        revoked_at: r.get::<_, Option<i64>>(10)?.map(rfc3339),
     })
 }
 
@@ -970,6 +1007,12 @@ impl Store {
     /// a schedule/trigger may start, and the connections that run may
     /// bind. Editing the workflow (new revision) voids it — the
     /// unique live index is per revision.
+    ///
+    /// Trust-relaxation auto-send: `auto_send_kinds` names the
+    /// action kinds a `when: "trust"` gate may auto-approve under
+    /// this grant (empty = no auto-send, the Guarded default);
+    /// `expires_at` is an epoch-ms deadline, or `None` for no
+    /// expiry. Both are recorded on the grant and in the audit trail.
     pub fn create_trust_grant(
         &self,
         workflow_id: &str,
@@ -977,8 +1020,11 @@ impl Store {
         workspace_id: i64,
         connection_ids: &[String],
         script_trust: bool,
+        auto_send_kinds: &[String],
+        expires_at: Option<i64>,
         actor: &str,
     ) -> Result<TrustGrantRow> {
+        validate_auto_send_kinds(auto_send_kinds)?;
         let row = self.tx(|c| {
             let workflow = Self::workflow_in(c, workflow_id)?;
             if workflow.revision != definition_revision {
@@ -991,20 +1037,22 @@ impl Store {
             let now = now_ms();
             let id = format!("tg_{}", random_alnum(12));
             c.execute(
-                "INSERT INTO workflow_trust_grants(id,workflow_id,definition_revision,workspace_id,connection_ids,script_trust,granted_by,granted_at,expires_at,revoked_at)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,NULL,NULL)
+                "INSERT INTO workflow_trust_grants(id,workflow_id,definition_revision,workspace_id,connection_ids,script_trust,auto_send_kinds,granted_by,granted_at,expires_at,revoked_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,NULL)
                  ON CONFLICT(workflow_id,definition_revision,workspace_id) WHERE revoked_at IS NULL
                  DO UPDATE SET connection_ids=excluded.connection_ids, script_trust=excluded.script_trust,
+                   auto_send_kinds=excluded.auto_send_kinds, expires_at=excluded.expires_at,
                    granted_by=excluded.granted_by, granted_at=excluded.granted_at, id=excluded.id",
                 params![id, workflow_id, definition_revision, workspace_id,
-                    serde_json::to_string(connection_ids)?, script_trust as i64, actor, now],
+                    serde_json::to_string(connection_ids)?, script_trust as i64,
+                    serde_json::to_string(auto_send_kinds)?, actor, now, expires_at],
             )?;
             Self::audit_in(
                 c,
                 actor,
                 "workflow.trust_grant",
                 workflow_id,
-                &json!({"revision":definition_revision,"workspace_id":workspace_id,"connection_ids":connection_ids,"script_trust":script_trust}).to_string(),
+                &json!({"revision":definition_revision,"workspace_id":workspace_id,"connection_ids":connection_ids,"script_trust":script_trust,"auto_send_kinds":auto_send_kinds,"expires_at":expires_at}).to_string(),
             )?;
             Self::live_trust_grant_in(c, workflow_id, definition_revision, workspace_id)?
                 .ok_or_else(|| internal("Trust grant was not recorded"))
@@ -1020,11 +1068,33 @@ impl Store {
         workspace_id: i64,
     ) -> Result<Option<TrustGrantRow>> {
         Ok(c.query_row(
-            "SELECT id,workflow_id,definition_revision,workspace_id,connection_ids,script_trust,granted_by,granted_at,expires_at,revoked_at
+            "SELECT id,workflow_id,definition_revision,workspace_id,connection_ids,script_trust,auto_send_kinds,granted_by,granted_at,expires_at,revoked_at
              FROM workflow_trust_grants
              WHERE workflow_id=?1 AND definition_revision=?2 AND workspace_id=?3 AND revoked_at IS NULL
                AND (expires_at IS NULL OR expires_at>?4)",
             params![workflow_id, definition_revision, workspace_id, now_ms()],
+            trust_grant_row,
+        )
+        .optional()?)
+    }
+
+    /// Trust-relaxation auto-send: a live trust grant for this
+    /// workflow and workspace at *any* revision, if one exists. Used
+    /// only to tell a revision mismatch apart from "no grant at
+    /// all" when a trust gate blocks — the gate still opens for a
+    /// human either way; the audit reason is what differs.
+    pub(crate) fn live_trust_grant_any_revision_in(
+        c: &Connection,
+        workflow_id: &str,
+        workspace_id: i64,
+    ) -> Result<Option<TrustGrantRow>> {
+        Ok(c.query_row(
+            "SELECT id,workflow_id,definition_revision,workspace_id,connection_ids,script_trust,auto_send_kinds,granted_by,granted_at,expires_at,revoked_at
+             FROM workflow_trust_grants
+             WHERE workflow_id=?1 AND workspace_id=?2 AND revoked_at IS NULL
+               AND (expires_at IS NULL OR expires_at>?3)
+             ORDER BY definition_revision DESC LIMIT 1",
+            params![workflow_id, workspace_id, now_ms()],
             trust_grant_row,
         )
         .optional()?)
@@ -1601,10 +1671,14 @@ mod tests {
             .unwrap();
         let conn = s.create_connection(&app_body(ws), "operator").unwrap();
         let grant = s
-            .create_trust_grant(&wf.id, wf.revision, ws, &[conn.id.clone()], true, "operator")
+            .create_trust_grant(&wf.id, wf.revision, ws, &[conn.id.clone()], true, &[], None, "operator")
             .unwrap();
         assert!(grant.script_trust);
         assert_eq!(grant.connection_ids, vec![conn.id.clone()]);
+        // Trust-relaxation auto-send: no kinds granted means no
+        // auto-send — the Guarded default.
+        assert!(grant.auto_send_kinds.is_empty());
+        assert!(grant.expires_at.is_none());
         assert!(s
             .live_trust_grant(&wf.id, wf.revision, ws)
             .unwrap()
@@ -1619,5 +1693,51 @@ mod tests {
             .live_trust_grant(&wf.id, wf.revision, ws)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn trust_grant_records_auto_send_kinds_and_expiry() {
+        let (s, d) = test_store();
+        let ws = workspace(&s, &d);
+        let wf = s
+            .create_workflow(
+                &json!({"name":"W","definition":{"version":2,"steps":[{"key":"t","kind":"task","role":"coder",
+                    "title":"T","brief":"B","done_when":"Done"}]}}),
+                now_ms(),
+            )
+            .unwrap();
+        // Unknown kinds are rejected: a misspelled kind can never
+        // silently widen a grant.
+        let err = s
+            .create_trust_grant(
+                &wf.id, wf.revision, ws, &[], false,
+                &["external_publish".to_string(), "publish_everything".to_string()],
+                None, "operator",
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "BAD_REQUEST");
+        assert!(s.live_trust_grant(&wf.id, wf.revision, ws).unwrap().is_none());
+        // A grant naming the irreversible kinds explicitly, with an
+        // expiry, round-trips through the live read.
+        let grant = s
+            .create_trust_grant(
+                &wf.id, wf.revision, ws, &[], false,
+                &["external_publish".to_string(), "message".to_string()],
+                Some(now_ms() + 3_600_000), "operator",
+            )
+            .unwrap();
+        assert_eq!(grant.auto_send_kinds, vec!["external_publish", "message"]);
+        assert!(grant.expires_at.is_some());
+        let live = s.live_trust_grant(&wf.id, wf.revision, ws).unwrap().unwrap();
+        assert_eq!(live.auto_send_kinds, vec!["external_publish", "message"]);
+        // Once past its expiry the grant is dead: the live read
+        // returns nothing, so the next auto-send blocks.
+        s.db()
+            .execute(
+                "UPDATE workflow_trust_grants SET expires_at=?1 WHERE id=?2",
+                params![now_ms() - 1, grant.id],
+            )
+            .unwrap();
+        assert!(s.live_trust_grant(&wf.id, wf.revision, ws).unwrap().is_none());
     }
 }

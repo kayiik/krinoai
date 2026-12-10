@@ -11636,7 +11636,7 @@ mod tests {
         );
         // Grant trust for this revision (script + connection): the
         // schedule now starts a run.
-        s.create_trust_grant(&def.id, def.revision, ws, &[conn.id.clone()], true, "operator")
+        s.create_trust_grant(&def.id, def.revision, ws, &[conn.id.clone()], true, &[], None, "operator")
             .unwrap();
         let second = schedule("with-grant");
         let runs = s
@@ -11702,7 +11702,7 @@ mod tests {
         assert_eq!(processed, 1);
         // Grant the new revision: the trigger starts a child, and a
         // redelivery of the same event uid starts no second child.
-        s.create_trust_grant(&def.id, bumped.revision, ws, &[conn.id.clone()], true, "operator")
+        s.create_trust_grant(&def.id, bumped.revision, ws, &[conn.id.clone()], true, &[], None, "operator")
             .unwrap();
         s.emit_event_with_uid("github.push", None, Some("evt-trig-2"), &json!({})).unwrap();
         let runs_now: i64 = s

@@ -906,9 +906,19 @@ async fn grant_workflow_trust(
     bytes: Bytes,
 ) -> ApiResult {
     operator(&app, &h)?;
-    let input = body(&bytes, &["workspace_id", "workspace", "connection_ids", "script_trust", "revision"])?;
+    let input = body(&bytes, &["workspace_id", "workspace", "connection_ids", "script_trust", "revision", "auto_send_kinds", "expires_at"])?;
     let connection_ids = parse_connection_ids(input.get("connection_ids"))?;
     let script_trust = input.get("script_trust").and_then(Value::as_bool).unwrap_or(false);
+    // Trust-relaxation auto-send: the action kinds this grant covers
+    // (empty = no auto-send, the Guarded default) and an optional
+    // expiry as epoch milliseconds. Unknown kinds are rejected by
+    // create_trust_grant; a past expiry records a grant that is
+    // already dead, so it is rejected here instead.
+    let auto_send_kinds = parse_connection_ids(input.get("auto_send_kinds"))?;
+    let expires_at = input.get("expires_at").and_then(Value::as_i64);
+    if expires_at.is_some_and(|at| at <= now_ms()) {
+        return Err(bad("expires_at must be in the future"));
+    }
     blocking(move || {
         let workflow = app.store.workflow(&id)?;
         let revision = input
@@ -928,6 +938,8 @@ async fn grant_workflow_trust(
             workspace_id,
             &connection_ids,
             script_trust,
+            &auto_send_kinds,
+            expires_at,
             "operator",
         )?;
         Ok(Json(json!({"grant": grant})))
