@@ -57,13 +57,39 @@ changes with this note; later slices change behaviour one piece at a time.
   a strict upstream ancestor; anything else is rejected.
 - Gate approvals are not operator grants. The `approvals` table holds
   operator grants (`dir_access`, `git_push`, `external_publish`,
-  `api_mutation`). A gate decision lives as a `workflow_step_runs`
-  `decision_id` plus the step's `output_summary` and an audit row. New
-  gate-approval records go in a new table (later slice); never reuse the
-  `approvals` grants table for them.
-- The Assistant deciding a non-script gate today contradicts the ontology
-  (the gate evaluator must never be the producing agent). That is fixed
-  in a later slice, not here.
+  `api_mutation`). A gate decision is an immutable `gate_approvals`
+  row — actor, timestamp, artifact id and version, decision
+  (`approve` / `request_changes` / `cancel`), feedback, and the
+  send-back target — written by `decide_workflow_gate`; the table has
+  a `BEFORE UPDATE` trigger, so a record can never be rewritten.
+  Never reuse the `approvals` grants table for them.
+- Slice 3.7: the Assistant cannot decide gates, outright. The
+  WorkflowAuthority carve-out that used to let the Assistant decide
+  non-script gates is gone — a behaviour change, resolved in favour
+  of the ontology (p.17/23). The store rejects an Assistant decision
+  with `GATE_ASSISTANT_FORBIDDEN` before any state check; the web
+  gate handler rejects it too, and `operator_call_for_run` blocks
+  the gate path before it is ever described to the operator.
+- Slice 3.7: a gate pins the exact artifact version it decides on
+  (`workflow_step_runs.artifact_id` / `artifact_version`). A
+  decision against an edited version is rejected with
+  `GATE_ARTIFACT_CHANGED`; the gate re-pins to the new version with a
+  fresh `decision_id`, so the operator reviews the new version. A
+  stop (cancel) does not depend on the artifact, so it is exempt.
+- Slice 3.7: `GatePolicy.when` is `always`, `conditional`, `rule`,
+  or `trust`. `conditional` evaluates a deterministic condition over
+  run inputs and settled step outputs at gate entry — false skips
+  the gate. A `runtime` evaluator decides the same way, with no
+  agent involved. `rule` / `trust` gates record their rule on the
+  run and still require a decision; the relaxation evaluation is a
+  follow-up. An `independent_reviewer` evaluator is a different
+  agent from the producer, enforced when the roles bind; the
+  reviewer-proposal flow itself is not wired — the operator decides
+  a pending reviewer gate.
+- Slice 3.7: a Task step may carry its own `gate_policy` — the gate
+  on its own output, pinned as `task:<id>` plus the sha256 of the
+  task's result. A gate may precede a human task, but is never the
+  same thing as one.
 
 ## Run states
 
@@ -203,3 +229,45 @@ for scripts.
   in place on retry — a transient retry never inserts a row. (The
   telemetry test's extra rows are therefore generations, the 3.3
   rework model, not attempts of one generation.)
+
+## Slice 3.7: GatePolicy, artifact pinning, human tasks
+
+- `GatePolicy` is enforced, not just declared: `when` is `always` |
+  `conditional` | `rule` | `trust`, with `condition` (a deterministic
+  expression over run inputs and settled step outputs) and `rule`
+  (an object with a nonempty `kind`). A conditional gate with a
+  false condition is skipped at entry; a `runtime` evaluator
+  auto-decides at entry (true approves, false requests changes to
+  the first `route_back_to` target, or the step fails via its
+  failure policy when there is none). `rule` / `trust` gates record
+  their rule on the run (audit `workflow.gate.rule_recorded`) and
+  still require a decision — trust-relaxation evaluation is a
+  follow-up. Conditions may only appear on conditional gates or
+  runtime-evaluator gates.
+- Gate decisions are immutable `gate_approvals` rows (see Gates and
+  approvals). The decision is only valid against the exact artifact
+  version pinned when the gate opened; an edited version is rejected
+  with `GATE_ARTIFACT_CHANGED` and the gate re-pins with a fresh
+  `decision_id`. The pin resolves from `artifact_input`: `steps.<key>`
+  (sha256 of that step's output), an artifact id, or the latest
+  artifact with that name in the run's workspace. A Task step's own
+  gate pins `task:<id>` plus the sha256 of the task's result.
+- The Assistant cannot decide gates (see Gates and approvals). An
+  `independent_reviewer` evaluator must bind to a different agent
+  than the producer — enforced when the roles bind, with no
+  fallback; the reviewer-proposal flow is not wired, so the operator
+  decides a pending reviewer gate.
+- A Human Task is a Task whose owner is a person
+  (`tasks.owner_kind = 'person'`): input, output, and done condition
+  like any task, plus `due_at` and `on_overdue` (`remind` |
+  `escalate` | `pause` | `cancel`). Assigning one moves the run to
+  `awaiting_human` and notifies the operator on the system channel;
+  saving its output (`POST /api/tasks/{id}/complete-human`, also
+  under `/api/missions/{id}/complete-human`) validates against the
+  step's `output_schema` and settles the step, releasing its
+  successors. A gate may precede a human task but is never the same
+  thing. The tick sweeps overdue human tasks: `remind` / `escalate`
+  notify at most once an hour and stay in `awaiting_human`, `pause`
+  pauses the run, `cancel` cancels the run (and the task with it).
+  A standalone human task with no run can only remind or escalate;
+  `pause` on one notifies instead, `cancel` cancels the task itself.

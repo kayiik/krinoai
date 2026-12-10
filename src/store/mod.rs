@@ -86,7 +86,16 @@ CREATE TABLE IF NOT EXISTS tasks(
   status TEXT NOT NULL DEFAULT 'open', parent_id INTEGER, auto INTEGER NOT NULL DEFAULT 0,
   tool TEXT, model TEXT, permissions TEXT, owner_session TEXT, note TEXT, result TEXT,
   handoff TEXT, created_by TEXT NOT NULL, reviewed INTEGER NOT NULL DEFAULT 0,
-  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, completed_at INTEGER, isolation TEXT);
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, completed_at INTEGER, isolation TEXT,
+  -- Slice 3.7: a human task is a Task whose owner is a person
+  -- (ontology p.23). owner_kind is agent | person; a person task
+  -- carries a due date (epoch ms, NULL when none) and what the
+  -- overdue sweep does (remind | escalate | pause | cancel), plus
+  -- when it was last reminded/escalated so the sweep notifies at most
+  -- once an hour instead of every tick.
+  owner_kind TEXT NOT NULL DEFAULT 'agent' CHECK(owner_kind IN ('agent','person')),
+  due_at INTEGER, on_overdue TEXT CHECK(on_overdue IS NULL OR on_overdue IN ('remind','escalate','pause','cancel')),
+  overdue_notified_at INTEGER);
 CREATE TABLE IF NOT EXISTS task_deps(
   task_id INTEGER NOT NULL, depends_on INTEGER NOT NULL, PRIMARY KEY(task_id, depends_on));
 CREATE TABLE IF NOT EXISTS claims(
@@ -203,6 +212,14 @@ CREATE TABLE IF NOT EXISTS workflow_step_runs(
   -- step, iteration and generation still collide.
   iteration INTEGER NOT NULL DEFAULT 1, branch_key TEXT NOT NULL DEFAULT '',
   parent_step_key TEXT, input TEXT,
+  -- Slice 3.7: the exact artifact version this step's gate decided
+  -- on, pinned when the gate opened. artifact_id is the artifact
+  -- label, id or step reference the gate's artifact_input resolved
+  -- to; artifact_version is its content version (an artifact sha256,
+  -- or the sha256 of a step output). NULL when the gate decides on no
+  -- artifact. A decision against a newer version is rejected and the
+  -- gate re-pins.
+  artifact_id TEXT, artifact_version TEXT,
   UNIQUE(run_id,step_key,branch_key,iteration,generation,attempt));
 -- Slice 3.6: durable wait subscriptions (ontology p.25). A wait step
 -- creates one row per step row (one generation of the wait): event_key
@@ -214,6 +231,24 @@ CREATE TABLE IF NOT EXISTS workflow_step_runs(
 -- deliver into them. A delivery is one matched event for one
 -- subscription; the (subscription_id, event_id) UNIQUE is the dedup:
 -- a re-delivered event id never wakes a run twice.
+-- Slice 3.7: the immutable Approval record (ontology p.17-18). A
+-- gate decision is recorded here — actor, timestamp, the exact
+-- artifact version decided on, decision (approve / request_changes /
+-- cancel), feedback, and the route_back_to target a request-changes
+-- decision chose — never in the `approvals` grants table, which holds
+-- operator grants (dir_access, git_push, external_publish,
+-- api_mutation). `evaluator` is the policy's evaluator as JSON, so
+-- the record shows who was supposed to decide. A gate that opens
+-- twice (after a send-back) writes one row per decision.
+CREATE TABLE IF NOT EXISTS gate_approvals(
+  id TEXT PRIMARY KEY, run_id TEXT NOT NULL, step_key TEXT NOT NULL,
+  artifact_id TEXT, artifact_version TEXT, actor TEXT NOT NULL,
+  evaluator TEXT NOT NULL, decided_at INTEGER NOT NULL,
+  decision TEXT NOT NULL CHECK(decision IN ('approve','request_changes','cancel')),
+  feedback TEXT, route_back_to_target TEXT);
+CREATE INDEX IF NOT EXISTS gate_approvals_run ON gate_approvals(run_id,step_key,decided_at);
+CREATE TRIGGER IF NOT EXISTS gate_approvals_immutable BEFORE UPDATE ON gate_approvals
+  BEGIN SELECT RAISE(ABORT, 'gate approvals are immutable'); END;
 CREATE TABLE IF NOT EXISTS event_subscriptions(
   id TEXT PRIMARY KEY, run_id TEXT NOT NULL, step_row_id INTEGER NOT NULL,
   step_key TEXT NOT NULL,
@@ -786,6 +821,14 @@ impl Store {
             ("sessions", "external_session_id", "TEXT"),
             ("sessions", "remote_workdir", "TEXT"),
             ("workspaces", "remote_dirs", "TEXT NOT NULL DEFAULT '{}'"),
+            // Slice 3.7: human tasks (owner_kind / due_at / on_overdue /
+            // overdue_notified_at) and gate artifact pins.
+            ("tasks", "owner_kind", "TEXT NOT NULL DEFAULT 'agent' CHECK(owner_kind IN ('agent','person'))"),
+            ("tasks", "due_at", "INTEGER"),
+            ("tasks", "on_overdue", "TEXT CHECK(on_overdue IS NULL OR on_overdue IN ('remind','escalate','pause','cancel'))"),
+            ("tasks", "overdue_notified_at", "INTEGER"),
+            ("workflow_step_runs", "artifact_id", "TEXT"),
+            ("workflow_step_runs", "artifact_version", "TEXT"),
         ] {
             if !has_column(table, column)? {
                 conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind};"))?;
@@ -1807,7 +1850,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("state");
         std::fs::create_dir_all(&root).unwrap();
-        let old_schema = SCHEMA.replace(", completed_at INTEGER, isolation TEXT);", ", completed_at INTEGER);");
+        // Slice 3.7: the "old" schema also lacks the human-task
+        // columns (and the gate_approvals table, which migrate()
+        // creates), so the migration covers them too.
+        let old_schema = SCHEMA.replace(
+            ", completed_at INTEGER, isolation TEXT,\n  -- Slice 3.7: a human task is a Task whose owner is a person\n  -- (ontology p.23). owner_kind is agent | person; a person task\n  -- carries a due date (epoch ms, NULL when none) and what the\n  -- overdue sweep does (remind | escalate | pause | cancel), plus\n  -- when it was last reminded/escalated so the sweep notifies at most\n  -- once an hour instead of every tick.\n  owner_kind TEXT NOT NULL DEFAULT 'agent' CHECK(owner_kind IN ('agent','person')),\n  due_at INTEGER, on_overdue TEXT CHECK(on_overdue IS NULL OR on_overdue IN ('remind','escalate','pause','cancel')),\n  overdue_notified_at INTEGER);",
+            ", completed_at INTEGER);",
+        );
         assert!(!old_schema.contains("isolation"), "the test must start from a schema without the column");
         let old = Connection::open(root.join("krino.db")).unwrap();
         old.execute_batch(&old_schema).unwrap();

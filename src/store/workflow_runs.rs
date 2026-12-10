@@ -86,6 +86,11 @@ pub struct WorkflowStepRunRow {
     /// so a re-materialisation after resume or send-back renders the
     /// same brief. None for ordinary rows.
     pub input: Option<Value>,
+    /// Slice 3.7: the exact artifact version this step's gate pinned
+    /// when it opened (see the schema comment). None when the gate
+    /// decides on no artifact, or when the step never gated.
+    pub artifact_id: Option<String>,
+    pub artifact_version: Option<String>,
 }
 
 impl WorkflowStepRunRow {
@@ -98,6 +103,7 @@ impl WorkflowStepRunRow {
             "parent_step_key":self.parent_step_key,"input":self.input,
             "mission_code":self.task_id.map(code),"decision_id":self.decision_id,"note":self.note,
             "output_summary":self.output_summary,"refs":self.refs,"route":self.route,
+            "artifact_id":self.artifact_id,"artifact_version":self.artifact_version,
             "created_at":rfc3339(self.created_at),
             "updated_at":rfc3339(self.updated_at),"completed_at":opt_time(self.completed_at)})
     }
@@ -430,7 +436,7 @@ pub fn render_step_template(
 }
 
 const RUN_COLS: &str = "id,workflow_id,definition_revision,definition,workspace_id,request_id,inputs,status,error,created_at,updated_at,completed_at";
-const STEP_COLS: &str = "id,run_id,step_key,kind,generation,attempt,status,task_id,decision_id,note,output_summary,created_at,updated_at,completed_at,refs,route,revises_task_id,iteration,branch_key,parent_step_key,input";
+const STEP_COLS: &str = "id,run_id,step_key,kind,generation,attempt,status,task_id,decision_id,note,output_summary,created_at,updated_at,completed_at,refs,route,revises_task_id,iteration,branch_key,parent_step_key,input,artifact_id,artifact_version";
 
 fn json_column<T: serde::de::DeserializeOwned>(r: &rusqlite::Row, i: usize) -> rusqlite::Result<T> {
     serde_json::from_str(&r.get::<_, String>(i)?).map_err(|e| {
@@ -480,10 +486,12 @@ fn step_row(r: &rusqlite::Row) -> rusqlite::Result<WorkflowStepRunRow> {
         parent_step_key: r.get(19)?,
         input: r.get::<_, Option<String>>(20)?.map(|s| serde_json::from_str(&s).map_err(|e|
             rusqlite::Error::FromSqlConversionFailure(20, rusqlite::types::Type::Text, Box::new(e)))).transpose()?,
+        artifact_id: r.get(21)?,
+        artifact_version: r.get(22)?,
     })
 }
 
-fn run_in(c: &Connection, id: &str) -> Result<WorkflowRunRow> {
+pub(crate) fn run_in(c: &Connection, id: &str) -> Result<WorkflowRunRow> {
     c.query_row(
         &format!("SELECT {RUN_COLS} FROM workflow_runs WHERE id=?1"),
         [id],
@@ -593,6 +601,7 @@ fn insert_step_in(
         StepKind::Task { .. } => "task",
         StepKind::Parallel { .. } => "parallel",
         StepKind::Gate { .. } => "gate",
+        StepKind::HumanTask { .. } => "human_task",
         StepKind::Loop { .. } => "loop",
         StepKind::Split { .. } => "split",
         StepKind::Join { .. } => "join",
@@ -809,6 +818,130 @@ fn materialise_task_step_in(
     Ok(StepMaterialise::Created(task))
 }
 
+/// Slice 3.7: materialise a Human Task step (ontology p.23) as a
+/// `tasks` row owned by a person. The task is never dispatched to an
+/// agent (`auto` is false, no agent is bound); the step row waits in
+/// `awaiting_human` until the person saves the output, and the owner
+/// is notified through the system channel. A partial task is never
+/// retained: creation runs under a savepoint, like an agent step.
+#[allow(clippy::too_many_arguments)]
+fn materialise_human_task_step_in(
+    c: &Connection,
+    run: &WorkflowRunRow,
+    row: &WorkflowStepRunRow,
+    step: &WorkflowStep,
+    key: &str,
+    definitions: &BTreeMap<&str, &WorkflowStep>,
+    rows: &BTreeMap<String, WorkflowStepRunRow>,
+    upstream: &HashMap<String, StepOutput>,
+    now: i64,
+) -> Result<StepMaterialise> {
+    let StepKind::HumanTask {
+        title,
+        brief,
+        done_when,
+        due_after_seconds,
+        on_overdue,
+    } = &step.kind
+    else {
+        return Err(internal("materialise_human_task_step_in called for a non-human step"));
+    };
+    let workspace: String = c.query_row(
+        "SELECT path FROM workspaces WHERE id=?1",
+        [run.workspace_id],
+        |r| r.get(0),
+    )?;
+    let mut brief = render_step_template(brief, &run.inputs, upstream);
+    let ancestors = ancestor_keys(definitions, key);
+    brief.push_str(&refs_block(rows, &ancestors));
+    brief.push_str(&operator_decisions_block(&rows, &ancestors));
+    if let Some(note) = &row.note {
+        brief.push_str("\n\nOperator feedback:\n");
+        brief.push_str(note);
+    }
+    let due_at = due_after_seconds.map(|seconds| now + (seconds as i64) * 1000);
+    let on_overdue = on_overdue.unwrap_or_default();
+    let on_overdue_name = match on_overdue {
+        HumanTaskOverdue::Remind => "remind",
+        HumanTaskOverdue::Escalate => "escalate",
+        HumanTaskOverdue::Pause => "pause",
+        HumanTaskOverdue::Cancel => "cancel",
+    };
+    c.execute_batch("SAVEPOINT workflow_materialize")?;
+    let created = Store::create_tasks_in(
+        c,
+        &[NewTask {
+            workspace,
+            title: render_step_template(title, &run.inputs, upstream),
+            brief,
+            done_when: Some(render_step_template(done_when, &run.inputs, upstream)),
+            owner_kind: Some("person".into()),
+            due_at,
+            on_overdue: Some(on_overdue_name.into()),
+            revises_task_id: row.revises_task_id,
+            priority: "p2".into(),
+            auto: false,
+            created_by: "system".into(),
+            origin: Some("workflow".into()),
+            depends_on: ancestor_keys(definitions, key)
+                .iter()
+                .filter_map(|dep| rows[dep].task_id.map(DepRef::Id))
+                .collect(),
+            ..Default::default()
+        }],
+    );
+    let task = match created {
+        Ok(ids) => {
+            c.execute_batch("RELEASE workflow_materialize")?;
+            ids[0]
+        }
+        Err(error)
+            if matches!(
+                (error.status, error.code.as_str()),
+                (400, "BAD_REQUEST") | (404, "NOT_FOUND")
+            ) =>
+        {
+            c.execute_batch("ROLLBACK TO workflow_materialize; RELEASE workflow_materialize")?;
+            return Ok(StepMaterialise::Blocked(format!(
+                "Step {key} cannot create its human task: {error}"
+            )));
+        }
+        Err(error) => return Err(error),
+    };
+    c.execute(
+        "UPDATE tasks SET workflow_step_run_id=?2 WHERE id=?1",
+        params![task, row.id],
+    )?;
+    Store::inherit_authorized_work_in(c, "workflow", &run.id, "task", &task.to_string())?;
+    c.execute(
+        "UPDATE workflow_step_runs SET status='awaiting_human',task_id=?2,updated_at=?3 WHERE id=?1",
+        params![row.id, task, now],
+    )?;
+    let due = due_at.map(rfc3339).unwrap_or_else(|| "no due date".to_string());
+    Store::audit_in(
+        c,
+        "system",
+        "workflow.human_task.assigned",
+        &run.id,
+        &json!({"step_key":key,"task_id":task,"due_at":due_at,"on_overdue":on_overdue_name}).to_string(),
+    )?;
+    Store::post_system_channel_in(
+        c,
+        run.workspace_id,
+        &format!("Human task needs you: {}", title.trim()),
+        &format!(
+            "Run {} step {key} ({}) is waiting on a person. Done when: {}. Due: {}. On overdue: {}. Save it from the task list.",
+            run.id,
+            code(task),
+            done_when.trim(),
+            due,
+            on_overdue_name,
+        ),
+        now,
+    )?;
+    Ok(StepMaterialise::Created(task))
+}
+
 fn outputs(rows: &BTreeMap<String, WorkflowStepRunRow>) -> HashMap<String, StepOutput> {
     rows.iter()
         .filter(|(_, row)| row.status == "done")
@@ -942,16 +1075,17 @@ pub(crate) fn retry_backoff_ms(failed_attempt_no: i64) -> i64 {
 /// pass through `running` on its way to an engine-derivable target.
 /// Slice 3.6 adds `waiting`: a gated or blocked run whose gate cleared
 /// or block resolved may settle into a sleeping wait, so the composed
-/// move covers it too. Derived paused/awaiting_human are still
-/// rejected, since only an operator action or a later slice may
-/// produce those.
+/// move covers it too. Slice 3.7 adds `awaiting_human`: a run whose
+/// human task is assigned settles into it the same way. Derived paused
+/// is still rejected, since only an operator action or an overdue sweep
+/// may produce it.
 fn validate_engine_move(from: &str, to: &str) -> Result<()> {
     if validate_run_transition(from, to).is_ok() {
         return Ok(());
     }
     if matches!(
         to,
-        "running" | "gate" | "blocked" | "completed" | "failed" | "compensating" | "waiting"
+        "running" | "gate" | "blocked" | "completed" | "failed" | "compensating" | "waiting" | "awaiting_human"
     ) && validate_run_transition(from, "running").is_ok()
         && validate_run_transition("running", to).is_ok()
     {
@@ -1852,7 +1986,7 @@ fn advance_run_in(
 ) -> Result<bool> {
     // Slice 3.6: waiting runs advance too — their waits wake on an
     // event or time out on the tick.
-    if !matches!(run.status.as_str(), "pending" | "running" | "gate" | "blocked" | "compensating" | "waiting") {
+    if !matches!(run.status.as_str(), "pending" | "running" | "gate" | "blocked" | "compensating" | "waiting" | "awaiting_human") {
         return Ok(false);
     }
     if cleanup_pending(c,&run.id)? { return Ok(false); }
@@ -1893,9 +2027,35 @@ fn advance_run_in(
     } else if settle {
         for row in current_steps(c, &run.id)?
             .values()
-            .filter(|r| matches!(r.status.as_str(), "running" | "blocked"))
+            .filter(|r| matches!(r.status.as_str(), "running" | "blocked" | "awaiting_human"))
         {
             let Some(task) = row.task_id else { continue };
+            // Slice 3.7: a human task settles when the person saves it.
+            // The save path validated the output against the step's
+            // output_schema already, so settling here only records it;
+            // a cancelled human task fails the step through its failure
+            // policy like any other step failure.
+            if row.status == "awaiting_human" {
+                let task_row = Store::task_in(c, task)?;
+                if task_row.status == "done" {
+                    Store::accept_task_in(c, &task_row, now)?;
+                    set_step_done(
+                        c,
+                        row,
+                        task_row.result.as_deref().unwrap_or(""),
+                        now,
+                    )?;
+                    set_step_output(c, row.id, Some(&json!(task_row.refs)), task_row.route.as_deref())?;
+                    changed = true;
+                } else if task_row.status == "cancelled" {
+                    if decide_step_failure_in(c, run, row, &definitions, Some(task),
+                        &format!("{} was cancelled", code(task)), now, &mut blocker, &mut changed)?
+                    {
+                        break;
+                    }
+                }
+                continue;
+            }
             let mut accepted = BTreeSet::new();
             for id in Store::task_tree_ids_in(c,task)? {
                 if Store::workflow_result_accepted_in(c,id)? { accepted.insert(id); }
@@ -1996,6 +2156,42 @@ fn advance_run_in(
                         blocker = Some(("failed", reason));
                         changed = true;
                         break;
+                    }
+                    // Slice 3.7: a task step carrying a gate_policy
+                    // gates its own output — the step does not settle
+                    // until the gate decides. The gate is entered here,
+                    // with the task's output in the value space, so a
+                    // conditional gate can read it and a runtime gate
+                    // can decide on it.
+                    if let StepKind::Task { gate_policy: Some(policy), .. } = &step.kind {
+                        let rows = current_steps(c, &run.id)?;
+                        match enter_gate_in(c, run, row, &step, policy, &definitions, &rows, now)? {
+                            GateEntry::Opened => {
+                                changed = true;
+                                continue;
+                            }
+                            GateEntry::Skipped(_) => {}
+                            GateEntry::Approved(_) => {}
+                            GateEntry::SentBack => {
+                                changed = true;
+                                continue;
+                            }
+                            GateEntry::Blocked(reason) => {
+                                if row.status != "blocked" {
+                                    c.execute("UPDATE workflow_step_runs SET status='blocked',updated_at=?2 WHERE id=?1",
+                                        params![row.id,now])?;
+                                    changed = true;
+                                }
+                                blocker = Some(("blocked", reason));
+                                break;
+                            }
+                            GateEntry::Failed(reason) => {
+                                if decide_step_failure_in(c, run, row, &definitions, Some(task.id), &reason, now, &mut blocker, &mut changed)? {
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
                     }
                     Store::accept_task_in(c, &task, now)?;
                     for session in Store::task_current_sessions_in(c, task.id)? {
@@ -2140,6 +2336,22 @@ fn advance_run_in(
                         // like any other unmet prerequisite.
                         let created = (|| {
                             let agent = resolve_workflow_role_in(c, role)?;
+                            // Slice 3.7: the producing agent can never
+                            // be the evaluator (ontology p.23) — the
+                            // reviewer role must bind to a different
+                            // agent, at binding time. A role that
+                            // resolves to the same agent blocks the step;
+                            // there is no fallback.
+                            if let StepKind::Task { gate_policy: Some(policy), .. } = &step.kind {
+                                if let Some(evaluator_role) = policy.evaluator.evaluator_role() {
+                                    let reviewer = resolve_workflow_role_in(c, evaluator_role)?;
+                                    if reviewer.id == agent.id {
+                                        return Err(bad(format!(
+                                            "its gate evaluator role \"{evaluator_role}\" resolves to the producing agent"
+                                        )));
+                                    }
+                                }
+                            }
                             Store::composed_agent_in(c, &agent, stance.as_deref(), extra_addons)?;
                             if let Some(tool) = tool { check_tool(tool)?; }
                             parse_model_spec_with(model.as_deref(), &Store::tier_names_in(c))?;
@@ -2182,8 +2394,55 @@ fn advance_run_in(
                     }
                     StepKind::Parallel { .. } => set_step_done(c, row, "", now)?,
                     StepKind::Gate { .. } => {
-                        c.execute("UPDATE workflow_step_runs SET status='gate',decision_id=?2,updated_at=?3 WHERE id=?1",
-                            params![row.id,new_uuid(),now])?;
+                        // Slice 3.7: a gate is entered under its policy
+                        // — a conditional gate may skip, a runtime gate
+                        // decides deterministically, the rest open for a
+                        // decision with their artifact version pinned.
+                        let policy = step
+                            .kind
+                            .effective_gate_policy()
+                            .expect("a Gate step always carries an effective gate policy");
+                        match enter_gate_in(c, run, row, step, &policy, &definitions, &rows, now)? {
+                            GateEntry::Opened => {}
+                            GateEntry::Skipped(summary) | GateEntry::Approved(summary) => {
+                                set_step_done(c, row, &summary, now)?;
+                            }
+                            GateEntry::SentBack => {}
+                            GateEntry::Blocked(reason) => {
+                                if row.status != "blocked" {
+                                    c.execute("UPDATE workflow_step_runs SET status='blocked',updated_at=?2 WHERE id=?1",
+                                        params![row.id,now])?;
+                                    changed = true;
+                                }
+                                blocker = Some(("blocked", reason));
+                                break;
+                            }
+                            GateEntry::Failed(reason) => {
+                                if fail_control_step_in(c, run, row, step, &reason, now, &mut blocker, &mut changed)? {
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    StepKind::HumanTask { .. } => {
+                        // Slice 3.7: work owned by a person — assign
+                        // the task, notify the owner, and wait in
+                        // awaiting_human until the person saves it.
+                        match materialise_human_task_step_in(
+                            c, run, row, step, key, &definitions, &rows, &upstream, now,
+                        )? {
+                            StepMaterialise::Created(_) => {}
+                            StepMaterialise::Blocked(reason) => {
+                                if row.status != "blocked" {
+                                    c.execute("UPDATE workflow_step_runs SET status='blocked',updated_at=?2 WHERE id=?1",
+                                        params![row.id,now])?;
+                                    changed = true;
+                                }
+                                blocker = Some(("blocked", reason));
+                                break;
+                            }
+                        }
                     }
                     StepKind::Loop { body_steps, until, max_iterations, feedback_input, .. } => {
                         if row.status == "waiting" {
@@ -2624,6 +2883,12 @@ fn advance_run_in(
         "completed"
     } else if rows.values().any(|row| row.status == "gate") {
         "gate"
+    } else if rows.values().any(|row| row.status == "awaiting_human") {
+        // Slice 3.7: a human task is assigned and waiting on a person.
+        // Precedence is gate, then awaiting_human, then waiting: a
+        // pending decision and a pending person both block the run, and
+        // a person blocks it before a sleeping wait does.
+        "awaiting_human"
     } else if rows
         .values()
         .all(|row| !matches!(row.status.as_str(), "running" | "ready" | "blocked" | "gate"))
@@ -2646,9 +2911,9 @@ fn advance_run_in(
     // state, so gate -> running -> completed is two legal moves, not one
     // illegal jump. Accept the composed move, but only for the states the
     // engine can derive (running/gate/blocked/completed/failed/
-    // compensating/waiting): a derived paused/awaiting_human is still
-    // rejected, since only an operator action or a later slice may
-    // produce those.
+    // compensating/waiting/awaiting_human): a derived paused is still
+    // rejected, since only an operator action or an overdue sweep may
+    // produce it.
     if status != run.status {
         validate_engine_move(&run.status, status)?;
     }
@@ -3192,14 +3457,16 @@ impl Store {
         occupied: impl Fn(&str) -> bool,
     ) -> Result<usize> {
         let count = self.tx(|c| {
-            // Paused, failed and awaiting_human runs are not advanced
-            // by the tick: paused and failed runs move only on an
-            // operator resume, and awaiting_human has no producer yet
-            // (a later slice). A waiting run IS advanced: its waits
-            // wake on an event or time out here. A compensating run IS
-            // advanced: its pass-2 finalisation runs here (see
-            // advance_run_in). See also the tick() comment in runner.
-            let mut st = c.prepare(&format!("SELECT {RUN_COLS} FROM workflow_runs WHERE status IN ('pending','running','gate','blocked','compensating','waiting') ORDER BY created_at,id"))?;
+            // Paused and failed runs are not advanced by the tick: they
+            // move only on an operator resume. An awaiting_human run IS
+            // advanced (slice 3.7): its human task is the producer, and
+            // advancing only settles the step once the person saves —
+            // nothing moves while the task is still open. A waiting run
+            // IS advanced: its waits wake on an event or time out here.
+            // A compensating run IS advanced: its pass-2 finalisation
+            // runs here (see advance_run_in). See also the tick()
+            // comment in runner.
+            let mut st = c.prepare(&format!("SELECT {RUN_COLS} FROM workflow_runs WHERE status IN ('pending','running','gate','blocked','compensating','waiting','awaiting_human') ORDER BY created_at,id"))?;
             let rows = st.query_map([], run_row)?.collect::<std::result::Result<Vec<_>, _>>()?;
             let mut changed = 0;
             for row in rows {
@@ -3259,7 +3526,492 @@ impl Store {
         }
         Ok(runs)
     }
+}
 
+/// Slice 3.7: who is deciding a gate. The ontology (p.17/23) forbids
+/// the Assistant from satisfying a human gate on the operator's
+/// behalf, so the Assistant is a distinct actor that is rejected
+/// outright — the WorkflowAuthority carve-out that used to let the
+/// Assistant decide non-script gates is gone (a behaviour change; see
+/// the web gate handler). The runtime decides only gates whose policy
+/// names it as evaluator; the operator decides any pending gate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GateActor {
+    Operator,
+    Assistant,
+    Runtime,
+    /// A named reviewer agent (`agent:<id or name>`).
+    Reviewer(String),
+}
+
+impl GateActor {
+    pub fn as_str(&self) -> String {
+        match self {
+            GateActor::Operator => "operator".to_string(),
+            GateActor::Assistant => "assistant".to_string(),
+            GateActor::Runtime => "runtime".to_string(),
+            GateActor::Reviewer(name) => format!("agent:{name}"),
+        }
+    }
+}
+
+/// Slice 3.7: one immutable Approval record (ontology p.17-18).
+#[derive(Clone, Debug)]
+pub struct GateApprovalRow {
+    pub id: String,
+    pub run_id: String,
+    pub step_key: String,
+    pub artifact_id: Option<String>,
+    pub artifact_version: Option<String>,
+    pub actor: String,
+    pub evaluator: Value,
+    pub decided_at: i64,
+    pub decision: String,
+    pub feedback: Option<String>,
+    pub route_back_to_target: Option<String>,
+}
+
+impl GateApprovalRow {
+    pub fn to_json(&self) -> Value {
+        json!({"id":self.id,"run_id":self.run_id,"step_key":self.step_key,
+            "artifact_id":self.artifact_id,"artifact_version":self.artifact_version,
+            "actor":self.actor,"evaluator":self.evaluator,
+            "decided_at":rfc3339(self.decided_at),"decision":self.decision,
+            "feedback":self.feedback,"route_back_to_target":self.route_back_to_target})
+    }
+}
+
+fn gate_approval_row(r: &rusqlite::Row) -> rusqlite::Result<GateApprovalRow> {
+    Ok(GateApprovalRow {
+        id: r.get(0)?,
+        run_id: r.get(1)?,
+        step_key: r.get(2)?,
+        artifact_id: r.get(3)?,
+        artifact_version: r.get(4)?,
+        actor: r.get(5)?,
+        evaluator: serde_json::from_str(&r.get::<_, String>(6)?).map_err(|e|
+            rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(e)))?,
+        decided_at: r.get(7)?,
+        decision: r.get(8)?,
+        feedback: r.get(9)?,
+        route_back_to_target: r.get(10)?,
+    })
+}
+
+impl Store {
+    /// Slice 3.7: the Approval records for one run, oldest first.
+    pub fn gate_approvals(&self, run_id: &str) -> Result<Vec<GateApprovalRow>> {
+        let c = self.db();
+        let mut st = c.prepare(
+            "SELECT id,run_id,step_key,artifact_id,artifact_version,actor,evaluator,decided_at,decision,feedback,route_back_to_target
+             FROM gate_approvals WHERE run_id=?1 ORDER BY decided_at,id",
+        )?;
+        let rows: Vec<GateApprovalRow> = st
+            .query_map([run_id], gate_approval_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Slice 3.7: the Approval records for one gate step, oldest first.
+    pub fn gate_approvals_for_step(&self, run_id: &str, step_key: &str) -> Result<Vec<GateApprovalRow>> {
+        Ok(self
+            .gate_approvals(run_id)?
+            .into_iter()
+            .filter(|row| row.step_key == step_key)
+            .collect())
+    }
+}
+
+/// Slice 3.7: write one immutable Approval record. `evaluator` is the
+/// policy's evaluator as JSON, so the record shows who was supposed to
+/// decide; `actor` is who actually decided.
+fn record_gate_approval_in(
+    c: &Connection,
+    run_id: &str,
+    step_key: &str,
+    artifact_id: Option<&str>,
+    artifact_version: Option<&str>,
+    actor: &str,
+    evaluator: &Value,
+    decision: &str,
+    feedback: Option<&str>,
+    route_back_to_target: Option<&str>,
+    now: i64,
+) -> Result<()> {
+    c.execute(
+        "INSERT INTO gate_approvals(id,run_id,step_key,artifact_id,artifact_version,actor,evaluator,decided_at,decision,feedback,route_back_to_target)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+        params![new_uuid(), run_id, step_key, artifact_id, artifact_version, actor,
+            evaluator.to_string(), now, decision, feedback, route_back_to_target],
+    )?;
+    Ok(())
+}
+
+/// Slice 3.7: the value space a gate condition reads — the run inputs
+/// plus every settled upstream step's output, each parsed as JSON when
+/// it parses, otherwise as the raw string. A step counts as settled
+/// when its task is done (a task gate reads its own output before the
+/// step row is marked done) or when the step row itself is done. A
+/// step that has not settled contributes nothing, so a term naming it
+/// does not hold.
+fn gate_value_space_in(
+    c: &Connection,
+    run: &WorkflowRunRow,
+    rows: &BTreeMap<String, WorkflowStepRunRow>,
+) -> Result<Value> {
+    let mut steps = serde_json::Map::new();
+    for row in rows.values() {
+        let value = if let Some(task) = row.task_id {
+            let task = Store::task_in(c, task)?;
+            if task.status != "done" {
+                continue;
+            }
+            task.result
+                .map(|result| serde_json::from_str(&result).unwrap_or_else(|_| Value::String(result)))
+        } else {
+            if row.status != "done" {
+                continue;
+            }
+            row.output_summary
+                .as_deref()
+                .map(|summary| serde_json::from_str(summary).unwrap_or_else(|_| Value::String(summary.to_owned())))
+        };
+        if let Some(value) = value {
+            steps.insert(row.step_key.clone(), value);
+        }
+    }
+    Ok(json!({"inputs": run.inputs, "steps": steps}))
+}
+
+/// Slice 3.7: evaluate one gate-condition term against the value
+/// space. A missing field, or a path into a value that has none, does
+/// not hold — the runtime never guesses.
+fn eval_gate_term(term: &super::workflows::GateConditionTerm, space: &Value) -> bool {
+    let mut value = Some(space);
+    for segment in term.field.split('.') {
+        value = value.and_then(|v| v.as_object()?.get(segment));
+    }
+    let Some(value) = value else { return false };
+    if let Some(expected) = &term.equals {
+        return value == expected;
+    }
+    if let Some(expected) = &term.not_equals {
+        return value != expected;
+    }
+    if let Some(needle) = &term.contains {
+        return match (value, needle) {
+            (Value::String(text), Value::String(part)) => text.contains(part.as_str()),
+            (Value::Array(items), item) => items.contains(item),
+            _ => false,
+        };
+    }
+    if let Some(bound) = term.greater_than {
+        return value.as_f64().is_some_and(|v| v > bound);
+    }
+    if let Some(bound) = term.less_than {
+        return value.as_f64().is_some_and(|v| v < bound);
+    }
+    false
+}
+
+/// Slice 3.7: evaluate a gate condition — every `all` term must hold
+/// and at least one `any` term must hold (an empty list is vacuous).
+/// Returns the verdict plus one human-readable line per term, for the
+/// audit trail and for runtime-evaluator feedback.
+fn eval_gate_condition(
+    condition: &super::workflows::GateCondition,
+    space: &Value,
+) -> (bool, Vec<String>) {
+    let mut lines = vec![];
+    let mut holds = true;
+    for term in &condition.all {
+        let held = eval_gate_term(term, space);
+        holds &= held;
+        lines.push(format!("all {} -> {}", term.field, held));
+    }
+    if !condition.any.is_empty() {
+        let any = condition.any.iter().map(|term| {
+            let held = eval_gate_term(term, space);
+            lines.push(format!("any {} -> {}", term.field, held));
+            held
+        }).any(|held| held);
+        holds &= any;
+    }
+    (holds, lines)
+}
+
+/// Slice 3.7: resolve a gate's `artifact_input` to the exact artifact
+/// version it names, at this moment. The label resolves in order:
+/// `steps.<key>` names a settled step, pinned to the sha256 of its
+/// output; an artifact id names that artifact row; any other label
+/// names the latest artifact with that name in the run's workspace.
+/// `None` means the gate decides on no artifact, so nothing is pinned.
+/// An unresolvable label is an error — a gate that cannot pin its
+/// artifact cannot safely decide, so the run blocks instead of
+/// deciding on an unknown version. The artifact registry (slice 3.9)
+/// replaces this label resolution with version-pinned grants.
+fn resolve_gate_artifact_in(
+    c: &Connection,
+    run: &WorkflowRunRow,
+    rows: &BTreeMap<String, WorkflowStepRunRow>,
+    artifact_input: Option<&str>,
+) -> Result<Option<(String, String)>> {
+    let Some(label) = artifact_input.map(str::trim).filter(|label| !label.is_empty()) else {
+        return Ok(None);
+    };
+    if let Some(key) = label.strip_prefix("steps.") {
+        let key = key.split('.').next().unwrap_or("");
+        let row = rows.get(key).ok_or_else(|| {
+            bad(format!("Gate artifact_input names step {key}, which is not in this run"))
+        })?;
+        if row.status != "done" {
+            return Err(bad(format!(
+                "Gate artifact_input names step {key}, which has not settled"
+            )));
+        }
+        let output = if let Some(task) = row.task_id {
+            Store::task_in(c, task)?.result
+        } else {
+            row.output_summary.clone()
+        };
+        let output = output.ok_or_else(|| {
+            internal(format!("Settled step {key} has no output to pin"))
+        })?;
+        return Ok(Some((
+            format!("step:{key}"),
+            format!("{:x}", Sha256::digest(output.as_bytes())),
+        )));
+    }
+    let found: Option<(String, String)> = c
+        .query_row(
+            "SELECT id,sha256 FROM artifacts WHERE workspace_id=?1 AND (id=?2 OR name=?2) ORDER BY created_at DESC,id DESC LIMIT 1",
+            params![run.workspace_id, label],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    found
+        .map(Some)
+        .ok_or_else(|| {
+            bad(format!(
+                "Gate artifact_input \"{label}\" names no artifact in this workspace"
+            ))
+        })
+}
+
+/// Slice 3.7: pin an artifact version on a gate step row.
+fn pin_gate_artifact_in(
+    c: &Connection,
+    row_id: i64,
+    artifact: Option<&(String, String)>,
+    now: i64,
+) -> Result<()> {
+    let (id, version) = match artifact {
+        Some((id, version)) => (Some(id.as_str()), Some(version.as_str())),
+        None => (None, None),
+    };
+    c.execute(
+        "UPDATE workflow_step_runs SET artifact_id=?2,artifact_version=?3,updated_at=?4 WHERE id=?1",
+        params![row_id, id, version, now],
+    )?;
+    Ok(())
+}
+
+    /// Decide a gate as the operator (the historical entry point).
+/// Slice 3.7: open a gate on a step row — mint a fresh decision_id
+/// and mark the row `gate`, with its artifact version pinned. A
+/// rule/trust gate is recorded on the run here: until a follow-up
+/// evaluates the rule, the gate still requires a decision.
+fn open_gate_in(
+    c: &Connection,
+    run: &WorkflowRunRow,
+    row: &WorkflowStepRunRow,
+    policy: &GatePolicy,
+    artifact: Option<&(String, String)>,
+    now: i64,
+) -> Result<()> {
+    let decision = new_uuid();
+    c.execute(
+        "UPDATE workflow_step_runs SET status='gate',decision_id=?2,updated_at=?3 WHERE id=?1",
+        params![row.id, decision, now],
+    )?;
+    pin_gate_artifact_in(c, row.id, artifact, now)?;
+    if matches!(policy.when, GateWhen::Rule | GateWhen::Trust) {
+        Store::audit_in(
+            c,
+            "system",
+            "workflow.gate.rule_recorded",
+            &run.id,
+            &json!({"step_key":row.step_key,"when":policy.when,"rule":policy.rule}).to_string(),
+        )?;
+    }
+    Ok(())
+}
+
+/// Slice 3.7: what entering a gate resolves to. The caller settles
+/// the step for `Skipped` / `Approved` (a standalone gate settles with
+/// the summary; a task gate settles with its task's result), blocks the
+/// run for `Blocked`, and fails the step for `Failed`. `SentBack`
+/// already ran the rework, which cancels the gate row itself.
+enum GateEntry {
+    Opened,
+    Skipped(String),
+    Blocked(String),
+    Approved(String),
+    SentBack,
+    Failed(String),
+}
+
+/// Slice 3.7: enter a gate under its policy — the shared entry point
+/// for a standalone Gate step (launch loop) and a Task step's own gate
+/// (settle loop, after its task completes).
+/// - `when: conditional`: the condition is evaluated over the run
+///   inputs and settled step outputs; when it does not hold the gate
+///   is not required and the step settles.
+/// - `evaluator: runtime`: the runtime decides deterministically from
+///   the condition — it approves when the condition holds, and
+///   requests changes to the first `route_back_to` target when it does
+///   not. With nowhere to route back to, the step fails.
+/// - Otherwise the gate opens for a decision, with its artifact
+///   version pinned. An unresolvable artifact blocks the run instead
+///   of deciding on an unknown version.
+#[allow(clippy::too_many_arguments)]
+fn enter_gate_in(
+    c: &Connection,
+    run: &WorkflowRunRow,
+    row: &WorkflowStepRunRow,
+    step: &WorkflowStep,
+    policy: &GatePolicy,
+    definitions: &BTreeMap<&str, &WorkflowStep>,
+    rows: &BTreeMap<String, WorkflowStepRunRow>,
+    now: i64,
+) -> Result<GateEntry> {
+    let artifact = |c: &Connection| -> Result<Option<(String, String)>> {
+        match &step.kind {
+            StepKind::Gate { artifact_input, .. } => {
+                resolve_gate_artifact_in(c, run, rows, artifact_input.as_deref())
+            }
+            StepKind::Task { .. } => {
+                // The gated artifact is the task's own output.
+                let result = row
+                    .task_id
+                    .map(|id| Store::task_in(c, id))
+                    .transpose()?
+                    .and_then(|task| task.result);
+                Ok(result.map(|result| {
+                    (
+                        format!("task:{}", row.task_id.unwrap_or(0)),
+                        format!("{:x}", Sha256::digest(result.as_bytes())),
+                    )
+                }))
+            }
+            _ => Ok(None),
+        }
+    };
+    if policy.when == GateWhen::Conditional {
+        let condition = policy
+            .condition
+            .as_ref()
+            .ok_or_else(|| internal("A conditional gate has no condition"))?;
+        let space = gate_value_space_in(c, run, rows)?;
+        let (holds, lines) = eval_gate_condition(condition, &space);
+        Store::audit_in(
+            c,
+            "system",
+            "workflow.gate.condition",
+            &run.id,
+            &json!({"step_key":row.step_key,"holds":holds,"terms":lines}).to_string(),
+        )?;
+        if !holds {
+            return Ok(GateEntry::Skipped(format!(
+                "Gate {} skipped: condition did not hold ({})",
+                row.step_key,
+                lines.join("; ")
+            )));
+        }
+    }
+    if matches!(policy.evaluator, GateEvaluator::Builtin(BuiltinEvaluator::Runtime)) {
+        let condition = policy
+            .condition
+            .as_ref()
+            .ok_or_else(|| internal("A runtime gate has no condition"))?;
+        let space = gate_value_space_in(c, run, rows)?;
+        let (holds, lines) = eval_gate_condition(condition, &space);
+        Store::audit_in(
+            c,
+            "system",
+            "workflow.gate.condition",
+            &run.id,
+            &json!({"step_key":row.step_key,"holds":holds,"terms":lines,"evaluator":"runtime"}).to_string(),
+        )?;
+        let pinned = artifact(c)?;
+        if holds {
+            let summary = format!(
+                "Approved by runtime at gate {}; condition held ({})",
+                row.step_key,
+                lines.join("; ")
+            );
+            record_gate_approval_in(
+                c,
+                &run.id,
+                &row.step_key,
+                pinned.as_ref().map(|(id, _)| id.as_str()),
+                pinned.as_ref().map(|(_, version)| version.as_str()),
+                "runtime",
+                &json!(policy.evaluator),
+                "approve",
+                Some(&summary),
+                None,
+                now,
+            )?;
+            return Ok(GateEntry::Approved(summary));
+        }
+        let feedback = format!(
+            "Runtime gate check failed at {}: {}",
+            row.step_key,
+            lines.join("; ")
+        );
+        let targets = policy.route_back_to.as_deref().unwrap_or_default();
+        let Some(target) = targets.first() else {
+            return Ok(GateEntry::Failed(format!(
+                "Runtime gate check failed at {} and no route_back_to target is declared",
+                row.step_key
+            )));
+        };
+        record_gate_approval_in(
+            c,
+            &run.id,
+            &row.step_key,
+            pinned.as_ref().map(|(id, _)| id.as_str()),
+            pinned.as_ref().map(|(_, version)| version.as_str()),
+            "runtime",
+            &json!(policy.evaluator),
+            "request_changes",
+            Some(&feedback),
+            Some(target),
+            now,
+        )?;
+        let over = rework_from_in(c, run, definitions, target, Some(&feedback), now, true)?;
+        if !over.is_empty() {
+            return Ok(GateEntry::Failed(format!(
+                "Runtime gate send-back of {target} would exceed this workflow's max_attempts"
+            )));
+        }
+        return Ok(GateEntry::SentBack);
+    }
+    let pinned = match artifact(c) {
+        Ok(artifact) => artifact,
+        Err(error) => {
+            return Ok(GateEntry::Blocked(format!(
+                "Gate {} cannot pin its artifact: {error}",
+                row.step_key
+            )))
+        }
+    };
+    open_gate_in(c, run, row, policy, pinned.as_ref(), now)?;
+    Ok(GateEntry::Opened)
+}
+
+impl Store {
     pub fn decide_workflow_gate(
         &self,
         run_id: &str,
@@ -3268,7 +4020,23 @@ impl Store {
         action: GateAction,
         now_ms: i64,
     ) -> Result<WorkflowRunRow> {
-        self.decide_workflow_gate_checked(run_id, step_key, decision_id, action, now_ms, |_, _| Ok(()))
+        self.decide_workflow_gate_as(run_id, step_key, decision_id, action, GateActor::Operator, now_ms)
+    }
+
+    /// Slice 3.7: decide a gate as an explicit actor. The Assistant is
+    /// rejected outright (ontology p.17/23); the runtime may only
+    /// decide gates whose policy names it as evaluator; the operator
+    /// may decide any pending gate.
+    pub fn decide_workflow_gate_as(
+        &self,
+        run_id: &str,
+        step_key: &str,
+        decision_id: &str,
+        action: GateAction,
+        actor: GateActor,
+        now_ms: i64,
+    ) -> Result<WorkflowRunRow> {
+        self.decide_workflow_gate_checked(run_id, step_key, decision_id, action, actor, now_ms, |_, _| Ok(()))
     }
 
     pub(crate) fn decide_workflow_gate_checked(
@@ -3277,10 +4045,22 @@ impl Store {
         step_key: &str,
         decision_id: &str,
         action: GateAction,
+        actor: GateActor,
         now_ms: i64,
         check: impl FnOnce(&Connection, &WorkflowRunRow) -> Result<()>,
     ) -> Result<WorkflowRunRow> {
         let row = self.tx(|c| {
+            // Slice 3.7: the actor is checked before any state — an
+            // Assistant attempt is forbidden outright, whatever the
+            // gate's state, so it can never satisfy a human gate on
+            // the operator's behalf.
+            if actor == GateActor::Assistant {
+                return Err(Error::new(
+                    403,
+                    "GATE_ASSISTANT_FORBIDDEN",
+                    "The Assistant cannot decide gates; only the operator decides gates",
+                ));
+            }
             let run = run_in(c, run_id)?;
             check(c, &run)?;
             let rows = current_steps(c, run_id)?;
@@ -3294,13 +4074,24 @@ impl Store {
             }
             let mut definitions = BTreeMap::new();
             definition_steps(&run.definition.steps, &mut definitions);
-            let StepKind::Gate { routes, default_route, .. } = &definitions[step_key].kind else {
-                return Err(bad("The step is not a gate"));
-            };
-            let send_back_targets = definitions[step_key]
+            let step = definitions[step_key];
+            // Slice 3.7: a gate is a Gate step, or a Task step carrying
+            // a gate_policy (the gate on that step's own output).
+            let policy = step
                 .kind
-                .gate_route_back_to()
-                .unwrap_or_default();
+                .effective_gate_policy()
+                .ok_or_else(|| bad("The step is not a gate"))?;
+            if actor == GateActor::Runtime
+                && !matches!(policy.evaluator, GateEvaluator::Builtin(BuiltinEvaluator::Runtime))
+            {
+                return Err(Error::new(
+                    403,
+                    "GATE_ACTOR_FORBIDDEN",
+                    "The runtime may only decide gates whose policy names it as evaluator",
+                ));
+            }
+            let send_back_targets: &[String] =
+                policy.route_back_to.as_deref().unwrap_or_default();
             let (action_name, action_note) = match &action {
                 GateAction::Approve { note, .. } => ("approve", note.as_deref()),
                 GateAction::SendBack { note, .. } => ("send_back", note.as_deref()),
@@ -3308,39 +4099,150 @@ impl Store {
             };
             let note = action_note.map(str::trim).filter(|note| !note.is_empty());
             let approved_route = match &action {
-                GateAction::Approve { route, .. } => {
-                    if let Some(label) = route {
-                        if !routes.contains_key(label) {
-                            return Err(bad(format!("Unknown route \"{label}\" for gate {step_key}")));
+                GateAction::Approve { route, .. } => match &step.kind {
+                    StepKind::Gate { routes, default_route, .. } => {
+                        if let Some(label) = route {
+                            if !routes.contains_key(label) {
+                                return Err(bad(format!("Unknown route \"{label}\" for gate {step_key}")));
+                            }
+                        } else if !routes.is_empty() && default_route.is_empty() {
+                            return Err(bad("Choose how to continue"));
                         }
-                    } else if !routes.is_empty() && default_route.is_empty() {
-                        return Err(bad("Choose how to continue"));
+                        route.as_deref()
                     }
-                    route.as_deref()
-                }
+                    // A task step's gate has no routes to choose.
+                    StepKind::Task { .. } => {
+                        if route.is_some() {
+                            return Err(bad("A task gate has no routes to choose"));
+                        }
+                        None
+                    }
+                    _ => unreachable!("effective_gate_policy is Some only for gate and task steps"),
+                },
                 _ => None,
             };
+            // Slice 3.7: the decision is only valid against the exact
+            // artifact version the gate pinned when it opened. If the
+            // artifact changed meanwhile, the decision is rejected and
+            // the gate re-pins to the new version with a fresh
+            // decision_id, so the operator reviews the new version. A
+            // stop (cancel) does not depend on the artifact, so it is
+            // exempt.
+            if !matches!(action, GateAction::Stop { .. }) {
+                let current = match &step.kind {
+                    // A task gate decides on the task's own output.
+                    StepKind::Task { .. } => gate
+                        .task_id
+                        .map(|id| Store::task_in(c, id))
+                        .transpose()?
+                        .and_then(|task| task.result)
+                        .map(|result| {
+                            (
+                                format!("task:{}", gate.task_id.unwrap_or(0)),
+                                format!("{:x}", Sha256::digest(result.as_bytes())),
+                            )
+                        }),
+                    StepKind::Gate { artifact_input, .. } => {
+                        resolve_gate_artifact_in(c, &run, &rows, artifact_input.as_deref())?
+                    }
+                    _ => None,
+                };
+                let pinned = match (&gate.artifact_id, &gate.artifact_version) {
+                    (Some(id), Some(version)) => Some((id.clone(), version.clone())),
+                    _ => None,
+                };
+                if current != pinned {
+                    pin_gate_artifact_in(c, gate.id, current.as_ref(), now_ms)?;
+                    let fresh = new_uuid();
+                    c.execute(
+                        "UPDATE workflow_step_runs SET decision_id=?2,updated_at=?3 WHERE id=?1",
+                        params![gate.id, fresh, now_ms],
+                    )?;
+                    Self::audit_in(
+                        c,
+                        "system",
+                        "workflow.gate.repinned",
+                        run_id,
+                        &json!({"step_key":step_key,
+                            "artifact_id":current.as_ref().map(|(id, _)| id),
+                            "artifact_version":current.as_ref().map(|(_, version)| version)}).to_string(),
+                    )?;
+                    // The re-pin must persist: returning an error
+                    // here would roll the transaction back and lose
+                    // it, so the outcome is None and the caller turns
+                    // it into the 409 after the commit.
+                    return Ok(None);
+                }
+            }
+            let (actor_name, audit_actor) = match &actor {
+                GateActor::Operator => (Store::settings_in(c)?.operator_display(), "operator".to_string()),
+                GateActor::Runtime => ("runtime".to_string(), "runtime".to_string()),
+                GateActor::Reviewer(name) => (format!("agent:{name}"), format!("agent:{name}")),
+                GateActor::Assistant => unreachable!("the Assistant is rejected above"),
+            };
+            let evaluator_json = json!(policy.evaluator);
             c.execute("UPDATE workflow_step_runs SET note=?2,decision_id=NULL,updated_at=?3 WHERE id=?1",
                 params![gate.id,note,now_ms])?;
             match &action {
                 GateAction::Approve { .. } => {
-                    let operator = Store::settings_in(c)?.operator_display();
-                    let summary = gate_decision_line(
-                        &operator,
-                        step_key,
-                        approved_route,
-                        note,
-                    );
-                    set_step_output(c, gate.id, None, approved_route)?;
-                    set_step_done(c, gate, &summary, now_ms)?;
+                    record_gate_approval_in(
+                        c, run_id, step_key,
+                        gate.artifact_id.as_deref(), gate.artifact_version.as_deref(),
+                        &actor_name, &evaluator_json, "approve", note, None, now_ms,
+                    )?;
+                    if let StepKind::Task { .. } = &step.kind {
+                        // The gated output is the task's own result:
+                        // approving it settles the task and the step
+                        // with that result, exactly as an ungated task
+                        // settles.
+                        if let Some(task) = gate
+                            .task_id
+                            .map(|id| Store::task_in(c, id))
+                            .transpose()?
+                        {
+                            let summary = task.result.clone().unwrap_or_default();
+                            Store::accept_task_in(c, &task, now_ms)?;
+                            for session in Store::task_current_sessions_in(c, task.id)? {
+                                Store::settle_session_in(c, &session, false, now_ms)?;
+                            }
+                            set_step_done(c, gate, &summary, now_ms)?;
+                            set_step_output(c, gate.id, Some(&json!(task.refs)), task.route.as_deref())?;
+                        } else {
+                            set_step_done(
+                                c,
+                                gate,
+                                &gate_decision_line(&actor_name, step_key, approved_route, note),
+                                now_ms,
+                            )?;
+                        }
+                    } else {
+                        let summary = gate_decision_line(
+                            &actor_name,
+                            step_key,
+                            approved_route,
+                            note,
+                        );
+                        set_step_output(c, gate.id, None, approved_route)?;
+                        set_step_done(c, gate, &summary, now_ms)?;
+                    }
                 }
                 GateAction::Stop { .. } => {
+                    record_gate_approval_in(
+                        c, run_id, step_key,
+                        gate.artifact_id.as_deref(), gate.artifact_version.as_deref(),
+                        &actor_name, &evaluator_json, "cancel", note, None, now_ms,
+                    )?;
                     Self::cancel_run_in(c, &run, rows.values().cloned().collect(), now_ms, note)?;
                 }
                 GateAction::SendBack { target_step, override_attempt_limit, .. } => {
                     if !send_back_targets.contains(target_step) {
                         return Err(bad("Send-back target must be declared by this gate"));
                     }
+                    record_gate_approval_in(
+                        c, run_id, step_key,
+                        gate.artifact_id.as_deref(), gate.artifact_version.as_deref(),
+                        &actor_name, &evaluator_json, "request_changes", note, Some(target_step), now_ms,
+                    )?;
                     // Slice 3.3: a send-back is feedback-driven rework,
                     // so it bumps the TASK, not the attempt — see
                     // `rework_from_in`, which invalidates the target
@@ -3370,14 +4272,20 @@ impl Store {
                 // Materialize handoffs only; native settlement belongs to the occupancy-fenced tick.
                 advance_run_in(c, &run, now_ms, false, &|_| true)?;
             }
-            Self::audit_in(c, "operator", "workflow.gate", run_id,
+            Self::audit_in(c, &audit_actor, "workflow.gate", run_id,
                 &json!({"step_key":step_key,"decision_id":decision_id,"action":action_name,"note":note,
-                    "route":approved_route,
+                    "route":approved_route,"actor":actor_name,
                     "override_attempt_limit":matches!(action, GateAction::SendBack { override_attempt_limit: true, .. })}).to_string())?;
-            run_in(c, run_id)
+            Ok(Some(run_in(c, run_id)?))
         })?;
         self.notify();
-        Ok(row)
+        // None is the artifact-changed outcome: the re-pin committed
+        // above, and the operator reviews the new version with the
+        // fresh decision_id.
+        row.ok_or_else(|| conflict(
+            "GATE_ARTIFACT_CHANGED",
+            "The artifact this gate decides on changed since the gate opened; the gate re-pinned to the new version — refresh and review it",
+        ))
     }
 
     /// Shared cancel path (gate Stop and the operator cancel endpoint):
@@ -3606,6 +4514,153 @@ impl Store {
         Ok(row)
     }
 
+    /// Slice 3.7: the overdue sweep for human tasks (ontology p.25),
+    /// run on the tick. For each person task past its due date:
+    /// - `remind` / `escalate`: notify the operator (system channel +
+    ///   audit) and stay in `awaiting_human`, at most once an hour.
+    /// - `pause`: pause the run (`awaiting_human` -> `paused`).
+    /// - `cancel`: cancel the run (`awaiting_human` -> `cancelled`),
+    ///   which cancels the task with it.
+    /// A standalone human task (no workflow run) can only remind or
+    /// escalate; `pause` on one notifies instead of pausing a run that
+    /// does not exist, and `cancel` cancels the task itself. A run that
+    /// already left `awaiting_human` is left alone. Returns one line per
+    /// action taken, for the tick log.
+    pub fn sweep_overdue_human_tasks(&self, now_ms: i64) -> Result<Vec<String>> {
+        let acted = self.tx(|c| {
+            let mut st = c.prepare(
+                "SELECT id FROM tasks WHERE owner_kind='person' AND due_at IS NOT NULL AND due_at<=?1
+                 AND status IN ('open','active')",
+            )?;
+            let ids = st
+                .query_map([now_ms], |r| r.get::<_, i64>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            drop(st);
+            let mut acted = vec![];
+            for id in ids {
+                let task = Self::task_in(c, id)?;
+                let action = task.on_overdue.as_deref().unwrap_or("remind");
+                // Reminders and escalations notify at most once an hour;
+                // pause and cancel fire once, because the run leaves
+                // awaiting_human (or the task is cancelled) afterwards.
+                if matches!(action, "remind" | "escalate")
+                    && task
+                        .overdue_notified_at
+                        .is_some_and(|at| now_ms - at < 3_600_000)
+                {
+                    continue;
+                }
+                let run = task
+                    .workflow_step_run_id
+                    .map(|step_run_id| {
+                        c.query_row(
+                            "SELECT run_id FROM workflow_step_runs WHERE id=?1",
+                            [step_run_id],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()
+                    })
+                    .transpose()?
+                    .flatten()
+                    .map(|run_id| run_in(c, &run_id))
+                    .transpose()?;
+                let run_awaiting =
+                    run.as_ref().is_some_and(|run| run.status == "awaiting_human");
+                match action {
+                    "remind" | "escalate" => {
+                        let escalated = action == "escalate";
+                        Store::post_system_channel_in(
+                            c,
+                            task.workspace_id,
+                            &format!(
+                                "{}: human task {} is overdue",
+                                if escalated { "Escalation" } else { "Reminder" },
+                                code(id)
+                            ),
+                            &format!(
+                                "{} ({}) was due {}. The run is still waiting on a person.",
+                                task.title,
+                                code(id),
+                                rfc3339(task.due_at.unwrap_or(now_ms))
+                            ),
+                            now_ms,
+                        )?;
+                        Self::audit_in(
+                            c,
+                            "system",
+                            if escalated { "task.escalated" } else { "task.overdue_reminder" },
+                            &code(id),
+                            &json!({"due_at":task.due_at,"on_overdue":action}).to_string(),
+                        )?;
+                        c.execute(
+                            "UPDATE tasks SET overdue_notified_at=?2 WHERE id=?1",
+                            params![id, now_ms],
+                        )?;
+                        acted.push(format!("{action} {} (overdue)", code(id)));
+                    }
+                    "pause" => {
+                        if let Some(run) = run.filter(|_| run_awaiting) {
+                            validate_run_transition(&run.status, "paused")?;
+                            c.execute(
+                                "UPDATE workflow_runs SET status='paused',updated_at=?2 WHERE id=?1",
+                                params![run.id, now_ms],
+                            )?;
+                            Self::audit_in(
+                                c,
+                                "system",
+                                "workflow.pause",
+                                &run.id,
+                                &json!({"from":"awaiting_human","reason":"human task overdue","task_id":id}).to_string(),
+                            )?;
+                            acted.push(format!("pause {} (human task {} overdue)", run.id, code(id)));
+                        } else {
+                            Store::post_system_channel_in(
+                                c,
+                                task.workspace_id,
+                                &format!("Human task {} is overdue (nothing to pause)", code(id)),
+                                &format!(
+                                    "{} ({}) was due {}. It has no run in awaiting_human to pause.",
+                                    task.title,
+                                    code(id),
+                                    rfc3339(task.due_at.unwrap_or(now_ms))
+                                ),
+                                now_ms,
+                            )?;
+                            c.execute(
+                                "UPDATE tasks SET overdue_notified_at=?2 WHERE id=?1",
+                                params![id, now_ms],
+                            )?;
+                            acted.push(format!("remind {} (overdue, no run to pause)", code(id)));
+                        }
+                    }
+                    "cancel" => {
+                        if let Some(run) = run.filter(|_| run_awaiting) {
+                            validate_run_transition(&run.status, "cancelled")?;
+                            let rows = current_steps(c, &run.id)?;
+                            Self::cancel_run_in(
+                                c,
+                                &run,
+                                rows.values().cloned().collect(),
+                                now_ms,
+                                Some(&format!("Human task {} overdue", code(id))),
+                            )?;
+                            acted.push(format!("cancel {} (human task {} overdue)", run.id, code(id)));
+                        } else {
+                            Self::cancel_task_tree_in(c, id, now_ms)?;
+                            acted.push(format!("cancel {} (overdue, standalone)", code(id)));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(acted)
+        })?;
+        if !acted.is_empty() {
+            self.notify();
+        }
+        Ok(acted)
+    }
+
     pub fn workflow_run(&self, id: &str) -> Result<Value> {
         let c = self.db();
         let run = run_in(&c, id)?;
@@ -3700,18 +4755,30 @@ impl Store {
             let mut definitions = BTreeMap::new();
             definition_steps(&run.definition.steps, &mut definitions);
             for row in rows.values().filter(|row| row.status == "gate") {
-                let StepKind::Gate {
-                    prompt,
-                    routes,
-                    default_route,
-                    ..
-                } = &definitions[row.step_key.as_str()].kind
-                else {
-                    continue;
+                let step = &definitions[row.step_key.as_str()];
+                // Slice 3.7: a gate is a Gate step, or a Task step
+                // carrying a gate_policy (the gate on its own output).
+                // A task gate's prompt is its done_when: the operator
+                // reviews the output against the condition that
+                // declares it done.
+                let (prompt, routes, default_route) = match &step.kind {
+                    StepKind::Gate {
+                        prompt,
+                        routes,
+                        default_route,
+                        ..
+                    } => (prompt.clone(), routes.clone(), default_route.clone()),
+                    StepKind::Task { title, done_when, .. } => (
+                        format!("Review the output of {title} — done when: {done_when}"),
+                        BTreeMap::new(),
+                        Vec::new(),
+                    ),
+                    _ => continue,
                 };
-                let send_back_targets = definitions[row.step_key.as_str()]
-                    .kind
-                    .gate_route_back_to()
+                let policy = step.kind.effective_gate_policy();
+                let send_back_targets = policy
+                    .as_ref()
+                    .and_then(|policy| policy.route_back_to.as_deref())
                     .unwrap_or_default();
                 let ancestors = ancestor_keys(&definitions, &row.step_key);
                 let upstream = outputs(&rows)
@@ -3726,8 +4793,10 @@ impl Store {
                 let mut card = json!({"kind":"workflow_gate","run_id":run.id,"workflow_id":run.workflow_id,
                     "workspace_id":run.workspace_id,"step_key":row.step_key,"attempt":row.attempt,
                     "step":row.step_key, "workflow":c.query_row("SELECT name FROM workflows WHERE id=?1", [&run.workflow_id], |r| r.get::<_, String>(0))?,
-                    "decision_id":row.decision_id,"prompt":render_step_template(prompt, &run.inputs, &upstream),
-                    "send_back_targets":send_back_targets,"upstream":summaries,"note":row.note});
+                    "decision_id":row.decision_id,"prompt":render_step_template(&prompt, &run.inputs, &upstream),
+                    "send_back_targets":send_back_targets,"upstream":summaries,"note":row.note,
+                    "artifact_id":row.artifact_id,"artifact_version":row.artifact_version,
+                    "gate_policy":policy});
                 if !routes.is_empty() {
                     card["routes"] = json!(routes);
                 }
@@ -7510,5 +8579,414 @@ mod tests {
         assert_eq!(step(&s, &run.id, "act")["status"], "running");
         settle(&s, &run.id, "act", "Acted");
         assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "completed");
+    }
+
+    // Slice 3.7: gates pin artifact versions and record approvals.
+    fn pinned_gate_def() -> Value {
+        v2def(json!([
+            task("spec", &[]),
+            {"key":"g","kind":"gate","prompt":"Review","depends_on":["spec"],
+             "artifact_input":"steps.spec",
+             "gate_policy":{"evaluator":"operator","route_back_to":["spec"]}},
+            task("ship", &["g"])
+        ]))
+    }
+
+    fn sha(value: &str) -> String {
+        format!("{:x}", Sha256::digest(value.as_bytes()))
+    }
+
+    #[test]
+    fn gate_pins_the_exact_artifact_version_and_records_the_approval() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let def = create_def(&s, pinned_gate_def());
+        let run = start_def(&s, dir.path(), &def, json!({}), "req-1");
+        settle(&s, &run.id, "spec", "Ready");
+        let gate = step(&s, &run.id, "g");
+        assert_eq!(gate["status"], "gate");
+        assert_eq!(gate["artifact_id"], "step:spec");
+        assert_eq!(gate["artifact_version"], sha("Ready"));
+        // The operator card shows the pin and the policy.
+        let cards = s.workflow_gate_cards().unwrap();
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0]["artifact_id"], "step:spec");
+        assert_eq!(cards[0]["artifact_version"], sha("Ready"));
+        assert_eq!(cards[0]["gate_policy"]["evaluator"], "operator");
+        approve(&s, &run.id, "g");
+        let approvals = s.gate_approvals(&run.id).unwrap();
+        assert_eq!(approvals.len(), 1);
+        assert_eq!(approvals[0].decision, "approve");
+        assert_eq!(approvals[0].artifact_id.as_deref(), Some("step:spec"));
+        assert_eq!(
+            approvals[0].artifact_version.as_deref(),
+            Some(sha("Ready").as_str())
+        );
+        assert_eq!(step(&s, &run.id, "g")["status"], "done");
+    }
+
+    #[test]
+    fn approval_of_an_edited_version_is_rejected_and_the_gate_repins() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let def = create_def(&s, pinned_gate_def());
+        let run = start_def(&s, dir.path(), &def, json!({}), "req-1");
+        settle(&s, &run.id, "spec", "Ready");
+        let decision = step(&s, &run.id, "g")["decision_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        // The artifact changes under the gate: the spec output is edited.
+        let task_id = step(&s, &run.id, "spec")["task_id"].as_i64().unwrap();
+        s.db()
+            .execute(
+                "UPDATE tasks SET result=?1 WHERE id=?2",
+                params!["Ready v2", task_id],
+            )
+            .unwrap();
+        let err = s
+            .decide_workflow_gate(
+                &run.id,
+                "g",
+                &decision,
+                GateAction::Approve { route: None, note: None },
+                40,
+            )
+            .unwrap_err();
+        assert_eq!((err.status, err.code.as_str()), (409, "GATE_ARTIFACT_CHANGED"));
+        // The re-pin persisted: a fresh decision_id and the new version.
+        let gate = step(&s, &run.id, "g");
+        assert_eq!(gate["status"], "gate");
+        assert_ne!(gate["decision_id"].as_str().unwrap(), decision);
+        assert_eq!(gate["artifact_version"], sha("Ready v2"));
+        // Approving the new version succeeds and records one approval.
+        let fresh = gate["decision_id"].as_str().unwrap().to_owned();
+        s.decide_workflow_gate(
+            &run.id,
+            "g",
+            &fresh,
+            GateAction::Approve { route: None, note: None },
+            50,
+        )
+        .unwrap();
+        assert_eq!(step(&s, &run.id, "g")["status"], "done");
+        assert_eq!(s.gate_approvals(&run.id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn task_gate_send_back_outside_route_back_to_is_rejected() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let def = create_def(
+            &s,
+            v2def(json!([
+                task("spec", &[]),
+                {"key":"review","kind":"task","role":"writer","title":"Review","brief":"Review it",
+                 "done_when":"Reviewed","depends_on":["spec"],
+                 "gate_policy":{"evaluator":"operator","route_back_to":["spec"]}},
+                task("ship", &["review"])
+            ])),
+        );
+        let run = start_def(&s, dir.path(), &def, json!({}), "req-1");
+        settle(&s, &run.id, "spec", "Ready");
+        settle(&s, &run.id, "review", "Looks good");
+        // The review task's own gate is open, pinned to its output.
+        let gate = step(&s, &run.id, "review");
+        assert_eq!(gate["status"], "gate");
+        assert_eq!(
+            gate["artifact_id"],
+            format!("task:{}", gate["task_id"].as_i64().unwrap())
+        );
+        assert_eq!(gate["artifact_version"], sha("Looks good"));
+        let decision = gate["decision_id"].as_str().unwrap().to_owned();
+        // "ship" is downstream, not a declared send-back target.
+        let err = s
+            .decide_workflow_gate(
+                &run.id,
+                "review",
+                &decision,
+                GateAction::SendBack {
+                    target_step: "ship".into(),
+                    note: None,
+                    override_attempt_limit: false,
+                },
+                40,
+            )
+            .unwrap_err();
+        assert_eq!(err.status, 400);
+        // Sending back to "spec" is accepted and reworks it.
+        s.decide_workflow_gate(
+            &run.id,
+            "review",
+            &decision,
+            GateAction::SendBack {
+                target_step: "spec".into(),
+                note: None,
+                override_attempt_limit: false,
+            },
+            40,
+        )
+        .unwrap();
+        assert_eq!(step(&s, &run.id, "spec")["generation"], 2);
+    }
+
+    #[test]
+    fn producing_agent_cannot_be_the_evaluator() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        // The reviewer role resolves to the same agent that produced
+        // the output (writer): the step blocks instead of running.
+        // The two role strings differ ("Writer" vs "writer"), so the
+        // definition-time check passes and the binding-time check —
+        // roles that resolve to the same agent — is what catches it.
+        let def = create_def(
+            &s,
+            v2def(json!([
+                {"key":"spec","kind":"task","role":"writer","title":"Spec","brief":"Write it",
+                 "done_when":"Written","depends_on":[],
+                 "gate_policy":{"evaluator":{"role":"Writer"},"route_back_to":[]}},
+                task("ship", &["spec"])
+            ])),
+        );
+        let run = start_def(&s, dir.path(), &def, json!({}), "req-1");
+        assert_eq!(run.status, "blocked");
+        assert_eq!(step(&s, &run.id, "spec")["status"], "blocked");
+        let blocker = s.workflow_run(&run.id).unwrap()["error"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(blocker.contains("evaluator"), "{blocker}");
+    }
+
+    #[test]
+    fn assistant_gate_decision_is_rejected_for_every_evaluator() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        // One run per evaluator mode: operator, runtime, reviewer.
+        // The runtime gate auto-decides at entry, so its Assistant
+        // rejection is exercised through the actor check itself: the
+        // gate never opens, and an explicit Assistant decision on the
+        // operator/reviewed gates is rejected before any state check.
+        for (key, policy) in [
+            (
+                "op",
+                json!({"evaluator":"operator","route_back_to":["spec"]}),
+            ),
+            (
+                "rev",
+                json!({"evaluator":{"role":"reviewer"},"route_back_to":["spec"]}),
+            ),
+        ] {
+            let def = create_def(
+                &s,
+                v2def(json!([
+                    task("spec", &[]),
+                    {"key":key,"kind":"gate","prompt":"Review","depends_on":["spec"],
+                     "gate_policy":policy},
+                    task("ship", &[key])
+                ])),
+            );
+            let run = start_def(&s, dir.path(), &def, json!({}), "req-1");
+            settle(&s, &run.id, "spec", "Ready");
+            assert_eq!(step(&s, &run.id, key)["status"], "gate");
+            let decision = step(&s, &run.id, key)["decision_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            for action in [
+                GateAction::Approve { route: None, note: None },
+                GateAction::SendBack {
+                    target_step: "spec".into(),
+                    note: None,
+                    override_attempt_limit: false,
+                },
+                GateAction::Stop { note: None },
+            ] {
+                let err = s
+                    .decide_workflow_gate_as(
+                        &run.id,
+                        key,
+                        &decision,
+                        action,
+                        GateActor::Assistant,
+                        40,
+                    )
+                    .unwrap_err();
+                assert_eq!(
+                    (err.status, err.code.as_str()),
+                    (403, "GATE_ASSISTANT_FORBIDDEN"),
+                    "evaluator {key}"
+                );
+            }
+            // The gate is untouched by the rejected attempts.
+            assert_eq!(step(&s, &run.id, key)["status"], "gate");
+            assert_eq!(
+                step(&s, &run.id, key)["decision_id"].as_str().unwrap(),
+                decision
+            );
+        }
+        // The runtime actor may only decide a runtime gate: on an
+        // operator gate it is forbidden, and the Assistant actor is
+        // forbidden even on a runtime gate (the runtime gate decides
+        // itself at entry, so no Assistant decision can reach it).
+        let def = create_def(
+            &s,
+            v2def(json!([
+                task("spec", &[]),
+                {"key":"g","kind":"gate","prompt":"Review","depends_on":["spec"],
+                 "gate_policy":{"evaluator":"operator","route_back_to":["spec"]}},
+                task("ship", &["g"])
+            ])),
+        );
+        let run = start_def(&s, dir.path(), &def, json!({}), "req-1");
+        settle(&s, &run.id, "spec", "Ready");
+        let decision = step(&s, &run.id, "g")["decision_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let err = s
+            .decide_workflow_gate_as(
+                &run.id,
+                "g",
+                &decision,
+                GateAction::Approve { route: None, note: None },
+                GateActor::Runtime,
+                40,
+            )
+            .unwrap_err();
+        assert_eq!((err.status, err.code.as_str()), (403, "GATE_ACTOR_FORBIDDEN"));
+    }
+
+    // Slice 3.7: human tasks — assignment, due dates, overdue actions,
+    // and saving with output_schema validation.
+    fn human_def(on_overdue: &str, due_after_seconds: u64) -> Value {
+        v2def(json!([
+            {"key":"h","kind":"human_task","title":"Merge","brief":"Merge the PR",
+             "done_when":"Merged","depends_on":[],"due_after_seconds":due_after_seconds,
+             "on_overdue":on_overdue},
+            task("ship", &["h"])
+        ]))
+    }
+
+    fn human_run(s: &Store, dir: &std::path::Path, on_overdue: &str) -> WorkflowRunRow {
+        let def = create_def(s, human_def(on_overdue, 0));
+        let run = start_def(s, dir, &def, json!({}), "req-1");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "awaiting_human");
+        run
+    }
+
+    fn human_task_id(s: &Store, run: &str) -> i64 {
+        step(s, run, "h")["task_id"].as_i64().unwrap()
+    }
+
+    #[test]
+    fn human_task_assignment_sets_owner_due_date_and_awaiting_state() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let def = create_def(&s, human_def("remind", 3600));
+        let run = start_def(&s, dir.path(), &def, json!({}), "req-1");
+        assert_eq!(run.status, "awaiting_human");
+        let task = s.task(human_task_id(&s, &run.id)).unwrap();
+        assert_eq!(task.owner_kind, "person");
+        assert_eq!(task.due_at, Some(10 + 3_600_000));
+        assert_eq!(task.on_overdue.as_deref(), Some("remind"));
+        assert_eq!(step(&s, &run.id, "h")["status"], "awaiting_human");
+    }
+
+    #[test]
+    fn overdue_remind_and_escalate_stay_awaiting_with_an_hourly_cooldown() {
+        for (action, audit_event) in [("remind", "task.overdue_reminder"), ("escalate", "task.escalated")] {
+            let (s, dir) = test_store();
+            s.ensure_builtins("copilot", &dir.path().join("assistant"))
+                .unwrap();
+            let run = human_run(&s, dir.path(), action);
+            let task_id = human_task_id(&s, &run.id);
+            // Past due (due_at is the start time, 10).
+            let acted = s.sweep_overdue_human_tasks(20).unwrap();
+            assert_eq!(acted.len(), 1, "{action}");
+            assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "awaiting_human");
+            assert_eq!(s.task(task_id).unwrap().overdue_notified_at, Some(20));
+            let audits: i64 = s
+                .db()
+                .query_row(
+                    "SELECT COUNT(*) FROM audit WHERE action=?1",
+                    [audit_event],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(audits, 1, "{action}");
+            // Within the hour the sweep stays silent.
+            assert!(s.sweep_overdue_human_tasks(20 + 3_599_999).unwrap().is_empty());
+            assert_eq!(s.task(task_id).unwrap().overdue_notified_at, Some(20));
+            // After the hour it notifies again.
+            assert_eq!(s.sweep_overdue_human_tasks(20 + 3_600_001).unwrap().len(), 1);
+            assert_eq!(
+                s.task(task_id).unwrap().overdue_notified_at,
+                Some(20 + 3_600_001)
+            );
+        }
+    }
+
+    #[test]
+    fn overdue_pause_pauses_the_run_and_cancel_cancels_it() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let run = human_run(&s, dir.path(), "pause");
+        let task_id = human_task_id(&s, &run.id);
+        assert_eq!(s.sweep_overdue_human_tasks(20).unwrap().len(), 1);
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "paused");
+        // The person task itself is untouched by a pause.
+        assert_eq!(s.task(task_id).unwrap().status, "open");
+
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let run = human_run(&s, dir.path(), "cancel");
+        let task_id = human_task_id(&s, &run.id);
+        assert_eq!(s.sweep_overdue_human_tasks(20).unwrap().len(), 1);
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "cancelled");
+        assert_eq!(s.task(task_id).unwrap().status, "cancelled");
+    }
+
+    #[test]
+    fn human_task_save_validates_output_schema_and_advances_the_run() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let human = json!({"key":"h","kind":"human_task","title":"Merge","brief":"Merge the PR",
+             "done_when":"Merged","depends_on":[],
+             "output_schema":{"type":"object","required":["merged"],
+                "properties":{"merged":{"type":"boolean"}}}});
+        let def = create_def(
+            &s,
+            v2def(json!([human.clone(), task("ship", &["h"])])),
+        );
+        let run = start_def(&s, dir.path(), &def, json!({}), "req-1");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "awaiting_human");
+        let task_id = human_task_id(&s, &run.id);
+        // A mistyped save is rejected before anything settles.
+        let err = s
+            .complete_human_task(task_id, "not json", 20)
+            .unwrap_err();
+        assert_eq!(err.status, 400);
+        assert_eq!(s.task(task_id).unwrap().status, "open");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "awaiting_human");
+        // A conforming save settles the step and releases the next one.
+        let saved = s
+            .complete_human_task(task_id, "{\"merged\": true}", 20)
+            .unwrap();
+        assert_eq!(saved.status, "done");
+        assert_eq!(saved.result.as_deref(), Some("{\"merged\": true}"));
+        assert_eq!(step(&s, &run.id, "h")["status"], "done");
+        assert_eq!(step(&s, &run.id, "ship")["status"], "running");
+        // A saved task cannot be saved again.
+        assert!(s.complete_human_task(task_id, "{\"merged\": true}", 30).is_err());
     }
 }

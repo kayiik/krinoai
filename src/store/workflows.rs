@@ -35,7 +35,7 @@ pub struct WorkflowRow {
     pub updated_at: i64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct WorkflowDef {
     pub steps: Vec<WorkflowStep>,
@@ -202,7 +202,7 @@ pub enum WaitTimeout {
     Cancel,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct WorkflowStep {
     pub key: String,
     #[serde(flatten)]
@@ -243,10 +243,12 @@ impl WorkflowStep {
     }
 }
 
-/// When a gate is required (ontology p.18). Only `always` is enforced in
-/// slice 3.4: a gate step always waits for a decision, and a task step's
-/// gate always applies. `conditional`, `rule` and `trust` are accepted
-/// nowhere yet — validation rejects them until slice 3.7 evaluates them.
+/// When a gate is required (ontology p.18). Slice 3.7 enforces
+/// `always` and `conditional` (a deterministic expression over typed
+/// artifact fields, evaluated by the runtime at gate entry) and records
+/// `rule` and `trust` as operator-set relaxation rules on the run —
+/// their evaluation is a follow-up, so until then a rule/trust gate
+/// behaves as `always` (it still requires a decision).
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum GateWhen {
@@ -255,6 +257,58 @@ pub enum GateWhen {
     Conditional,
     Rule,
     Trust,
+}
+
+/// One gate-condition term (slice 3.7): a deterministic comparison over
+/// one field of the gated value space. `field` is `inputs.<path>` (a
+/// dotted path into the run inputs) or `steps.<key>[.<path>]` (a settled
+/// upstream step's output, or a dotted path into it when it is a JSON
+/// object). Exactly one operator must be present. `contains` is a
+/// substring match on a string value, or membership on an array value;
+/// `greater_than` / `less_than` are numeric comparisons. A term naming
+/// a missing field, or a path into a value that has none, does not hold
+/// — the runtime never guesses.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct GateConditionTerm {
+    pub field: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub equals: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_equals: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contains: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub greater_than: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub less_than: Option<f64>,
+}
+
+/// A gate condition (slice 3.7): every `all` term must hold and at
+/// least one `any` term must hold (an empty list is vacuous). There is
+/// no expression language to mis-parse: the runtime evaluates these
+/// structurally, so a condition can never mean something the author did
+/// not write.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct GateCondition {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub all: Vec<GateConditionTerm>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub any: Vec<GateConditionTerm>,
+}
+
+/// What happens when a human task passes its due date (ontology p.25):
+/// `remind` / `escalate` notify the operator and stay in
+/// `awaiting_human`; `pause` pauses the run; `cancel` cancels it.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HumanTaskOverdue {
+    #[default]
+    Remind,
+    Escalate,
+    Pause,
+    Cancel,
 }
 
 /// Who evaluates a gate: the runtime (a deterministic expression), the
@@ -298,8 +352,12 @@ impl GateEvaluator {
 /// who evaluates it, and which steps a request-changes decision may route
 /// back to. `route_back_to` is `None` when the policy does not restate
 /// the targets — for a gate step the deprecated `send_back_targets`
-/// field then still supplies them.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+/// field then still supplies them. `condition` is the deterministic
+/// expression a `conditional` gate (or a `runtime` evaluator) is
+/// evaluated against. `rule` is the operator-set relaxation rule a
+/// `rule` / `trust` gate records on the run; it is not evaluated until
+/// a follow-up slice.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct GatePolicy {
     #[serde(default)]
@@ -307,6 +365,10 @@ pub struct GatePolicy {
     pub evaluator: GateEvaluator,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_back_to: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<GateCondition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<Value>,
 }
 
 /// Separation-of-duties constraints on a task step (ontology p.16).
@@ -322,7 +384,7 @@ pub struct TaskConstraints {
     pub not_same_agent_as: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum StepKind {
     Script {
@@ -392,6 +454,24 @@ pub enum StepKind {
         routes: BTreeMap<String, Vec<String>>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         default_route: Vec<String>,
+    },
+    /// Slice 3.7, version 2 only: work owned by a person (ontology
+    /// p.23) — W03's "a person merges", W19's coordinator contacting
+    /// people. A Human Task is a Task whose owner is a person: it has
+    /// an input, a saved output and a done condition like any task, and
+    /// it may have a gate before it, but it is scheduled, notified and
+    /// waited on as work, not as a decision. The run waits in
+    /// `awaiting_human` while it is assigned; `due_after_seconds`
+    /// sets its due date relative to assignment, and `on_overdue`
+    /// (default `remind`) decides what the overdue sweep does.
+    HumanTask {
+        title: String,
+        brief: String,
+        done_when: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        due_after_seconds: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on_overdue: Option<HumanTaskOverdue>,
     },
     Parallel {
         steps: Vec<WorkflowStep>,
@@ -533,6 +613,39 @@ impl StepKind {
                     .and_then(|policy| policy.route_back_to.as_deref())
                     .unwrap_or(send_back_targets),
             ),
+            _ => None,
+        }
+    }
+
+    /// Slice 3.7: the effective gate policy of a step that carries one.
+    /// A Gate step without a policy gets the v1 default (always,
+    /// operator, its `send_back_targets`); a Gate step with a policy
+    /// keeps it, falling back to `send_back_targets` when the policy
+    /// does not restate the targets; a Task step contributes its own
+    /// policy. Every other kind has no gate policy.
+    pub fn effective_gate_policy(&self) -> Option<GatePolicy> {
+        match self {
+            StepKind::Gate {
+                gate_policy,
+                send_back_targets,
+                ..
+            } => Some(match gate_policy {
+                Some(policy) => {
+                    let mut policy = policy.clone();
+                    if policy.route_back_to.is_none() {
+                        policy.route_back_to = Some(send_back_targets.clone());
+                    }
+                    policy
+                }
+                None => GatePolicy {
+                    when: GateWhen::Always,
+                    evaluator: GateEvaluator::Builtin(BuiltinEvaluator::Operator),
+                    route_back_to: Some(send_back_targets.clone()),
+                    condition: None,
+                    rule: None,
+                },
+            }),
+            StepKind::Task { gate_policy, .. } => gate_policy.clone(),
             _ => None,
         }
     }
@@ -1024,17 +1137,59 @@ fn validate_against_schema_at(value: &Value, schema: &Value, path: &str) -> Resu
 /// p.23). A standalone gate step has no producing role of its own, so
 /// that check does not apply there; the producer separation for a gate
 /// waits on `artifact_input` naming a step (slice 3.9).
+/// Slice 3.7: `when` is `always`, `conditional` (requires a
+/// `condition`), `rule` or `trust` (require a `rule` object describing
+/// the operator-set relaxation; the rule is recorded on the run, not
+/// evaluated yet). A `runtime` evaluator decides deterministically, so
+/// it requires a `condition` to evaluate. A `condition` is allowed only
+/// where it is evaluated: `when: conditional`, or a `runtime` evaluator.
 fn check_gate_policy(policy: &GatePolicy, producing_role: Option<&str>) -> Result<()> {
-    if policy.when != GateWhen::Always {
-        let name = match policy.when {
-            GateWhen::Always => "always",
-            GateWhen::Conditional => "conditional",
-            GateWhen::Rule => "rule",
-            GateWhen::Trust => "trust",
-        };
-        return Err(bad(format!(
-            "Gate policy \"when\" is \"{name}\", which is not implemented until slice 3.7; only \"always\" is enforced"
-        )));
+    match policy.when {
+        GateWhen::Always => {}
+        GateWhen::Conditional => {
+            if policy.condition.is_none() {
+                return Err(bad(
+                    "gate_policy.when is \"conditional\" but no gate_policy.condition is given",
+                ));
+            }
+        }
+        GateWhen::Rule | GateWhen::Trust => {
+            let name = match policy.when {
+                GateWhen::Rule => "rule",
+                _ => "trust",
+            };
+            match &policy.rule {
+                Some(Value::Object(rule))
+                    if rule.get("kind").and_then(Value::as_str).is_some_and(|k| !k.trim().is_empty()) => {}
+                _ => {
+                    return Err(bad(format!(
+                        "gate_policy.when is \"{name}\" but no gate_policy.rule object with a nonempty kind is given; the rule is recorded on the run and evaluated in a follow-up"
+                    )));
+                }
+            }
+            if policy.condition.is_some() {
+                return Err(bad(
+                    "gate_policy.condition does not apply to a rule/trust gate; the rule carries the relaxation",
+                ));
+            }
+        }
+    }
+    if let Some(condition) = &policy.condition {
+        if policy.when != GateWhen::Conditional
+            && !matches!(policy.evaluator, GateEvaluator::Builtin(BuiltinEvaluator::Runtime))
+        {
+            return Err(bad(
+                "gate_policy.condition applies only to a conditional gate or a runtime evaluator",
+            ));
+        }
+        check_gate_condition(condition)?;
+    }
+    if matches!(policy.evaluator, GateEvaluator::Builtin(BuiltinEvaluator::Runtime))
+        && policy.condition.is_none()
+    {
+        return Err(bad(
+            "gate_policy.evaluator is \"runtime\" but no gate_policy.condition is given for the runtime to evaluate",
+        ));
     }
     if let GateEvaluator::ReviewerRole { role } = &policy.evaluator {
         nonempty(role, "gate_policy.evaluator.role")?;
@@ -1052,6 +1207,80 @@ fn check_gate_policy(policy: &GatePolicy, producing_role: Option<&str>) -> Resul
         }
     }
     Ok(())
+}
+
+/// Validate one gate condition: at least one term, every term with a
+/// well-formed field and exactly one operator.
+fn check_gate_condition(condition: &GateCondition) -> Result<()> {
+    if condition.all.is_empty() && condition.any.is_empty() {
+        return Err(bad("gate_policy.condition needs at least one term"));
+    }
+    for term in condition.all.iter().chain(condition.any.iter()) {
+        let field = term.field.trim();
+        if field.is_empty() || field.chars().any(char::is_control) {
+            return Err(bad("gate_policy.condition field must be a nonempty dot path"));
+        }
+        if !(field.starts_with("inputs.") || field.starts_with("steps.")) {
+            return Err(bad(
+                "gate_policy.condition field must start with \"inputs.\" or \"steps.\"",
+            ));
+        }
+        if field.split('.').any(|segment| segment.trim().is_empty()) {
+            return Err(bad(
+                "gate_policy.condition field must be nonempty dot-separated segments",
+            ));
+        }
+        let operators = [
+            term.equals.is_some(),
+            term.not_equals.is_some(),
+            term.contains.is_some(),
+            term.greater_than.is_some(),
+            term.less_than.is_some(),
+        ];
+        if operators.iter().filter(|present| **present).count() != 1 {
+            return Err(bad(
+                "A gate condition term needs exactly one of equals, not_equals, contains, greater_than or less_than",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate every gate condition's `steps.<key>` reference against the
+/// flattened definition: a condition may only read a step that exists.
+/// `inputs.<path>` references cannot be checked statically (run inputs
+/// arrive at run start); a missing input field simply does not hold.
+fn check_gate_conditions(steps: &[WorkflowStep], definitions: &BTreeMap<&str, &WorkflowStep>) -> Result<()> {
+    fn walk(steps: &[WorkflowStep], definitions: &BTreeMap<&str, &WorkflowStep>) -> Result<()> {
+        for step in steps {
+            let policy = match &step.kind {
+                StepKind::Gate { gate_policy, .. } | StepKind::Task { gate_policy, .. } => gate_policy,
+                _ => &None,
+            };
+            if let Some(policy) = policy {
+                if let Some(condition) = &policy.condition {
+                    for term in condition.all.iter().chain(condition.any.iter()) {
+                        if let Some(rest) = term.field.strip_prefix("steps.") {
+                            let key = rest.split('.').next().unwrap_or("");
+                            if !definitions.contains_key(key) {
+                                return Err(bad(format!(
+                                    "gate_policy.condition field \"{}\" names step {key}, which is not in this workflow",
+                                    term.field
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+            match &step.kind {
+                StepKind::Parallel { steps } => walk(steps, definitions)?,
+                StepKind::Loop { body_steps, .. } => walk(body_steps, definitions)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+    walk(steps, definitions)
 }
 
 /// Validate one split branch definition: the role name, the optional
@@ -1157,6 +1386,11 @@ fn normalize_steps(
                     "Loop, split, join and wait steps require workflow version 2",
                 ));
             }
+            if matches!(step.kind, StepKind::HumanTask { .. }) {
+                return Err(bad(
+                    "Step kind \"human_task\" requires workflow version 2",
+                ));
+            }
             if step.input_schema.is_some() || step.output_schema.is_some() {
                 return Err(bad(
                     "Step input_schema/output_schema require workflow version 2",
@@ -1186,7 +1420,8 @@ fn normalize_steps(
             // by re-evaluating, a wait by re-subscribing — so the limit
             // stays with the executing steps, as with gates and joins.
             if matches!(step.kind, StepKind::Gate { .. } | StepKind::Parallel { .. }
-                | StepKind::Loop { .. } | StepKind::Split { .. } | StepKind::Join { .. } | StepKind::Wait { .. }) {
+                | StepKind::Loop { .. } | StepKind::Split { .. } | StepKind::Join { .. } | StepKind::Wait { .. }
+                | StepKind::HumanTask { .. }) {
                 return Err(bad("retry_limit applies only to task, mission and script steps"));
             }
         }
@@ -1332,6 +1567,32 @@ fn normalize_steps(
                     *artifact_input = Some(input.trim().to_owned());
                 }
             }
+            StepKind::HumanTask {
+                title,
+                brief,
+                done_when,
+                due_after_seconds,
+                on_overdue,
+            } => {
+                nonempty(title, "title")?;
+                nonempty(brief, "brief")?;
+                nonempty(done_when, "done_when")?;
+                *title = title.trim().to_owned();
+                *done_when = done_when.trim().to_owned();
+                // A due date is relative to assignment, so it is bounded
+                // to a year; an absolute date belongs in the task, not
+                // the reusable definition.
+                if let Some(seconds) = due_after_seconds {
+                    if !matches!(seconds, 0..=31_536_000) {
+                        return Err(bad(
+                            "due_after_seconds must be 0..=31536000 (one year)",
+                        ));
+                    }
+                }
+                if on_overdue.is_none() {
+                    *on_overdue = Some(HumanTaskOverdue::Remind);
+                }
+            }
             StepKind::Loop {
                 body_steps,
                 until,
@@ -1366,9 +1627,10 @@ fn normalize_steps(
                             | StepKind::Mission { .. }
                             | StepKind::Script { .. }
                             | StepKind::Gate { .. }
+                            | StepKind::HumanTask { .. }
                     ) {
                         return Err(bad(
-                            "A loop body may hold task, mission, script and gate steps only",
+                            "A loop body may hold task, mission, script, gate and human_task steps only",
                         ));
                     }
                 }
@@ -1633,6 +1895,12 @@ fn validate_references(
                 brief,
                 done_when,
                 ..
+            }
+            | StepKind::HumanTask {
+                title,
+                brief,
+                done_when,
+                ..
             } => {
                 for text in [title, brief, done_when] {
                     validate_placeholders(text, upstream)?;
@@ -1831,6 +2099,25 @@ fn check_split_join_pairing(definitions: &BTreeMap<&str, &WorkflowStep>) -> Resu
 
 /// Every step in a definition, nested parallel children and loop body
 /// steps included, by key.
+/// Slice 3.7: find one step by key anywhere in a definition, including
+/// parallel groups and loop bodies.
+pub(crate) fn find_step<'a>(steps: &'a [WorkflowStep], key: &str) -> Option<&'a WorkflowStep> {
+    for step in steps {
+        if step.key == key {
+            return Some(step);
+        }
+        let nested = match &step.kind {
+            StepKind::Parallel { steps } => find_step(steps, key),
+            StepKind::Loop { body_steps, .. } => find_step(body_steps, key),
+            _ => None,
+        };
+        if nested.is_some() {
+            return nested;
+        }
+    }
+    None
+}
+
 fn all_steps<'a>(steps: &'a [WorkflowStep], out: &mut BTreeMap<&'a str, &'a WorkflowStep>) {
     for step in steps {
         out.insert(&step.key, step);
@@ -1886,6 +2173,7 @@ pub fn validate_workflow_def(c: &Connection, def: &Value) -> Result<WorkflowDef>
     all_steps(&def.steps, &mut definitions);
     validate_references(&def.steps, &ancestors, &graph, &members, &definitions)?;
     check_split_join_pairing(&definitions)?;
+    check_gate_conditions(&def.steps, &definitions)?;
     Ok(def)
 }
 
@@ -2619,7 +2907,8 @@ mod tests {
             step["role"] = json!(role);
             assert_bad(&s, v2(json!([step])));
         }
-        // Only the always case is enforced; the other whens wait for 3.7.
+        // The other whens are enforced in 3.7: conditional needs a
+        // condition, rule/trust need a rule object with a kind.
         for when in ["conditional", "rule", "trust"] {
             let mut step = task("a", &[]);
             step["gate_policy"] = json!({"when":when,"evaluator":"operator"});
@@ -2635,10 +2924,15 @@ mod tests {
         step["gate_policy"] = json!({"evaluator":{"role":"writer"}});
         assert_bad(&s, v2(json!([step])));
         // Runtime and operator evaluators are not roles, so they never
-        // collide; a named reviewer role that differs is fine.
+        // collide; a named reviewer role that differs is fine. A runtime
+        // evaluator needs a condition to evaluate (slice 3.7).
         for evaluator in [json!("runtime"), json!("operator"), json!({"role":"reviewer"})] {
             let mut step = task("a", &[]);
-            step["gate_policy"] = json!({"evaluator":evaluator});
+            let mut policy = json!({"evaluator":evaluator});
+            if evaluator == json!("runtime") {
+                policy["condition"] = json!({"all":[{"field":"inputs.topic","equals":"x"}]});
+            }
+            step["gate_policy"] = policy;
             validate_workflow_def(&s.db(), &v2(json!([step]))).unwrap();
         }
         // A gate_policy route_back_to must name strict upstream ancestors.
@@ -2681,8 +2975,10 @@ mod tests {
         gate["gate_policy"] = json!({"evaluator":"operator","route_back_to":[]});
         assert_bad(&s, v2(json!([task("a", &[]), gate])));
         // Policy alone supplies the targets; the alias may be omitted.
+        // (A runtime evaluator needs a condition, slice 3.7.)
         let policy_only = json!({"key":"g","kind":"gate","prompt":"Review",
-            "depends_on":["a"],"gate_policy":{"evaluator":"runtime","route_back_to":["a"]}});
+            "depends_on":["a"],"gate_policy":{"evaluator":"runtime","route_back_to":["a"],
+                "condition":{"all":[{"field":"inputs.topic","equals":"x"}]}}});
         validate_workflow_def(&s.db(), &v2(json!([task("a", &[]), policy_only]))).unwrap();
         // Targets must still be strict upstream ancestors either way.
         let mut gate = plain_gate("g", &["a"], &["missing"]);
@@ -3152,5 +3448,87 @@ mod tests {
         assert_eq!(steps[1]["gate_policy"]["route_back_to"], json!(["clarify"]));
         assert!(steps[1].get("send_back_targets").is_none());
         assert_eq!(steps[6]["gate_policy"]["route_back_to"], json!(["implement", "local-test"]));
+    }
+
+    // Slice 3.7: GatePolicy `when` and conditions.
+    #[test]
+    fn conditional_gate_requires_a_condition() {
+        let (s, _d) = fixture();
+        let def = v2(json!([task("spec", &[]),
+            {"key":"g","kind":"gate","prompt":"Review","depends_on":["spec"],
+             "gate_policy":{"evaluator":"operator","when":"conditional","route_back_to":["spec"]}}]));
+        assert_bad(&s, def);
+    }
+
+    #[test]
+    fn conditional_gate_with_a_valid_condition_validates() {
+        let (s, _d) = fixture();
+        let def = v2(json!([task("spec", &[]),
+            {"key":"g","kind":"gate","prompt":"Review","depends_on":["spec"],
+             "gate_policy":{"evaluator":"operator","when":"conditional","route_back_to":["spec"],
+                "condition":{"all":[{"field":"inputs.topic","equals":"x"}]}}}]));
+        validate_workflow_def(&s.db(), &def).unwrap();
+    }
+
+    #[test]
+    fn rule_and_trust_gates_require_a_rule_with_a_kind() {
+        let (s, _d) = fixture();
+        for when in ["rule", "trust"] {
+            let def = v2(json!([task("spec", &[]),
+                {"key":"g","kind":"gate","prompt":"Review","depends_on":["spec"],
+                 "gate_policy":{"evaluator":"operator","when":when,"route_back_to":["spec"]}}]));
+            assert_bad(&s, def);
+            let def = v2(json!([task("spec", &[]),
+                {"key":"g","kind":"gate","prompt":"Review","depends_on":["spec"],
+                 "gate_policy":{"evaluator":"operator","when":when,"route_back_to":["spec"],
+                    "rule":{"kind":"relax_after_approvals","n":3}}}]));
+            validate_workflow_def(&s.db(), &def).unwrap();
+        }
+    }
+
+    #[test]
+    fn runtime_evaluator_requires_a_condition() {
+        let (s, _d) = fixture();
+        let def = v2(json!([task("spec", &[]),
+            {"key":"g","kind":"gate","prompt":"Review","depends_on":["spec"],
+             "gate_policy":{"evaluator":"runtime","route_back_to":["spec"]}}]));
+        assert_bad(&s, def);
+        let def = v2(json!([task("spec", &[]),
+            {"key":"g","kind":"gate","prompt":"Review","depends_on":["spec"],
+             "gate_policy":{"evaluator":"runtime","route_back_to":["spec"],
+                "condition":{"all":[{"field":"inputs.topic","equals":"x"}]}}}]));
+        validate_workflow_def(&s.db(), &def).unwrap();
+    }
+
+    #[test]
+    fn gate_condition_referencing_an_unknown_step_is_rejected() {
+        let (s, _d) = fixture();
+        let def = v2(json!([task("spec", &[]),
+            {"key":"g","kind":"gate","prompt":"Review","depends_on":["spec"],
+             "gate_policy":{"evaluator":"operator","when":"conditional","route_back_to":["spec"],
+                "condition":{"all":[{"field":"steps.nope.result","equals":"ok"}]}}}]));
+        assert_bad(&s, def);
+    }
+
+    #[test]
+    fn human_task_is_v2_only_and_validates_its_fields() {
+        let (s, _d) = fixture();
+        let human = json!({"key":"h","kind":"human_task","title":"Merge","brief":"Merge the PR","done_when":"Merged","depends_on":[]});
+        // v1 rejects it.
+        assert_bad(&s, json!({"steps":[human.clone()]}));
+        // v2 accepts it, with and without a due date.
+        validate_workflow_def(&s.db(), &v2(json!([human.clone()]))).unwrap();
+        let mut due = human.clone();
+        due["due_after_seconds"] = json!(3600);
+        due["on_overdue"] = json!("escalate");
+        validate_workflow_def(&s.db(), &v2(json!([due]))).unwrap();
+        // A due date over one year is rejected.
+        let mut late = human.clone();
+        late["due_after_seconds"] = json!(31_536_001);
+        assert_bad(&s, v2(json!([late])));
+        // An empty title is rejected.
+        let mut blank = human;
+        blank["title"] = json!("");
+        assert_bad(&s, v2(json!([blank])));
     }
 }

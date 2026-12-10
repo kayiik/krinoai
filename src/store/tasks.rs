@@ -116,9 +116,21 @@ pub struct TaskRow {
     pub revises_task_id: Option<i64>,
     pub refs: Vec<Value>,
     pub route: Option<String>,
+    /// Slice 3.7: who owns this task — `agent` or `person`. A person
+    /// task is a Human Task (ontology p.23): it is never dispatched to
+    /// an agent, and the run waits in `awaiting_human` while it is open.
+    pub owner_kind: String,
+    /// Slice 3.7: due date of a human task (epoch ms), if declared.
+    pub due_at: Option<i64>,
+    /// Slice 3.7: what the overdue sweep does when a human task passes
+    /// its due date — remind | escalate | pause | cancel.
+    pub on_overdue: Option<String>,
+    /// Slice 3.7: when the overdue sweep last reminded or escalated
+    /// about this task (epoch ms), so it notifies at most once an hour.
+    pub overdue_notified_at: Option<i64>,
 }
 
-const TASK_COLS: &str = "t.id,t.workspace_id,w.path,t.title,t.brief,t.priority,t.status,t.parent_id,t.auto,t.tool,t.model,t.permissions,t.owner_session,t.note,t.result,t.handoff,t.created_by,t.reviewed,t.created_at,t.updated_at,t.completed_at,t.isolation,t.agent_id,t.done_when,t.origin,(SELECT json_object('routine_id',rr.routine_id,'run_id',rr.id,'definition_revision',rr.definition_revision,'status',rr.status,'reason',rr.reason) FROM routine_runs rr WHERE rr.task_id=t.id),t.outcome,t.workflow_step_run_id,t.stance,t.extra_addons,t.inherited_fields,t.refs,t.route,t.revises_task_id";
+const TASK_COLS: &str = "t.id,t.workspace_id,w.path,t.title,t.brief,t.priority,t.status,t.parent_id,t.auto,t.tool,t.model,t.permissions,t.owner_session,t.note,t.result,t.handoff,t.created_by,t.reviewed,t.created_at,t.updated_at,t.completed_at,t.isolation,t.agent_id,t.done_when,t.origin,(SELECT json_object('routine_id',rr.routine_id,'run_id',rr.id,'definition_revision',rr.definition_revision,'status',rr.status,'reason',rr.reason) FROM routine_runs rr WHERE rr.task_id=t.id),t.outcome,t.workflow_step_run_id,t.stance,t.extra_addons,t.inherited_fields,t.refs,t.route,t.revises_task_id,t.owner_kind,t.due_at,t.on_overdue,t.overdue_notified_at";
 
 fn task_row(r: &rusqlite::Row) -> rusqlite::Result<TaskRow> {
     Ok(TaskRow {
@@ -158,6 +170,10 @@ fn task_row(r: &rusqlite::Row) -> rusqlite::Result<TaskRow> {
             rusqlite::Error::FromSqlConversionFailure(31, rusqlite::types::Type::Text, Box::new(e)))).transpose()?.unwrap_or_default(),
         route: r.get(32)?,
         revises_task_id: r.get(33)?,
+        owner_kind: r.get(34)?,
+        due_at: r.get(35)?,
+        on_overdue: r.get(36)?,
+        overdue_notified_at: r.get(37)?,
         routine: r.get::<_, Option<String>>(25)?.map(|s| serde_json::from_str(&s).map_err(|e|
             rusqlite::Error::FromSqlConversionFailure(25, rusqlite::types::Type::Text, Box::new(e)))).transpose()?,
     })
@@ -213,7 +229,10 @@ impl TaskRow {
         code(self.id)
     }
     pub fn to_json(&self, ready: bool, waiting_on: &[i64], subtasks: &[i64], owner_name: Option<&str>, agent_name: Option<&str>) -> Value {
-        json!({
+        // Slice 3.7: the human-task fields are added after the literal:
+        // one more entry in this json! trips serde_json's macro
+        // recursion limit.
+        let mut value = json!({
             "id": self.id, "code": self.code(), "title": self.title, "brief": self.brief,
             "workspace": self.workspace, "status": self.status, "ready": ready,
             "depends_on": self.depends_on, "waiting_on": waiting_on, "owner_session": self.owner_session,
@@ -231,7 +250,13 @@ impl TaskRow {
             "revises_task_id": self.revises_task_id,
             "stance": self.stance, "extra_addons":self.extra_addons,
             "refs": self.refs, "route": self.route,
-        })
+        });
+        let object = value.as_object_mut().expect("task json is an object");
+        object.insert("owner_kind".into(), json!(self.owner_kind));
+        object.insert("due_at".into(), json!(self.due_at.map(rfc3339)));
+        object.insert("on_overdue".into(), json!(self.on_overdue));
+        object.insert("overdue_notified_at".into(), json!(self.overdue_notified_at.map(rfc3339)));
+        value
     }
 }
 
@@ -301,6 +326,15 @@ pub struct NewTask {
     /// Slice 3.3: the task this new task revises (feedback-driven rework).
     /// The revised task must already exist.
     pub revises_task_id: Option<i64>,
+    /// Slice 3.7: `person` for a Human Task (ontology p.23); absent
+    /// means `agent`. A human task has no agent and is never
+    /// auto-dispatched.
+    pub owner_kind: Option<String>,
+    /// Slice 3.7: due date of a human task (epoch ms), if declared.
+    pub due_at: Option<i64>,
+    /// Slice 3.7: what the overdue sweep does for a human task —
+    /// remind | escalate | pause | cancel.
+    pub on_overdue: Option<String>,
 }
 
 pub enum ClaimOutcome {
@@ -744,14 +778,45 @@ impl Store {
                 Self::task_in(c, revises)?;
             }
             Self::validate_task_profile_in(c,agent_id.as_deref(),n.stance.as_deref(),&n.extra_addons)?;
+            // Slice 3.7: a human task is owned by a person, never an
+            // agent, and never auto-dispatched — the run waits in
+            // awaiting_human while it is open.
+            let owner_kind = match n.owner_kind.as_deref().map(str::trim) {
+                None | Some("") | Some("agent") => "agent",
+                Some("person") => "person",
+                Some(other) => {
+                    return Err(bad(format!(
+                        "owner_kind must be agent or person, not {other}"
+                    )))
+                }
+            };
+            if owner_kind == "person" {
+                if agent_id.is_some() {
+                    return Err(bad("A human task has no agent; it is owned by a person"));
+                }
+                if n.auto {
+                    return Err(bad("A human task is never auto-dispatched"));
+                }
+            }
+            if let Some(due) = n.due_at {
+                if due <= 0 {
+                    return Err(bad("due_at must be an epoch-millisecond timestamp"));
+                }
+            }
+            if let Some(action) = &n.on_overdue {
+                if !matches!(action.as_str(), "remind" | "escalate" | "pause" | "cancel") {
+                    return Err(bad("on_overdue must be remind, escalate, pause or cancel"));
+                }
+            }
             let now = now_ms();
             c.execute(
-                "INSERT INTO tasks(workspace_id,title,brief,priority,parent_id,auto,tool,model,permissions,created_by,created_at,updated_at,isolation,agent_id,done_when,origin,stance,extra_addons,inherited_fields,revises_task_id)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+                "INSERT INTO tasks(workspace_id,title,brief,priority,parent_id,auto,tool,model,permissions,created_by,created_at,updated_at,isolation,agent_id,done_when,origin,stance,extra_addons,inherited_fields,revises_task_id,owner_kind,due_at,on_overdue)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
                 params![ws, title, n.brief, n.priority, n.parent_id, n.auto as i64, n.tool, n.model, n.permissions, n.created_by, now,
                     n.isolation.as_deref().filter(|i| *i == "worktree"), agent_id,
                     n.done_when.as_deref().map(str::trim).filter(|d| !d.is_empty()).map(|d| clip(d, 2000)), n.origin,
-                    n.stance,serde_json::to_string(&n.extra_addons)?,n.inherited_fields,n.revises_task_id],
+                    n.stance,serde_json::to_string(&n.extra_addons)?,n.inherited_fields,n.revises_task_id,
+                    owner_kind, n.due_at, n.on_overdue],
             )?;
             let id = c.last_insert_rowid();
             if let Some(parent)=n.parent_id {
@@ -1356,6 +1421,69 @@ impl Store {
         }
         Self::invalidate_task_pending_in(c, &team, true)?;
         Ok(())
+    }
+
+    /// Slice 3.7: save a Human Task's output. Only a person task can be
+    /// saved this way, and only while it is open — a done or cancelled
+    /// task is closed, and a reviewed one is settled. The output is
+    /// validated against the step's `output_schema` when the task came
+    /// from a workflow, so a mistyped save is rejected before anything
+    /// settles. Saving advances the run: the tick's settle pass marks
+    /// the awaiting step done and releases its successors.
+    pub fn complete_human_task(&self, id: i64, result: &str, now_ms: i64) -> Result<TaskRow> {
+        let result = result.trim();
+        if result.is_empty() {
+            return Err(bad("result is required"));
+        }
+        let result = clip(result, 20_000);
+        self.tx(|c| {
+            let t = Self::task_in(c, id)?;
+            if t.owner_kind != "person" {
+                return Err(bad(format!(
+                    "{} is owned by an agent; only a human task can be saved this way",
+                    t.code()
+                )));
+            }
+            if t.status == "cancelled" || t.reviewed || t.status == "done" {
+                return Err(conflict("TASK_CLOSED", format!("{} is closed", t.code())));
+            }
+            if let Some(step_run_id) = t.workflow_step_run_id {
+                let (run_id, step_key) = c
+                    .query_row(
+                        "SELECT run_id,step_key FROM workflow_step_runs WHERE id=?1",
+                        [step_run_id],
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                    )
+                    .optional()?
+                    .ok_or_else(|| not_found("The human task's workflow step is gone"))?;
+                let run = super::workflow_runs::run_in(c, &run_id)?;
+                if let Some(step) = super::workflows::find_step(&run.definition.steps, &step_key) {
+                    if let Some(schema) = &step.output_schema {
+                        let output: Value = serde_json::from_str(&result)
+                            .unwrap_or_else(|_| Value::String(result.to_owned()));
+                        if let Err(error) = super::workflows::validate_against_schema(&output, schema) {
+                            return Err(bad(format!(
+                                "Human task output does not satisfy its output_schema: {error}"
+                            )));
+                        }
+                    }
+                }
+            }
+            c.execute(
+                "UPDATE tasks SET status='done', result=?2, completed_at=?3, updated_at=?3 WHERE id=?1",
+                params![id, result, now_ms],
+            )?;
+            Self::audit_in(c, "operator", "task.human_saved", &code(id), &result)?;
+            Self::invalidate_task_pending_in(c, &[id], false)?;
+            Ok(())
+        })?;
+        // The run advances on the next pass: the tick settles the
+        // awaiting step from the saved task and releases successors.
+        // Advancing here (rather than waiting for the tick) keeps the
+        // save synchronous for the operator.
+        let _ = self.advance_workflow_runs(now_ms);
+        self.notify();
+        self.task(id)
     }
 
     /// Accept earlier results and queue the follow-up in the same transition.

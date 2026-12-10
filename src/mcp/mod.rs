@@ -425,6 +425,11 @@ fn dispatch(app: &Shared, me: &SessionRow, name: &str, args: &Value, native_run:
                     done_when: str_arg(it, "done_when").map(str::to_owned),
                     origin: Some("agent".into()),
                     revises_task_id: None,
+                    // Slice 3.7: a delegated task is owned by an agent,
+                    // with no human-task due date.
+                    owner_kind: Some("agent".into()),
+                    due_at: None,
+                    on_overdue: None,
                 });
             }
             let made = store.create_tasks(batch)?;

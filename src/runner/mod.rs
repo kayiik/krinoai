@@ -759,9 +759,10 @@ impl Runner {
             // The run state machine (ontology p.25) is advanced here, but
             // only for live runs: advance_workflow_runs_with_occupancy
             // picks up pending/running/gate/blocked runs, plus waiting
-            // runs (their waits wake on an event or time out here) and
-            // compensating runs, which the tick finalises to failed
-            // (compensated) or failed (compensation impossible,
+            // runs (their waits wake on an event or time out here),
+            // awaiting_human runs (a saved human task settles its step
+            // here) and compensating runs, which the tick finalises to
+            // failed (compensated) or failed (compensation impossible,
             // escalated). Paused and failed runs move only on an operator
             // resume, and script dispatch below only claims scripts of
             // running/gate runs, so pausing a run stops new work from
@@ -769,6 +770,11 @@ impl Runner {
             // (pre-emption at a safe point is a later slice). See
             // validate_run_transition in store/workflow_runs.rs.
             self.store.advance_workflow_runs_with_occupancy(now_ms(), |id| procs.contains_key(id))?;
+            // Slice 3.7: overdue human tasks — remind/escalate stay in
+            // awaiting_human, pause pauses the run, cancel cancels it.
+            if let Err(error) = self.store.sweep_overdue_human_tasks(now_ms()) {
+                eprintln!("krino: overdue human task sweep failed: {}", error.message);
+            }
         }
         self.store.materialize_routines(now_ms(), &crate::clock::local::OsLocalZone)?;
         self.dispatch_scripts(max)?;

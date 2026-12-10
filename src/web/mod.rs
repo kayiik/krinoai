@@ -248,9 +248,11 @@ fn router_with_ui_source(app: Shared, source: UiSource) -> Router {
         .route("/api/tasks", post(create_task))
         .route("/api/tasks/{id}", get(get_task).post(edit_task))
         .route("/api/tasks/{id}/action", post(task_action))
+        .route("/api/tasks/{id}/complete-human", post(complete_human_task))
         .route("/api/missions", post(create_task))
         .route("/api/missions/{id}", get(get_task).post(edit_task))
         .route("/api/missions/{id}/action", post(task_action))
+        .route("/api/missions/{id}/complete-human", post(complete_human_task))
         .route("/api/agents", get(list_agents).post(create_agent))
         .route("/api/agents/{id}", get(get_agent).post(update_agent))
         .route("/api/agents/{id}/action", post(agent_action))
@@ -1004,6 +1006,11 @@ async fn create_task(State(app): State<Shared>, h: HeaderMap, Json(b): Json<Valu
             extra_addons: b.get("extra_addons").cloned().map(serde_json::from_value).transpose()?.unwrap_or_default(),
             inherited_fields: 0,
             revises_task_id: None,
+            // Slice 3.7: a task created here is owned by an agent, with
+            // no human-task due date.
+            owner_kind: Some("agent".into()),
+            due_at: None,
+            on_overdue: None,
         };
         let id = a.store.tx(|c| {
             let id = Store::create_tasks_in(c, &[task])?[0];
@@ -1079,6 +1086,22 @@ async fn task_action(State(app): State<Shared>, h: HeaderMap, Path(id): Path<i64
         let mut response = json!({"task": a.store.task_json(&a.store.task(id)?)?});
         if let Some(target) = follow_up {response["follow_up"] = json!(target);}
         Ok(Json(response))
+    })
+    .await
+}
+
+/// Slice 3.7: save a Human Task's output. Operator-only: a person
+/// task is saved by the operator (or by the person, through the
+/// operator's UI), never by the Assistant — the store enforces that
+/// the task is a person task, open, and its output satisfies the
+/// step's `output_schema`.
+async fn complete_human_task(State(app): State<Shared>, h: HeaderMap, Path(id): Path<i64>, Json(b): Json<Value>) -> ApiResult {
+    operator(&app, &h)?;
+    let a = app.clone();
+    blocking(move || {
+        let result = req_str(&b, "result")?.to_owned();
+        let task = a.store.complete_human_task(id, &result, now_ms())?;
+        Ok(Json(json!({"task": a.store.task_json(&task)?})))
     })
     .await
 }
@@ -1838,6 +1861,14 @@ pub fn operator_call_for_run(app: &Shared, method: &str, path: &str, body: Optio
     }
     if method != "GET" && (decoded == "/api/approvals" || decoded.starts_with("/api/approvals/")) {
         return Err(bad("Only the operator can decide approvals"));
+    }
+    // Slice 3.7: gate decisions are operator-only (ontology p.17/23).
+    // The Assistant cannot decide a gate even with a mutation
+    // approval, so the call is rejected before it is described to the
+    // operator — the operator is never asked to approve an Assistant
+    // gate decision.
+    if method != "GET" && decoded.starts_with("/api/workflow-runs/") && decoded.contains("/gates/") {
+        return Err(bad("Only the operator can decide gates"));
     }
     // The assistant doesn't change itself: its own profile, add-ons and conversation are the operator's.
     if method != "GET" {
@@ -3013,12 +3044,18 @@ mod admission_tests {
             let gate = format!("/api/workflow-runs/{}/gates/review",run.id);
             let mission = format!("/api/missions/{}/action",task.id);
             let mut targets = std::collections::BTreeSet::new();
-            for (path,action) in [(&gate,"approve"),(&gate,"stop"),(&gate,"send_back"),(&mission,"cancel"),(&mission,"reopen")] {
-                let mut body = json!({"action":action,"note":"PRIVATE_NOTE_SENTINEL","text":"PRIVATE_TEXT_SENTINEL"});
-                if path==&gate {
-                    body = json!({"action":action,"note":"PRIVATE_NOTE_SENTINEL","decision_id":new_uuid()});
-                    if action=="send_back" {body["target_step"]=json!("source");}
-                }
+            // Slice 3.7: a gate decision is never a consent card — the
+            // Assistant cannot decide gates at all, so the call is
+            // refused before any card is created.
+            for (path,action) in [(&gate,"approve"),(&gate,"stop"),(&gate,"send_back")] {
+                let mut body = json!({"action":action,"note":"PRIVATE_NOTE_SENTINEL","decision_id":new_uuid()});
+                if action=="send_back" {body["target_step"]=json!("source");}
+                let refused = operator_call(&app,"POST",path,Some(&body)).unwrap_err();
+                assert_eq!((refused.status, refused.code.as_str()), (400, "BAD_REQUEST"));
+                assert!(refused.message.contains("Only the operator can decide gates"), "{}", refused.message);
+            }
+            for (path,action) in [(&mission,"cancel"),(&mission,"reopen")] {
+                let body = json!({"action":action,"note":"PRIVATE_NOTE_SENTINEL","text":"PRIVATE_TEXT_SENTINEL"});
                 let (status,result) = operator_call(&app,"POST",path,Some(&body)).unwrap();
                 assert_eq!(status,403);
                 let a = app.store.approval(result["approval_id"].as_str().unwrap()).unwrap();
@@ -3026,7 +3063,6 @@ mod admission_tests {
                     .find(|card|card["approval_id"]==a.id).unwrap().clone();
                 let display = json!({"target":card["target"],"reason":card["reason"]}).to_string();
                 assert!(a.target.contains(&format!("\"action\":\"{action}\"")),"missing informed operation: {}",a.target);
-                if action=="send_back" {assert!(a.target.contains("\"target_step\":\"source\""));}
                 assert!(!display.contains("PRIVATE_"));
                 assert!(a.target.len()<1024);
                 assert!(targets.insert(a.target));

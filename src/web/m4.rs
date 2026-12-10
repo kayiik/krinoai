@@ -187,6 +187,7 @@ fn authority_in(
                 // roles bind at run start too, and joins and waits bind
                 // no agent at all.
                 StepKind::Task { .. }
+                | StepKind::HumanTask { .. }
                 | StepKind::Gate { .. }
                 | StepKind::Script { .. }
                 | StepKind::Split { .. }
@@ -215,15 +216,6 @@ pub(super) fn assistant_authority(
             let row = app.store.workflow(id)?;
             (row.definition, row.revision)
         }
-        ["", "api", "workflow-runs", id, "gates", _] => {
-            let run = app.store.workflow_run(id)?;
-            (
-                serde_json::from_value(run["definition"].clone())?,
-                run["definition_revision"]
-                    .as_i64()
-                    .ok_or_else(|| internal("Missing workflow revision"))?,
-            )
-        }
         _ => return Ok(None),
     };
     Ok(Some(WorkflowAuthority(authority_in(
@@ -251,40 +243,22 @@ impl WorkflowAuthority {
     }
 }
 
-pub(super) fn mutation_operation(app: &Shared, method: &str, path: &str, body: &Value) -> Result<serde_json::Map<String,Value>> {
+pub(super) fn mutation_operation(_app: &Shared, method: &str, path: &str, body: &Value) -> Result<serde_json::Map<String,Value>> {
     let mut display = serde_json::Map::new();
     if method!="POST" { return Ok(display); }
     let segments: Vec<_> = path.split('/').collect();
     match segments.as_slice() {
-        ["","api","workflow-runs",run,"gates",key] => {
-            let mut input = body.clone();
-            if let Some(input) = input.as_object_mut() { input.remove("decision_id"); }
-            let action: GateAction = serde_json::from_value(input).map_err(|_|bad("Invalid gate decision"))?;
-            let definition: WorkflowDef = serde_json::from_value(app.store.workflow_run(run)?["definition"].clone())?;
-            fn find<'a>(steps: &'a [WorkflowStep], key: &str) -> Option<&'a WorkflowStep> {
-                steps.iter().find_map(|step| {
-                    if step.key==key { Some(step) }
-                    else if let StepKind::Parallel{steps}=&step.kind { find(steps,key) }
-                    else { None }
-                })
-            }
-            let step = find(&definition.steps,key).ok_or_else(||bad("Unknown gate step"))?;
-            let StepKind::Gate{..} = &step.kind else { return Err(bad("The step is not a gate")); };
-            let send_back_targets = step.kind.gate_route_back_to().unwrap_or_default();
-            let name = match action {
-                GateAction::Approve{route,note: _} => {
-                    if let Some(route) = route { display.insert("route".into(),json!(route)); }
-                    "approve"
-                }
-                GateAction::Stop{..} => "stop",
-                GateAction::SendBack{target_step,override_attempt_limit,..} => {
-                    if !send_back_targets.contains(&target_step) { return Err(bad("Send-back target must be declared by this gate")); }
-                    if override_attempt_limit { return Err(bad("Only the operator can override a workflow's max_attempts")); }
-                    display.insert("target_step".into(),json!(target_step));
-                    "send_back"
-                }
-            };
-            display.insert("action".into(),json!(name));
+        ["","api","workflow-runs",_run,"gates",_key] => {
+            // Slice 3.7: the Assistant cannot decide gates at all
+            // (ontology p.17/23) — not even with a mutation approval.
+            // The request is rejected here, before any decision is
+            // described, so the operator is never asked to approve an
+            // Assistant gate decision.
+            return Err(Error::new(
+                403,
+                "GATE_ASSISTANT_FORBIDDEN",
+                "The Assistant cannot decide gates; only the operator decides gates",
+            ));
         }
         ["","api","missions" | "tasks",_,"action"] => {
             let action = req_str(body,"action")?;
@@ -408,10 +382,21 @@ async fn gate(
     State(app): State<Shared>,
     h: HeaderMap,
     Path((id, step)): Path<(String, String)>,
-    authority: Option<Extension<WorkflowAuthority>>,
     bytes: Bytes,
 ) -> ApiResult {
     operator(&app, &h)?;
+    // Slice 3.7: the Assistant cannot decide gates — not even with a
+    // mutation approval. A request scoped under the Assistant's
+    // mutation authority is rejected here; the store rejects it again
+    // as defence in depth, and operator_call_for_run blocks the path
+    // before it is ever described to the operator.
+    if MUTATION_AUTHORITY.try_with(|_| ()).is_ok() {
+        return Err(Error::new(
+            403,
+            "GATE_ASSISTANT_FORBIDDEN",
+            "The Assistant cannot decide gates; only the operator decides gates",
+        ));
+    }
     let mut input = body(&bytes, &["decision_id", "action", "target_step", "route", "note", "override_attempt_limit"])?;
     let decision = req_str(&input, "decision_id")?.to_owned();
     input
@@ -420,26 +405,8 @@ async fn gate(
         .remove("decision_id");
     let action: GateAction =
         serde_json::from_value(input).map_err(|e| bad(format!("Invalid gate decision: {e}")))?;
-    let assistant = MUTATION_AUTHORITY.try_with(|_| ()).is_ok() || authority.is_some();
-    if assistant && matches!(action, GateAction::SendBack { override_attempt_limit: true, .. }) {
-        return Err(bad("Only the operator can override a workflow's max_attempts"));
-    }
     blocking(move || {
-        let run = app.store.decide_workflow_gate_checked(
-            &id,
-            &step,
-            &decision,
-            action,
-            now_ms(),
-            |c, row| {
-                if assistant && row.definition.has_scripts() {
-                    return Err(bad("Only the operator can decide gates in a local script run"));
-                }
-                authority.map_or(Ok(()), |Extension(a)| {
-                    a.check(c, &row.definition, row.definition_revision)
-                })
-            },
-        )?;
+        let run = app.store.decide_workflow_gate(&id, &step, &decision, action, now_ms())?;
         Ok(Json(json!({"run":app.store.workflow_run(&run.id)?})))
     })
     .await
@@ -915,6 +882,54 @@ mod tests {
             assert_eq!(status, 401, "{method} {path}: {value}");
             assert_eq!(value["error"]["code"], "UNAUTHORIZED");
         }
+    }
+
+    // Slice 3.7: the Assistant cannot decide gates — not even with a
+    // mutation approval. The request is rejected before any decision
+    // is recorded, and the gate stays open for the operator.
+    #[tokio::test]
+    async fn assistant_gate_decision_is_forbidden_even_with_mutation_authority() {
+        let (app, dir) = fixture();
+        let created = ok(&app, "POST", "/api/workflows", definition()).await;
+        let id = created["workflow"]["id"].as_str().unwrap();
+        let run = ok(
+            &app,
+            "POST",
+            &format!("/api/workflows/{id}/runs"),
+            json!({"workspace":dir.path(),"inputs":{},"request_id":"assistant-gate"}),
+        )
+        .await;
+        let run_id = run["run"]["id"].as_str().unwrap();
+        let run_path = format!("/api/workflow-runs/{run_id}");
+        let detail = ok(&app, "GET", &run_path, json!({})).await;
+        let decision = detail["run"]["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["step_key"] == "prepare")
+            .unwrap()["decision_id"]
+            .clone();
+        let body = json!({"decision_id":decision,"action":"approve"});
+        let gate_path = format!("{run_path}/gates/prepare");
+        // The Assistant's mutation authority is scoped around the call,
+        // exactly as operator_call_for_run does for its calls.
+        let (status, error) = MUTATION_AUTHORITY
+            .scope(json!({"approved": true}), request(&app, "POST", &gate_path, body.clone(), true))
+            .await;
+        assert_eq!(status, 403, "{error}");
+        assert_eq!(error["error"]["code"], "GATE_ASSISTANT_FORBIDDEN");
+        // The gate is untouched: the operator can still decide it.
+        let detail = ok(&app, "GET", &run_path, json!({})).await;
+        assert_eq!(
+            detail["run"]["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["step_key"] == "prepare")
+                .unwrap()["decision_id"],
+            decision
+        );
+        ok(&app, "POST", &gate_path, body).await;
     }
 
     #[tokio::test]
@@ -1599,33 +1614,39 @@ mod tests {
         let body = json!({"decision_id":step["decision_id"],"action":"approve"});
         let path = format!("/api/workflow-runs/{}/gates/gate", run.id);
         let a = app.clone();
+        let (path_for_assistant, body_for_assistant) = (path.clone(), body.clone());
         tokio::task::spawn_blocking(move || {
             let assistant = a.runner.assistant_conversation().unwrap();
             a.store
                 .tx(|c| Store::mark_assistant_watch_in(c, &assistant.id))
                 .unwrap();
-            let (status, denied) = operator_call(&a, "POST", &path, Some(&body)).unwrap();
-            assert_eq!(status, 403, "{denied}");
-            // Editing the live definition must not retarget an approval for an immutable run.
+            // Slice 3.7: the Assistant cannot decide gates at all — the
+            // call is refused before any approval card is created, so
+            // there is nothing for the operator to approve.
+            let refused = operator_call(&a, "POST", &path_for_assistant, Some(&body_for_assistant)).unwrap_err();
+            assert_eq!((refused.status, refused.code.as_str()), (400, "BAD_REQUEST"));
+            assert!(refused.message.contains("Only the operator can decide gates"), "{}", refused.message);
+            // Editing the live definition must not retarget a decision
+            // for an immutable run.
             a.store
                 .patch_workflow(&workflow.id, 1, &json!({"name":"Later revision"}), now_ms())
                 .unwrap();
-            approve_mutation(&a, &denied);
-            let (status, approved) = operator_call(&a, "POST", &path, Some(&body)).unwrap();
-            assert_eq!(status, 200, "{approved}");
-            let task = approved["run"]["steps"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find_map(|s| s["task_id"].as_i64())
-                .unwrap();
-            assert_eq!(
-                a.store.task(task).unwrap().permissions.as_deref(),
-                Some("autopilot")
-            );
         })
         .await
         .unwrap();
+        // The operator decides the gate directly; the run's pinned
+        // context governs the downstream task, not the edited revision.
+        let approved = ok(&app, "POST", &path, body).await;
+        let task = approved["run"]["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|s| s["task_id"].as_i64())
+            .unwrap();
+        assert_eq!(
+            app.store.task(task).unwrap().permissions.as_deref(),
+            Some("autopilot")
+        );
 
         let workflow = app.store.create_workflow(&json!({"name":"Race","definition":{"steps":[
             {"key":"work","kind":"mission","agent":"coder","title":"Race","brief":"Work","done_when":"Verified"}
