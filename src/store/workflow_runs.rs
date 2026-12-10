@@ -5982,7 +5982,14 @@ impl Store {
         action: GateAction,
         now_ms: i64,
     ) -> Result<WorkflowRunRow> {
-        self.decide_workflow_gate_as(run_id, step_key, decision_id, action, GateActor::Operator("operator".into()), now_ms)
+        // Legacy entry point: the desk operator decides, identified
+        // by the desk's operator display name — the actor string
+        // downstream briefs and approvals have always carried.
+        let identity = self
+            .settings()
+            .map(|s| s.operator_display())
+            .unwrap_or_else(|_| "operator".to_string());
+        self.decide_workflow_gate_as(run_id, step_key, decision_id, action, GateActor::Operator(identity), now_ms)
     }
 
     /// Slice 3.7: decide a gate as an explicit actor. The Assistant is
