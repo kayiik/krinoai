@@ -1253,17 +1253,22 @@ impl Runner {
         Ok(())
     }
 
-    fn attach_live(&self, session: &str, run_id: i64, deadline: Option<i64>) -> Result<()> {
+    /// Attach a live (non-native-job) run: the `release` closure runs
+    /// inside the activation gate, exactly like [`attach`]'s resume —
+    /// a suspended child is only released once activation succeeds,
+    /// so a held launch never execs. Server/relay launches release
+    /// nothing and pass `|| Ok(())`.
+    fn attach_live<T>(&self, session: &str, run_id: i64, deadline: Option<i64>, release: impl FnOnce() -> Result<T>) -> Result<T> {
         let mut procs = self.procs.lock().unwrap();
         let stopped = self.stopping.lock().unwrap().contains(session);
         if stopped || !procs.get(session).is_some_and(|p| p.run_id == 0) {
             return Err(conflict("SESSION_STOPPED", "The session was stopped before it started"));
         }
-        self.store.activate_run(session, run_id, false, || Ok(()))?;
+        let released = self.store.activate_run(session, run_id, false, release)?;
         let p = procs.get_mut(session).unwrap();
         p.run_id = run_id;
         p.deadline = deadline;
-        Ok(())
+        Ok(released)
     }
 
     fn set_live_control(&self, session: &str, run_id: i64, control: Arc<dyn runtime::LiveControl>) {
@@ -1467,7 +1472,13 @@ impl Runner {
             cleanup_cfg(&opencode_cfg);
             return Err(self.reject_startup(run_id, e, &exe));
         }
-        let mut cmd = Command::new(&exe);
+        // N6: ACP launches get the same suspension guarantee as
+        // native launches (13e97d3): the child stops itself before
+        // execing the agent and only runs once activation releases
+        // it, so a held ACP launch cannot exec early. (On Windows
+        // spawn_suspended applies CREATE_NO_WINDOW | CREATE_SUSPENDED
+        // itself, so the manual creation flag is gone too.)
+        let mut cmd = process::suspended_command(&exe);
         if is_opencode {
             cmd.arg("acp");
         } else if let Some(args) = rt.config["args"].as_array() {
@@ -1479,11 +1490,6 @@ impl Runner {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
         if let Some((runtime_dir, cfg_path)) = &opencode_cfg {
             runtime::apply_opencode_runtime_env(&mut cmd, runtime_dir, cfg_path);
         }
@@ -1502,8 +1508,8 @@ impl Runner {
         for (k, v) in self.github_env(input)? {
             cmd.env(k, v);
         }
-        let child = match cmd.spawn() {
-            Ok(c) => c,
+        let suspended = match process::spawn_suspended(&mut cmd, false, true) {
+            Ok(suspended) => suspended,
             Err(e) => {
                 self.tokens.revoke(&token);
                 cleanup_cfg(&opencode_cfg);
@@ -1511,11 +1517,44 @@ impl Runner {
             }
         };
         let deadline = input.schedule.as_ref().and_then(|sc| sc.max_minutes()).map(|m| now_ms() + m * 60_000);
-        if let Err(e) = self.attach_live(&s.id, run_id, deadline) {
-            self.tokens.revoke(&token);
-            cleanup_cfg(&opencode_cfg);
-            return Err(self.reject_startup(run_id, e, &exe));
+        // Test hook at the same point as the native path's
+        // before_release: a stop landing between spawn and
+        // activation must abandon the suspended child unrun.
+        #[cfg(test)]
+        {
+            let hook = self.before_release.lock().unwrap().take();
+            if let Some(hook) = hook { hook(&cmd); }
         }
+        // The release closure runs inside the activation gate: the
+        // child only starts once the run is activated, and a failed
+        // activation abandons it without it ever running (N6).
+        let mut suspended = Some(suspended);
+        let owned = match self.attach_live(&s.id, run_id, deadline, || {
+            suspended.take().unwrap().resume().map_err(|e| internal(e.to_string()))
+        }) {
+            Ok(owned) => owned,
+            Err(e) => {
+                if let Some(suspended) = suspended {
+                    suspended.abandon();
+                }
+                self.tokens.revoke(&token);
+                cleanup_cfg(&opencode_cfg);
+                return Err(self.reject_startup(run_id, e, &exe));
+            }
+        };
+        // Keep the job so stop/shutdown can terminate the whole tree,
+        // like native runs; the ACP driver takes the plain child.
+        let job = owned.job.clone();
+        let child = match process::into_std_child(owned.child) {
+            Some(child) => child,
+            None => {
+                job.terminate();
+                self.tokens.revoke(&token);
+                cleanup_cfg(&opencode_cfg);
+                return Err(self.reject_startup(run_id, internal("ACP launch did not produce a plain child process"), &exe));
+            }
+        };
+        self.procs.lock().unwrap().get_mut(&s.id).map(|p| p.job = Some(job));
         let _ = self.store.set_run_pid(run_id, child.id());
         let _ = self.store.add_event(Some(&s.id), Some(run_id), json!({"type": "CUSTOM", "name": "krino.prompt",
             "value": {"kind": kind, "text": prompt_text, "permissions": recorded}}));
@@ -1644,7 +1683,7 @@ impl Runner {
             return Err(self.reject_startup(run_id, e, std::path::Path::new(&endpoint.url)));
         }
         let deadline = input.schedule.as_ref().and_then(|sc| sc.max_minutes()).map(|m| now_ms() + m * 60_000);
-        if let Err(e) = self.attach_live(&s.id, run_id, deadline) {
+        if let Err(e) = self.attach_live(&s.id, run_id, deadline, || Ok(())) {
             return Err(self.reject_startup(run_id, e, std::path::Path::new(&endpoint.url)));
         }
         let _ = self.store.add_event(Some(&s.id), Some(run_id), json!({"type": "CUSTOM", "name": "krino.prompt",
@@ -2014,7 +2053,7 @@ impl Runner {
             return Err(self.reject_startup(run_id, e, std::path::Path::new(&endpoint.url)));
         }
         let deadline = input.schedule.as_ref().and_then(|sc| sc.max_minutes()).map(|m| now_ms() + m * 60_000);
-        if let Err(e) = self.attach_live(&s.id, run_id, deadline) {
+        if let Err(e) = self.attach_live(&s.id, run_id, deadline, || Ok(())) {
             abort_dispatched();
             if let Some(t) = &lease_token {
                 self.store.drop_relay_lease(t);
@@ -3124,6 +3163,100 @@ mod tests {
         }
         server.abort();
         drop(rt_tokio);
+    }
+
+    #[test]
+    fn acp_held_launch_does_not_exec_before_release() {
+        // N6: Unix mirror of suspended_child_stays_stopped_until_resume_
+        // and_can_be_discarded, for the ACP path — a held ACP launch
+        // must not run a single instruction before activation releases
+        // it, and a normal launch must run once released.
+        let (r, dir) = queue_fixture();
+        let marker = dir.path().join("acp-started");
+        let fake = dir.path().join("fake-acp.py");
+        let template = r#"#!/usr/bin/env python3
+import json, sys
+open("__MARKER__", "w").write("started")
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    mid = msg.get("id")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "ses_fake"}}), flush=True)
+    elif m == "session/prompt":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}), flush=True)
+        break
+"#;
+        std::fs::write(&fake, template.replace("__MARKER__", &marker.to_string_lossy())).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let rt = r
+            .store
+            .create_runtime(
+                &json!({"name": "Fake ACP", "driver": "custom-acp", "config": {"executable": fake.to_string_lossy()}}),
+                "operator",
+            )
+            .unwrap();
+        let start_session = || {
+            std::fs::create_dir_all(dir.path().join("ws")).unwrap();
+            let s = r
+                .store
+                .create_session(NewSession {
+                    id: None,
+                    name: "ACP suspension".into(),
+                    workspace: dir.path().join("ws").to_string_lossy().into(),
+                    origin: "launched".into(),
+                    tool: rt.id.clone(),
+                    model: None,
+                    permissions: "guarded".into(),
+                    parent_id: None,
+                    task_id: None,
+                    schedule_id: None,
+                    env: None,
+                    prompt: None,
+                    agent_id: Some("writer".into()),
+                    ..Default::default()
+                })
+                .unwrap();
+            r.store.take_pending(&s.id).unwrap();
+            s
+        };
+
+        // Held: a stop lands between spawn and activation (via the
+        // before_release hook, the same point the native path uses),
+        // so the child must be abandoned without ever running.
+        let held = start_session();
+        let held_runner = r.clone();
+        let held_id = held.id.clone();
+        *r.before_release.lock().unwrap() = Some(Box::new(move |_| {
+            held_runner.stopping.lock().unwrap().insert(held_id.clone());
+        }));
+        let err = r.launch(&held.id, "start", "Hello", false, None).unwrap_err();
+        assert_eq!(err.code, "SESSION_STOPPED");
+        assert!(!marker.exists(), "held ACP launch must not exec before release");
+
+        // Released: the same fake, launched normally, runs and
+        // completes the turn.
+        let released = start_session();
+        r.launch(&released.id, "start", "Hello", false, None).unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !marker.exists() {
+            assert!(std::time::Instant::now() < until, "released ACP launch must run");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while r.is_running(&released.id) {
+            assert!(std::time::Instant::now() < until, "released ACP run never finished");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let runs = r.store.runs(&released.id).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].exit_code, Some(0));
     }
 
     #[test]

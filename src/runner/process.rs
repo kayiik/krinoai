@@ -10,6 +10,8 @@ use std::process::Child;
 type ProcessChild = Child;
 #[cfg(windows)]
 pub use windows_job::ProcessChild;
+#[cfg(windows)]
+pub use windows_job::into_std_child;
 
 // Distinguish job termination for steer from an ordinary CLI failure (including exit 1).
 #[cfg(windows)]
@@ -235,6 +237,16 @@ impl Job {
     }
     pub fn active(&self) -> io::Result<bool> { self.signal(0) }
     pub fn terminate_for_steer(&self) { self.terminate(); }
+}
+
+/// Extract the std child from an owned process when it wraps one.
+/// On Unix the owned child already is a std child; on Windows only
+/// non-console spawns wrap one — a console child has no stdio pipes
+/// to hand to the ACP driver. Used by ACP launches, which drive the
+/// child over stdio after the suspended spawn is released.
+#[cfg(not(windows))]
+pub fn into_std_child(child: ProcessChild) -> Option<std::process::Child> {
+    Some(child)
 }
 
 /// The real program a (possibly wrapped) suspended command will exec: the
@@ -507,6 +519,16 @@ mod windows_job {
                 ChildHandle::Standard(c) => c.main_thread_handle().as_raw_handle(),
                 ChildHandle::Console { thread, .. } => thread.as_raw_handle(),
             }
+        }
+    }
+
+    /// Extract the std child from an owned process when it wraps one:
+    /// only non-console spawns do — a console child has no stdio
+    /// pipes to hand to the ACP driver.
+    pub fn into_std_child(child: ProcessChild) -> Option<Child> {
+        match child.handle {
+            ChildHandle::Standard(c) => Some(c),
+            ChildHandle::Console { .. } => None,
         }
     }
 
