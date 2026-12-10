@@ -5,6 +5,7 @@ mod clock;
 mod compat;
 mod github;
 mod mcp;
+mod relay;
 mod runner;
 mod service;
 mod store;

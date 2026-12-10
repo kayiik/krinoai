@@ -31,6 +31,7 @@ fn assistant_bound(app: &App, bound: &Bound) -> bool {
     match bound {
         Bound::Session(id) | Bound::Native { session:id, .. } => app.store.session(id).is_ok_and(|s| is_assistant_conversation(app, &s)),
         Bound::Operator { .. } => true,
+        Bound::Relay { .. } => false,
         Bound::Wire => false,
     }
 }
@@ -39,7 +40,7 @@ fn bound_host_tools(app: &App, bound: &Bound) -> Vec<String> {
     match bound {
         Bound::Session(id) | Bound::Native { session:id, .. } => app.store.session(id).and_then(|s| app.store.session_host_tools(&s)).unwrap_or_default(),
         Bound::Wire => HOST_TOOLS.iter().map(|t| (*t).to_owned()).collect(),
-        Bound::Operator { .. } => vec![],
+        Bound::Operator { .. } | Bound::Relay { .. } => vec![],
     }
 }
 
@@ -232,6 +233,9 @@ fn check_schedule_env(spec: &Value) -> Result<()> {
 /// Admission is read-only. Only a new wire registration or operator steering call has no caller session.
 fn admit(app: &Shared, bound: &Bound, name: &str, args: &Value) -> Result<Option<SessionRow>> {
     let store = &app.store;
+    if matches!(bound, Bound::Relay { .. }) {
+        return Err(Error::new(403, "NOT_ALLOWED", "A relay key cannot call MCP tools; it only receives launches and reports run status over the relay channel."));
+    }
     if matches!(bound, Bound::Operator { .. }) {
         if name == "api" {
             return Ok(None);
@@ -257,7 +261,7 @@ fn admit(app: &Shared, bound: &Bound, name: &str, args: &Value) -> Result<Option
             }
             id
         }
-        Bound::Operator { .. } => unreachable!(),
+        Bound::Operator { .. } | Bound::Relay { .. } => unreachable!(),
     };
     let me = store.session(caller)?;
     if me.state == "stopped" {

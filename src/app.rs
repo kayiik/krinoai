@@ -17,6 +17,13 @@ pub enum Bound {
     /// Operator-issued MCP steering key allowing external agents to steer Krino via MCP.
     /// The key id and label identify which client acted, without carrying the secret.
     Operator { key_id: String, label: String },
+    /// A relay host's key (`krino_relay_...`). A relay can ONLY
+    /// receive launches, report run status/events, and request a JIT
+    /// token for an already-leased run — it has no MCP tools, no
+    /// /api/auth/* access, no key rotation, and no other sessions or
+    /// runs. It never authenticates to the main desk: the relay
+    /// server verifies it against its own `relay_keys` table.
+    Relay { key_id: String, label: String },
 }
 
 #[derive(Default)]
@@ -149,7 +156,7 @@ impl Tokens {
             let mut state = handle.0.state.lock().unwrap();
             let belongs = match &state.bound {
                 Bound::Session(id) | Bound::Native { session: id, .. } => id == session,
-                Bound::Wire | Bound::Operator { .. } => false,
+                Bound::Wire | Bound::Operator { .. } | Bound::Relay { .. } => false,
             };
             if belongs {
                 state.closed = true;

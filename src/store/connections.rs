@@ -650,6 +650,12 @@ impl Store {
             Self::connection_in(c, id)
         })?;
         self.clear_github_token(&id);
+        // Relay slice: a revoked connection kills every live lease
+        // for it. Correctness does not depend on the relay hearing
+        // about it (15m lease bound), but dropping here means no
+        // relay status/event under the dead lease is accepted after
+        // this point, and no new mint/dispatch can happen.
+        self.revoke_relay_leases_for_connection(&id);
         self.notify();
         Ok(row)
     }
@@ -680,6 +686,7 @@ impl Store {
             Ok(())
         })?;
         self.clear_github_token(id);
+        self.revoke_relay_leases_for_connection(id);
         self.notify();
         Ok(())
     }
@@ -771,6 +778,10 @@ impl Store {
             )?;
             Ok(())
         })?;
+        // Relay slice: an ungranted agent's live leases for this
+        // connection are dead — the next dispatch re-validates the
+        // grant anyway, but drop the leases now.
+        self.revoke_relay_leases_for_agent(agent_id, connection_id);
         self.notify();
         Ok(())
     }
@@ -1035,6 +1046,7 @@ impl Store {
         workspace_id: i64,
         actor: &str,
     ) -> Result<()> {
+        let grant = self.live_trust_grant(workflow_id, definition_revision, workspace_id)?;
         self.tx(|c| {
             c.execute(
                 "UPDATE workflow_trust_grants SET revoked_at=?4 WHERE workflow_id=?1 AND definition_revision=?2 AND workspace_id=?3 AND revoked_at IS NULL",
@@ -1049,6 +1061,13 @@ impl Store {
             )?;
             Ok(())
         })?;
+        // Relay slice: a revoked trust grant kills every live lease
+        // for the connections it covered.
+        if let Some(grant) = grant {
+            for id in &grant.connection_ids {
+                self.revoke_relay_leases_for_connection(id);
+            }
+        }
         self.notify();
         Ok(())
     }

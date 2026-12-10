@@ -1,0 +1,621 @@
+//! Main-side relay client: outbound only, mirroring
+//! `runner::opencode_server` (same `(on_handle, on_external_id,
+//! sink)` callback shape as `run_server_turn`).
+//!
+//! Zero-MCP first cut: system prompt + mission in, final text +
+//! diff out, no `krino-state`/`krino-report` during the turn. The
+//! relay MCP proxy is explicitly the follow-up slice.
+//!
+//! Events: the relay's `GET /relay/v1/runs/{id}/events` returns
+//! the run's buffered events as SSE text immediately; this client
+//! polls it until a `run.finished` / `run.error` event arrives.
+//! That is polling over an SSE-shaped body, not a held-open stream
+//! — v1 keeps the SSE shape so a streaming server can drop in
+//! later without changing the client.
+use super::protocol::*;
+use crate::{
+    runner::runtime::LiveControl,
+    store::{RuntimeRow, Store},
+    util::*,
+};
+use serde_json::{json, Value};
+use std::{
+    io::{BufRead, BufReader},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
+
+#[derive(Clone, Debug)]
+pub struct RelayEndpoint {
+    pub url: String,
+    pub auth_header: Option<String>,
+    pub default_workdir: Option<String>,
+    pub machine_id: Option<String>,
+}
+
+impl RelayEndpoint {
+    /// Resolve the endpoint for a `relay` runtime: a `machine_id`
+    /// resolves through the store (base URL + relay key from the
+    /// machine row); a direct `url` in the runtime config is used
+    /// for local/test endpoints without a machine row. A direct URL
+    /// with a machine_id present is refused as ambiguous.
+    pub fn from_runtime(rt: &RuntimeRow, store: Option<&Store>) -> Result<Self> {
+        let machine_id = rt.config["machine_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+        let direct_url = rt.config["url"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+        let (url, secret) = match (&machine_id, &direct_url) {
+            (Some(mid), None) => {
+                let Some(store) = store else {
+                    return Err(bad(format!(
+                        "Relay runtime \"{}\" references machine \"{mid}\", which needs the store to resolve",
+                        rt.name
+                    )));
+                };
+                let m = store.machine(mid)?;
+                let secret = super::machines::resolve_machine_secret(&m)?;
+                (m.base_url.trim_end_matches('/').to_owned(), secret)
+            }
+            (None, Some(url)) => {
+                let secret = resolve_config_secret(rt)?;
+                (url.trim_end_matches('/').to_owned(), secret)
+            }
+            (Some(_), Some(_)) => {
+                return Err(bad(format!(
+                    "Relay runtime \"{}\" sets both machine_id and url; use one",
+                    rt.name
+                )));
+            }
+            (None, None) => {
+                return Err(bad(format!(
+                    "Relay runtime \"{}\" needs a machine_id or a direct url",
+                    rt.name
+                )));
+            }
+        };
+        if !validate_relay_url(&url) {
+            return Err(bad(format!(
+                "Relay runtime \"{}\" has no valid relay URL (loopback http or remote https only)",
+                rt.name
+            )));
+        }
+        let default_workdir = rt.config["default_workdir"]
+            .as_str()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        Ok(Self {
+            url,
+            auth_header: Some(format!("Bearer {secret}")),
+            default_workdir,
+            machine_id,
+        })
+    }
+
+    /// Test/local endpoint from explicit parts (no machine row).
+    pub fn from_parts(url: &str, secret: &str) -> Result<Self> {
+        let url = url.trim_end_matches('/').to_owned();
+        if !validate_relay_url(&url) {
+            return Err(bad("Relay URL must be loopback http or remote https"));
+        }
+        Ok(Self {
+            url,
+            auth_header: Some(format!("Bearer {secret}")),
+            default_workdir: None,
+            machine_id: None,
+        })
+    }
+}
+
+fn resolve_config_secret(rt: &RuntimeRow) -> Result<String> {
+    if let Some(env_name) = rt.config["secret_env"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(val) = std::env::var_os(env_name)
+            .and_then(|s| s.into_string().ok())
+            .filter(|s| !s.is_empty() && s.len() <= 4096 && !s.chars().any(char::is_control))
+        {
+            return Ok(val);
+        }
+        if rt.config["secret"].as_str().is_none_or(str::is_empty) {
+            return Err(bad(format!("Environment variable {env_name} is not set for runtime \"{}\"", rt.name)));
+        }
+    }
+    rt.config["secret"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 4096 && !s.chars().any(char::is_control))
+        .map(str::to_owned)
+        .ok_or_else(|| bad(format!("No relay key configured for runtime \"{}\"", rt.name)))
+}
+
+fn agent_for(timeout: Option<Duration>) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .timeout_global(timeout)
+        .build()
+        .into()
+}
+
+fn build_url(endpoint: &RelayEndpoint, path: &str) -> String {
+    format!("{}{RELAY_API_PREFIX}{path}", endpoint.url.trim_end_matches('/'))
+}
+
+fn post_json(endpoint: &RelayEndpoint, path: &str, body: &Value) -> Result<Value> {
+    let agent = agent_for(Some(Duration::from_secs(60)));
+    let url = build_url(endpoint, path);
+    let mut req = agent.post(&url);
+    if let Some(h) = &endpoint.auth_header {
+        req = req.header("Authorization", h);
+    }
+    let mut resp = req
+        .send_json(body)
+        .map_err(|e| bad(format!("Relay POST {path} failed: {e}")))?;
+    let status = resp.status().as_u16();
+    let text = resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| bad(format!("Reading relay POST {path} response failed: {e}")))?;
+    if !(200..300).contains(&status) {
+        return Err(bad(format!("Relay POST {path} returned HTTP {status}: {}", first_line(&text, 300))));
+    }
+    if text.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_str::<Value>(&text).map_err(|_| bad(format!("Relay POST {path} returned invalid JSON")))
+}
+
+fn get_json(endpoint: &RelayEndpoint, path: &str) -> Result<Value> {
+    let agent = agent_for(Some(Duration::from_secs(30)));
+    let url = build_url(endpoint, path);
+    let mut req = agent.get(&url);
+    if let Some(h) = &endpoint.auth_header {
+        req = req.header("Authorization", h);
+    }
+    let mut resp = req
+        .call()
+        .map_err(|e| bad(format!("Relay GET {path} failed: {e}")))?;
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(bad(format!("Relay GET {path} returned HTTP {status}")));
+    }
+    resp.body_mut()
+        .with_config()
+        .limit(10 * 1024 * 1024)
+        .read_json()
+        .map_err(|_| bad(format!("Relay GET {path} returned invalid JSON")))
+}
+
+fn get_text(endpoint: &RelayEndpoint, path: &str) -> Result<String> {
+    let agent = agent_for(Some(Duration::from_secs(30)));
+    let url = build_url(endpoint, path);
+    let mut req = agent.get(&url);
+    if let Some(h) = &endpoint.auth_header {
+        req = req.header("Authorization", h);
+    }
+    let mut resp = req
+        .header("Accept", "text/event-stream")
+        .call()
+        .map_err(|e| bad(format!("Relay GET {path} failed: {e}")))?;
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(bad(format!("Relay GET {path} returned HTTP {status}")));
+    }
+    resp.body_mut()
+        .with_config()
+        .limit(10 * 1024 * 1024)
+        .read_to_string()
+        .map_err(|e| bad(format!("Reading relay GET {path} response failed: {e}")))
+}
+
+/// Probe a relay's health endpoint. Returns the health JSON
+/// (`{ok, version, relay_id}`).
+pub fn probe_relay(endpoint: &RelayEndpoint) -> Result<Value> {
+    let health = get_json(endpoint, "/health")?;
+    let ok = health["ok"].as_bool().unwrap_or(false);
+    let version = health["version"].as_str().unwrap_or("unknown").to_owned();
+    let relay_id = health["relay_id"].as_str().unwrap_or("").to_owned();
+    Ok(json!({
+        "ok": ok,
+        "connected": true,
+        "ready": ok,
+        "version": version,
+        "relay_id": relay_id,
+        "note": if ok { format!("Connected to relay {relay_id} ({version}).") } else { "Relay answered but reported unhealthy.".into() },
+    }))
+}
+
+/// Probe a machine: fetch health with its relay key, pin the
+/// fingerprint on first success, refuse on mismatch. Returns the
+/// probe JSON, or an error when the host behind the URL changed.
+pub fn probe_machine(store: &Store, machine_id: &str) -> Result<Value> {
+    let m = store.machine(machine_id)?;
+    let secret = super::machines::resolve_machine_secret(&m)?;
+    let endpoint = RelayEndpoint::from_parts(&m.base_url, &secret)?;
+    let probe = probe_relay(&endpoint)?;
+    let fingerprint = sha256_hex(&format!(
+        "{}|{}|{}",
+        endpoint.url,
+        probe["relay_id"].as_str().unwrap_or(""),
+        probe["version"].as_str().unwrap_or("")
+    ));
+    if !store.pin_machine_fingerprint(machine_id, &fingerprint)? {
+        return Err(bad(format!(
+            "Machine \"{}\" fingerprint mismatch: the host behind {} changed; re-pair the machine before launching",
+            m.name, m.base_url
+        )));
+    }
+    Ok(probe)
+}
+
+/// Dispatch one run to the relay: POST /relay/v1/runs.
+/// The relay verifies every profile file's sha256 and returns the
+/// hashes of what it wrote, for main to record.
+pub fn dispatch_run(endpoint: &RelayEndpoint, req: &RelayRunRequest) -> Result<RelayRunResponse> {
+    req.validate()?;
+    let body = serde_json::to_value(req)?;
+    let v = post_json(endpoint, "/runs", &body)?;
+    let relay_run_id = v["relay_run_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| bad("Relay POST /runs returned no relay_run_id"))?
+        .to_owned();
+    let file_hashes = serde_json::from_value::<Vec<RelayFileHash>>(v["file_hashes"].clone())
+        .unwrap_or_default();
+    Ok(RelayRunResponse {
+        relay_run_id,
+        file_hashes,
+        status: v["status"].as_str().unwrap_or("running").to_owned(),
+    })
+}
+
+/// Fetch the run's git diff from the relay (`GET /runs/{id}/diff`).
+pub fn fetch_run_diff(endpoint: &RelayEndpoint, relay_run_id: &str) -> Option<String> {
+    let v = get_json(endpoint, &format!("/runs/{relay_run_id}/diff")).ok()?;
+    let patch = v["patch"].as_str().unwrap_or("");
+    (!patch.trim().is_empty()).then(|| patch.to_owned())
+}
+
+/// Fetch the run's status (`GET /runs/{id}`).
+pub fn fetch_run_status(endpoint: &RelayEndpoint, relay_run_id: &str) -> Result<Value> {
+    get_json(endpoint, &format!("/runs/{relay_run_id}"))
+}
+
+pub struct RelayControl {
+    endpoint: RelayEndpoint,
+    relay_run_id: Arc<Mutex<Option<String>>>,
+    aborted: Arc<AtomicBool>,
+}
+
+impl LiveControl for RelayControl {
+    fn steer(&self, text: &str) -> Result<bool> {
+        let Some(id) = self.relay_run_id.lock().unwrap().clone() else {
+            return Ok(false);
+        };
+        post_json(&self.endpoint, &format!("/runs/{id}/steer"), &json!({"text": text}))?;
+        Ok(true)
+    }
+
+    fn abort(&self) {
+        self.aborted.store(true, Ordering::Release);
+        if let Some(id) = self.relay_run_id.lock().unwrap().clone() {
+            let _ = post_json(&self.endpoint, &format!("/runs/{id}/abort"), &json!({}));
+        }
+    }
+}
+
+pub struct RelayTurnRequest<'a> {
+    pub endpoint: &'a RelayEndpoint,
+    pub krino_session: &'a str,
+    pub run_id: i64,
+    pub relay_run_id: &'a str,
+    pub directory: Option<&'a str>,
+}
+
+#[allow(dead_code)]
+pub struct RelayTurnOutcome {
+    pub relay_run_id: String,
+    pub final_text: String,
+    pub diff_patch: Option<String>,
+    pub exit_code: Option<i64>,
+    pub aborted: bool,
+}
+
+fn parse_sse_events(text: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut data_buf = String::new();
+    for line in text.lines() {
+        if line.is_empty() {
+            if !data_buf.is_empty() {
+                if let Ok(v) = serde_json::from_str::<Value>(&data_buf) {
+                    out.push(v);
+                }
+                data_buf.clear();
+            }
+            continue;
+        }
+        if let Some(d) = line.strip_prefix("data:") {
+            if !data_buf.is_empty() {
+                data_buf.push('\n');
+            }
+            data_buf.push_str(d.trim());
+        }
+    }
+    if !data_buf.is_empty() {
+        if let Ok(v) = serde_json::from_str::<Value>(&data_buf) {
+            out.push(v);
+        }
+    }
+    out
+}
+
+/// Stream one already-dispatched relay run to completion, mirroring
+/// `run_server_turn`'s callback shape. Polls the relay's SSE
+/// events endpoint until `run.finished` / `run.error` arrives.
+pub fn run_relay_turn(
+    req: RelayTurnRequest<'_>,
+    on_handle: impl FnOnce(Arc<RelayControl>),
+    on_external_id: impl Fn(&str),
+    mut sink: impl FnMut(Vec<Value>, Option<String>),
+) -> Result<RelayTurnOutcome> {
+    let relay_run_id = req.relay_run_id.to_owned();
+    let aborted = Arc::new(AtomicBool::new(false));
+    let control = Arc::new(RelayControl {
+        endpoint: req.endpoint.clone(),
+        relay_run_id: Arc::new(Mutex::new(Some(relay_run_id.clone()))),
+        aborted: aborted.clone(),
+    });
+    on_handle(control);
+    on_external_id(&relay_run_id);
+
+    sink(
+        vec![json!({
+            "type": "RUN_STARTED",
+            "threadId": req.krino_session,
+            "runId": req.run_id.to_string(),
+            "resumed": false,
+            "cwd": req.directory.unwrap_or(""),
+        })],
+        Some("Connected to relay".into()),
+    );
+
+    let msg_id = new_uuid();
+    let mut text_started = false;
+    let mut final_text = String::new();
+    let mut run_error: Option<String> = None;
+    let mut exit_code: Option<i64> = None;
+    let mut finished = false;
+
+    while !finished {
+        if aborted.load(Ordering::Acquire) {
+            break;
+        }
+        let sse = match get_text(req.endpoint, &format!("/runs/{relay_run_id}/events")) {
+            Ok(t) => t,
+            Err(e) => {
+                // A transient read failure is not a run failure: the
+                // relay keeps the run; poll again briefly, then give
+                // up with the error.
+                std::thread::sleep(Duration::from_millis(250));
+                match get_text(req.endpoint, &format!("/runs/{relay_run_id}/events")) {
+                    Ok(t) => t,
+                    Err(_) => return Err(e),
+                }
+            }
+        };
+        for ev in parse_sse_events(&sse) {
+            match ev["type"].as_str().unwrap_or("") {
+                "text" => {
+                    let delta = ev["delta"].as_str().unwrap_or("");
+                    if delta.is_empty() {
+                        continue;
+                    }
+                    if !text_started {
+                        text_started = true;
+                        sink(vec![json!({"type": "TEXT_MESSAGE_START", "messageId": msg_id, "role": "assistant"})], None);
+                    }
+                    final_text.push_str(delta);
+                    sink(
+                        vec![json!({"type": "TEXT_MESSAGE_CONTENT", "messageId": msg_id, "delta": clip(delta, 20_000)})],
+                        Some(first_line(delta, 200)),
+                    );
+                }
+                "run.finished" => {
+                    finished = true;
+                    exit_code = ev["exit_code"].as_i64();
+                    let text = ev["final_text"].as_str().unwrap_or("");
+                    if !text_started && !text.trim().is_empty() {
+                        sink(vec![json!({"type": "TEXT_MESSAGE_START", "messageId": msg_id, "role": "assistant"}),
+                            json!({"type": "TEXT_MESSAGE_CONTENT", "messageId": msg_id, "delta": clip(text, 20_000)}),
+                            json!({"type": "TEXT_MESSAGE_END", "messageId": msg_id})], Some(first_line(text, 200)));
+                    }
+                    if final_text.trim().is_empty() {
+                        final_text = text.to_owned();
+                    }
+                }
+                "run.error" => {
+                    finished = true;
+                    run_error = Some(
+                        ev["message"].as_str().unwrap_or("Relay reported a run error").to_owned(),
+                    );
+                }
+                _ => {}
+            }
+        }
+        if !finished {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+
+    if text_started {
+        sink(vec![json!({"type": "TEXT_MESSAGE_END", "messageId": msg_id})], None);
+    }
+
+    let was_aborted = aborted.load(Ordering::Acquire);
+    let diff_patch = if run_error.is_none() && !was_aborted {
+        fetch_run_diff(req.endpoint, &relay_run_id)
+    } else {
+        None
+    };
+
+    if let Some(err) = run_error {
+        sink(vec![json!({"type": "RUN_ERROR", "message": err})], Some("Failed".into()));
+        return Ok(RelayTurnOutcome {
+            relay_run_id,
+            final_text,
+            diff_patch,
+            exit_code: Some(1),
+            aborted: was_aborted,
+        });
+    }
+
+    sink(
+        vec![json!({"type": "RUN_FINISHED", "threadId": req.krino_session, "runId": req.run_id.to_string(), "result": {"exitCode": exit_code.unwrap_or(0)}})],
+        Some("Finished".into()),
+    );
+    Ok(RelayTurnOutcome {
+        relay_run_id,
+        final_text,
+        diff_patch,
+        exit_code: Some(exit_code.unwrap_or(0)),
+        aborted: was_aborted,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+    };
+
+    /// Minimal mock relay: answers health, runs, events, diff.
+    /// Returns (port, handle). Each accepted connection is answered
+    /// once, in request order.
+    fn mock_relay() -> (u16, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            // Exactly the requests this test makes: health, dispatch,
+            // events, diff. (A wider loop would block on accept and
+            // hang the test's join.)
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                let _ = reader.read_line(&mut first);
+                let mut content_len: usize = 0;
+                let mut auth = String::new();
+                loop {
+                    let mut hline = String::new();
+                    if reader.read_line(&mut hline).unwrap_or(0) == 0 || hline.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = hline.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                        if k.trim().eq_ignore_ascii_case("authorization") {
+                            auth = v.trim().to_owned();
+                        }
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                if content_len > 0 {
+                    let _ = reader.read_exact(&mut body);
+                }
+                // Every relay request must carry the relay key.
+                assert_eq!(auth, "Bearer krino_relay_mock-secret", "relay request without relay key: {first}");
+                if first.starts_with("GET /relay/v1/health") {
+                    let b = r#"{"ok":true,"version":"0.7.0","relay_id":"relay-test-1"}"#;
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len());
+                } else if first.starts_with("POST /relay/v1/runs ") {
+                    // The dispatch must not carry a GitHub token in env.
+                    let body_str = String::from_utf8_lossy(&body);
+                    assert!(!body_str.contains("ghp_"), "dispatch body leaked a token outside the lease: {body_str}");
+                    let b = r#"{"relay_run_id":"rr-1","file_hashes":[{"path":"instructions.md","sha256":"abc"}],"status":"running"}"#;
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len());
+                } else if first.starts_with("GET /relay/v1/runs/rr-1/events") {
+                    let sse = "data: {\"type\":\"text\",\"delta\":\"Fixed bug cleanly.\"}\n\ndata: {\"type\":\"run.finished\",\"final_text\":\"Fixed bug cleanly.\",\"exit_code\":0}\n\n";
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}", sse.len());
+                } else if first.contains("/diff") {
+                    let b = r#"{"patch":"--- a/main.rs\n+++ b/main.rs\n+fixed\n"}"#;
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len());
+                } else if first.starts_with("GET /relay/v1/runs/rr-1") {
+                    let b = r#"{"relay_run_id":"rr-1","status":"finished","final_text":"Fixed bug cleanly.","exit_code":0}"#;
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len());
+                }
+                let _ = stream.flush();
+            }
+        });
+        (port, handle)
+    }
+
+    #[test]
+    fn relay_endpoint_rejects_plaintext_remote_and_operator_keys() {
+        let rt = RuntimeRow {
+            id: "relay-1".into(),
+            name: "Relay".into(),
+            driver: "relay".into(),
+            config: json!({"url": "http://relay.example.com:7879", "secret": "krino_relay_x"}),
+            tiers: Default::default(),
+            models: vec![],
+            status: json!({}),
+            builtin: false,
+            created_at: 0,
+            updated_at: 0,
+        };
+        assert!(RelayEndpoint::from_runtime(&rt, None).is_err());
+        let rt2 = RuntimeRow { config: json!({"url": "http://127.0.0.1:7879", "secret": "krino_mcp_x"}), ..rt.clone() };
+        // The endpoint itself does not police the key prefix (the
+        // relay does); the store-side config validation does.
+        assert!(RelayEndpoint::from_runtime(&rt2, None).is_ok());
+    }
+
+    #[test]
+    fn relay_client_dispatches_and_streams_a_turn() {
+        let (port, handle) = mock_relay();
+        let ep = RelayEndpoint::from_parts(&format!("http://127.0.0.1:{port}"), "krino_relay_mock-secret").unwrap();
+        let probe = probe_relay(&ep).unwrap();
+        assert_eq!(probe["ok"], true);
+        assert_eq!(probe["relay_id"], "relay-test-1");
+
+        let file = RelayProfileFile::new("instructions.md", "Be good.").unwrap();
+        let req = RelayRunRequest {
+            run_id: 9,
+            session_id: "s-relay".into(),
+            cwd: "/srv/repo".into(),
+            argv: vec!["fake-cli".into()],
+            env: vec![],
+            profile_files: vec![file],
+            prompt: "Fix main.rs".into(),
+            model: None,
+            flags: vec![],
+            allowed_dirs: vec![],
+            lease: None,
+        };
+        let dispatched = dispatch_run(&ep, &req).unwrap();
+        assert_eq!(dispatched.relay_run_id, "rr-1");
+        assert_eq!(dispatched.file_hashes.len(), 1);
+
+        let mut events = Vec::new();
+        let outcome = run_relay_turn(
+            RelayTurnRequest {
+                endpoint: &ep,
+                krino_session: "s-relay",
+                run_id: 9,
+                relay_run_id: &dispatched.relay_run_id,
+                directory: Some("/srv/repo"),
+            },
+            |_| {},
+            |_| {},
+            |ev, _| events.extend(ev),
+        )
+        .unwrap();
+        let _ = handle.join();
+        assert_eq!(outcome.final_text, "Fixed bug cleanly.");
+        assert_eq!(outcome.exit_code, Some(0));
+        assert!(outcome.diff_patch.as_deref().unwrap_or("").contains("+fixed"));
+        assert!(events.iter().any(|e| e["type"] == "TEXT_MESSAGE_CONTENT"));
+        assert!(events.iter().any(|e| e["type"] == "RUN_FINISHED"));
+    }
+}

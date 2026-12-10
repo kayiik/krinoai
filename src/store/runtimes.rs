@@ -5,12 +5,13 @@
 use super::*;
 use std::collections::BTreeMap;
 
-pub const RUNTIME_DRIVERS: [&str; 5] = [
+pub const RUNTIME_DRIVERS: [&str; 6] = [
     "copilot",
     "agency",
     "opencode-acp",
     "opencode-server",
     "custom-acp",
+    "relay",
 ];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -133,7 +134,7 @@ fn validate_env_name(name: &str) -> Result<()> {
 
 pub fn validate_runtime_config(driver: &str, raw: &Value, existing: Option<&Value>) -> Result<Value> {
     if !RUNTIME_DRIVERS.contains(&driver) {
-        return Err(bad("Unknown runtime type. Use copilot, agency, opencode-acp, opencode-server or custom-acp."));
+        return Err(bad("Unknown runtime type. Use copilot, agency, opencode-acp, opencode-server, custom-acp or relay."));
     }
     let obj = raw
         .as_object()
@@ -193,6 +194,56 @@ pub fn validate_runtime_config(driver: &str, raw: &Value, existing: Option<&Valu
                 }
                 if !clean_env.is_empty() {
                     out.insert("env".into(), json!(clean_env));
+                }
+            }
+            Ok(Value::Object(out))
+        }
+        "relay" => {
+            // A relay runtime references a machine by id; the machine
+            // carries the base URL and relay key. For local tests a
+            // direct `url` (+ `secret`/`secret_env`) may be given
+            // instead of a machine_id — never both a machine and a
+            // direct URL that disagree: the direct URL wins only when
+            // no machine_id is set.
+            let mut out = serde_json::Map::new();
+            if let Some(machine_id) = clean_opt_str(obj.get("machine_id"), 64)? {
+                if !crate::relay::machines::valid_machine_slug(&machine_id) {
+                    return Err(bad("machine_id must be a lowercase slug (a-z, 0-9, - or _)"));
+                }
+                out.insert("machine_id".into(), json!(machine_id));
+            }
+            if let Some(url) = clean_opt_str(obj.get("url"), 512)? {
+                let url = url.trim_end_matches('/').to_owned();
+                if !valid_server_url(&url) {
+                    return Err(bad("Relay URL must be loopback http://127.0.0.1:<port> / http://localhost:<port> or remote https://<host>"));
+                }
+                out.insert("url".into(), json!(url));
+            }
+            if out.get("machine_id").is_none() && out.get("url").is_none() {
+                return Err(bad("Relay runtime requires a machine_id (a registered relay machine) or a direct url"));
+            }
+            if let Some(cli) = clean_opt_str(obj.get("cli"), 1024)? {
+                out.insert("cli".into(), json!(cli));
+            }
+            if let Some(wd) = clean_opt_str(obj.get("default_workdir"), 1024)? {
+                out.insert("default_workdir".into(), json!(wd));
+            }
+            if let Some(env_name) = clean_opt_str(obj.get("secret_env"), 128)? {
+                validate_env_name(&env_name)?;
+                out.insert("secret_env".into(), json!(env_name));
+            }
+            let clear = obj.get("clear_secret").and_then(Value::as_bool).unwrap_or(false);
+            if let Some(new_secret) = clean_opt_str(obj.get("secret"), 4096)? {
+                if new_secret.chars().any(char::is_control) {
+                    return Err(bad("Secret cannot contain control characters"));
+                }
+                if !new_secret.starts_with("krino_relay_") {
+                    return Err(bad("A relay secret must be a krino_relay_... key minted on the relay host, never an operator token or operator MCP key"));
+                }
+                out.insert("secret".into(), json!(new_secret));
+            } else if !clear {
+                if let Some(prev) = existing.and_then(|e| e["secret"].as_str()).filter(|s| !s.is_empty()) {
+                    out.insert("secret".into(), json!(prev));
                 }
             }
             Ok(Value::Object(out))
@@ -271,7 +322,7 @@ impl RuntimeRow {
             .and_then(|v| v.as_str().map(|s| !s.is_empty()))
             .unwrap_or(false);
         if let Some(obj) = cfg.as_object_mut() {
-            if self.driver == "opencode-server" {
+            if self.driver == "opencode-server" || self.driver == "relay" {
                 obj.insert("has_secret".into(), json!(has_secret));
             }
         }
@@ -298,6 +349,12 @@ pub fn runtime_driver_specs() -> Value {
             "label": "OpenCode Server",
             "description": "Connect to your own running OpenCode server over loopback HTTP or remote HTTPS.",
             "capabilities": crate::runner::runtime::driver_capabilities("opencode-server"),
+        },
+        {
+            "driver": "relay",
+            "label": "Krino Relay",
+            "description": "Run an agent CLI on another machine via krino-relay over loopback HTTP or remote HTTPS. Zero-MCP first cut: prompt in, final text and diff out.",
+            "capabilities": crate::runner::runtime::driver_capabilities("relay"),
         },
         {
             "driver": "opencode-acp",

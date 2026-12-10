@@ -486,6 +486,30 @@ CREATE TABLE IF NOT EXISTS workflow_trust_grants(
   granted_by TEXT NOT NULL, granted_at INTEGER NOT NULL, expires_at INTEGER, revoked_at INTEGER);
 CREATE UNIQUE INDEX IF NOT EXISTS workflow_trust_grants_live
   ON workflow_trust_grants(workflow_id,definition_revision,workspace_id) WHERE revoked_at IS NULL;
+-- Relay slice (v1): a relay key is a labelled secret a Krino Relay
+-- host verifies, modelled exactly on operator MCP keys — the secret
+-- is returned once, only its sha256 is stored, max 20 active, per
+-- label revocable. A relay key never authenticates to the main desk
+-- or MCP; it only lets one relay host accept launches from the main
+-- Krino that holds the secret (see src/relay/).
+CREATE TABLE IF NOT EXISTS relay_keys(
+  id TEXT PRIMARY KEY, label TEXT NOT NULL, key_hash TEXT NOT NULL UNIQUE,
+  created_at INTEGER NOT NULL, last_used_at INTEGER, revoked_at INTEGER);
+CREATE UNIQUE INDEX IF NOT EXISTS relay_keys_active_label ON relay_keys(label COLLATE NOCASE)
+  WHERE revoked_at IS NULL;
+-- Relay slice (v1): machines are the remote hosts a relay runs on.
+-- `base_url` is loopback http (local/test only) or remote https —
+-- plaintext remote is refused by valid_server_url, because Krino
+-- has no TLS listener yet (see src/relay/protocol.rs). `secret` /
+-- `secret_env` hold the relay key for this machine (redacted from
+-- public reads, like runtime secrets). `fingerprint` is pinned on
+-- first successful health probe and must match afterwards.
+CREATE TABLE IF NOT EXISTS machines(
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, base_url TEXT NOT NULL,
+  auth_kind TEXT NOT NULL DEFAULT 'relay_key' CHECK(auth_kind IN ('relay_key')),
+  secret TEXT NOT NULL DEFAULT '', secret_env TEXT NOT NULL DEFAULT '',
+  fingerprint TEXT, last_seen_at INTEGER,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 "#;
 
 /// Events kept per session; older ones are pruned.
@@ -510,6 +534,11 @@ pub struct Store {
     /// (token, expires_at_ms). Never persisted; cleared on revoke.
     /// See src/store/connections.rs (`github_token`).
     pub(crate) github_tokens: Mutex<std::collections::HashMap<String, (String, i64)>>,
+    /// Relay launch leases, in memory only, keyed by sha256 of the
+    /// lease token: (lease token digest -> lease). Never persisted;
+    /// a restart drops every live lease, and main refuses any new
+    /// mint/dispatch for a dead lease. See src/relay/leases.rs.
+    pub(crate) relay_leases: Mutex<std::collections::HashMap<String, crate::relay::leases::RelayLease>>,
 }
 
 pub type Db = Arc<Store>;
@@ -917,6 +946,7 @@ impl Store {
             events,
             wake: Arc::new(Notify::new()),
             github_tokens: Mutex::new(std::collections::HashMap::new()),
+            relay_leases: Mutex::new(std::collections::HashMap::new()),
         }))
     }
 

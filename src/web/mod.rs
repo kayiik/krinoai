@@ -844,7 +844,7 @@ async fn create_runtime(State(app): State<Shared>, h: HeaderMap, Json(body): Jso
         let mut probe = Value::Null;
         if auto_probe {
             let settings = a.store.settings()?;
-            match crate::runner::runtime::probe_runtime(&rt, &settings) {
+            match crate::runner::runtime::probe_runtime_with_store(&rt, &settings, Some(&a.store)) {
                 Ok((status, models)) => {
                     probe = status.clone();
                     if let Ok(updated) = a.store.save_runtime_discovery(&rt.id, &status, models.as_deref()) {
@@ -897,7 +897,7 @@ async fn test_runtime(State(app): State<Shared>, h: HeaderMap, Path(id): Path<St
     blocking(move || {
         let rt = a.store.runtime(&id)?;
         let settings = a.store.settings()?;
-        match crate::runner::runtime::probe_runtime(&rt, &settings) {
+        match crate::runner::runtime::probe_runtime_with_store(&rt, &settings, Some(&a.store)) {
             Ok((status, models)) => {
                 let updated = a.store.save_runtime_discovery(&rt.id, &status, models.as_deref())?;
                 Ok(Json(json!({"ok": true, "runtime": updated.to_public_json(), "probe": status})))

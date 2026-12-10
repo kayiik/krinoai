@@ -369,6 +369,136 @@ pub fn revoke_all_operator_mcp_keys(store: &Store) -> Result<usize> {
     Ok(revoked)
 }
 
+/// One relay key, without its secret. A relay key is minted on the
+/// relay host (`krino-relay key --label <main-hostname>`) and pasted
+/// into the main Krino's machine record; it authenticates the relay
+/// host to main's launches and nothing else.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RelayKey {
+    pub id: String,
+    pub label: String,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+}
+
+/// Same bound as operator MCP keys: every request verifies against
+/// this table, so an unbounded set would be a cheap denial of service.
+pub const MAX_RELAY_KEYS: usize = 20;
+
+/// Mint a labelled relay key. The secret is returned once and never
+/// stored: only its sha256 is. Modelled exactly on
+/// [`generate_operator_mcp_key`]; the two key kinds are never
+/// interchangeable — a relay secret verifies against `relay_keys`
+/// only, an operator secret against `mcp_keys` only.
+pub fn generate_relay_key(store: &Store, label: &str) -> Result<(String, String)> {
+    let label = normalize_mcp_key_label(label)?;
+    let key = format!("krino_relay_{}", token());
+    let id = format!("rk-{}", token().chars().take(12).collect::<String>());
+    let db = store.db();
+    let active: i64 = db.query_row("SELECT COUNT(*) FROM relay_keys WHERE revoked_at IS NULL", [], |r| r.get(0))?;
+    if active as usize >= MAX_RELAY_KEYS {
+        return Err(bad(format!(
+            "At most {MAX_RELAY_KEYS} relay keys can be active; revoke one first"
+        )));
+    }
+    let taken: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM relay_keys WHERE label=?1 COLLATE NOCASE AND revoked_at IS NULL)",
+        [&label],
+        |r| r.get(0),
+    )?;
+    if taken {
+        return Err(bad(format!(
+            "An active relay key labelled \"{label}\" already exists; revoke it or pick another label"
+        )));
+    }
+    db.execute(
+        "INSERT INTO relay_keys(id,label,key_hash,created_at) VALUES(?1,?2,?3,?4)",
+        params![id, label, sha256_hex(&key), now_ms()],
+    )?;
+    Ok((key, id))
+}
+
+pub fn list_relay_keys(store: &Store) -> Result<Vec<RelayKey>> {
+    let db = store.db();
+    let mut st = db.prepare(
+        "SELECT id,label,created_at,last_used_at FROM relay_keys WHERE revoked_at IS NULL ORDER BY created_at,label",
+    )?;
+    let rows = st.query_map([], |r| {
+        Ok(RelayKey {
+            id: r.get(0)?,
+            label: r.get(1)?,
+            created_at: r.get(2)?,
+            last_used_at: r.get(3)?,
+        })
+    })?;
+    Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+}
+
+/// Verify a presented relay key. Returns the matching key so the
+/// relay can attribute the launch to the main host's label.
+pub fn verify_relay_key(store: &Store, presented: &str) -> Option<RelayKey> {
+    if presented.is_empty() || !presented.starts_with("krino_relay_") {
+        return None;
+    }
+    let hash = sha256_hex(presented);
+    let found = {
+        let db = store.db();
+        db.query_row(
+            "SELECT id,label,created_at,last_used_at FROM relay_keys WHERE key_hash=?1 AND revoked_at IS NULL",
+            [&hash],
+            |r| {
+                Ok(RelayKey {
+                    id: r.get(0)?,
+                    label: r.get(1)?,
+                    created_at: r.get(2)?,
+                    last_used_at: r.get(3)?,
+                })
+            },
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }?;
+    let stored: Option<String> = {
+        let db = store.db();
+        db.query_row("SELECT key_hash FROM relay_keys WHERE id=?1", [&found.id], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten()
+    };
+    if !stored.is_some_and(|s| crate::app::same_secret(&hash, &s)) {
+        return None;
+    }
+    let now = now_ms();
+    if found.last_used_at.is_none_or(|t| now.saturating_sub(t) > 60_000) {
+        let db = store.db();
+        let _ = db.execute("UPDATE relay_keys SET last_used_at=?1 WHERE id=?2", params![now, found.id]);
+    }
+    Some(found)
+}
+
+/// Revoke one relay key by id or label. Returns false when no active key matches.
+pub fn revoke_relay_key(store: &Store, id_or_label: &str) -> Result<bool> {
+    let now = now_ms();
+    let revoked = {
+        let db = store.db();
+        db.execute(
+            "UPDATE relay_keys SET revoked_at=?1 WHERE revoked_at IS NULL AND (id=?2 OR label=?2 COLLATE NOCASE)",
+            params![now, id_or_label],
+        )?
+    };
+    Ok(revoked > 0)
+}
+
+pub fn revoke_all_relay_keys(store: &Store) -> Result<usize> {
+    let now = now_ms();
+    let revoked = {
+        let db = store.db();
+        db.execute("UPDATE relay_keys SET revoked_at=?1 WHERE revoked_at IS NULL", params![now])?
+    };
+    Ok(revoked)
+}
+
 /// Simple login brute-force limiter (5 consecutive failures -> 15s cooldown).
 #[derive(Default)]
 pub struct LoginLimiter {
@@ -485,6 +615,34 @@ mod tests {
         drop(reopened);
         let again = Store::open(&dir.path().join("state")).unwrap();
         assert_eq!(list_operator_mcp_keys(&again).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn relay_keys_are_separate_from_operator_keys_and_revocable() {
+        let (store, _dir) = crate::store::test_store();
+        let (relay, relay_id) = generate_relay_key(&store, "main-host").unwrap();
+        assert!(relay.starts_with("krino_relay_"));
+        assert!(relay_id.starts_with("rk-"));
+        // A relay key verifies as a relay key only.
+        assert_eq!(verify_relay_key(&store, &relay).map(|k| k.label), Some("main-host".into()));
+        assert!(verify_operator_mcp_key(&store, &relay).is_none(), "a relay key must never verify as an operator key");
+        // An operator key verifies as an operator key only.
+        let (op, _) = generate_operator_mcp_key(&store, "default").unwrap();
+        assert!(verify_relay_key(&store, &op).is_none(), "an operator key must never verify as a relay key");
+        assert!(verify_operator_mcp_key(&store, &op).is_some());
+        // Labels are normalised and independently revocable; max 20.
+        assert_eq!(list_relay_keys(&store).unwrap().len(), 1);
+        assert!(revoke_relay_key(&store, "main-host").unwrap());
+        assert!(verify_relay_key(&store, &relay).is_none(), "the revoked relay key must stop working");
+        assert!(verify_operator_mcp_key(&store, &op).is_some(), "revoking a relay key must not touch operator keys");
+        assert!(generate_relay_key(&store, "Main-Host").is_ok(), "a revoked label can be reused");
+        while list_relay_keys(&store).unwrap().len() < MAX_RELAY_KEYS {
+            let label = format!("r{}", list_relay_keys(&store).unwrap().len());
+            generate_relay_key(&store, &label).unwrap();
+        }
+        assert!(generate_relay_key(&store, "one-too-many").is_err());
+        assert_eq!(revoke_all_relay_keys(&store).unwrap(), MAX_RELAY_KEYS);
+        assert!(list_relay_keys(&store).unwrap().is_empty());
     }
 
     #[test]

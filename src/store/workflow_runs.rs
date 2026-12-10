@@ -8043,7 +8043,8 @@ mod tests {
             Store::migrate(&conn).unwrap();
             let s = Store { conn: Mutex::new(conn), root: dir.path().into(),
                 events: broadcast::channel(1024).0, wake: Arc::new(Notify::new()),
-                github_tokens: Mutex::new(std::collections::HashMap::new()) };
+                github_tokens: Mutex::new(std::collections::HashMap::new()),
+                relay_leases: Mutex::new(std::collections::HashMap::new()) };
             s.ensure_builtins("copilot", &dir.path().join("assistant")).unwrap();
             let def = s.create_workflow(&json!({"name":"Launch note","definition":{"steps":[
                 mission("spec", &[]), gate("gate1", &["spec"], &["spec"])

@@ -222,6 +222,17 @@ pub fn driver_capabilities(driver: &str) -> Value {
             "supports_terminal": false,
             "discovers_models": true,
         }),
+        "relay" => json!({
+            "runtime": "relay",
+            "transport": "relay-https-sse",
+            "live_steering": true,
+            "autonomous_cli": true,
+            "remote_capable": true,
+            "supports_mcp": false,
+            "supports_skills": false,
+            "supports_terminal": false,
+            "discovers_models": false,
+        }),
         "agency" => json!({
             "runtime": "agency",
             "transport": "copilot-jsonl",
@@ -296,7 +307,23 @@ pub fn probe_runtime(
     rt: &crate::store::RuntimeRow,
     settings: &Settings,
 ) -> Result<(Value, Option<Vec<crate::store::RuntimeModel>>)> {
+    probe_runtime_with_store(rt, settings, None)
+}
+
+/// Same probe, with the store available so a `relay` runtime can
+/// resolve its machine (base URL + relay key). Without a store, a
+/// relay runtime probes only via a direct `url` in its config.
+pub fn probe_runtime_with_store(
+    rt: &crate::store::RuntimeRow,
+    settings: &Settings,
+    store: Option<&crate::store::Store>,
+) -> Result<(Value, Option<Vec<crate::store::RuntimeModel>>)> {
     match rt.driver.as_str() {
+        "relay" => {
+            let ep = super::super::relay::client::RelayEndpoint::from_runtime(rt, store)?;
+            let probe = super::super::relay::client::probe_relay(&ep)?;
+            Ok((probe, None))
+        }
         "opencode-server" => {
             let ep = super::opencode_server::OpenCodeEndpoint::from_runtime(rt)?;
             let (probe, models) = super::opencode_server::probe_and_discover(&ep)?;
