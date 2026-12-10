@@ -8,6 +8,7 @@ mod marketplace;
 mod mcp;
 mod relay;
 mod runner;
+mod secrets;
 mod service;
 mod store;
 mod tls;

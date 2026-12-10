@@ -148,8 +148,9 @@ impl Store {
                 let installation_id = conn
                     .installation_id
                     .ok_or_else(|| bad("GitHub App connection has no installation_id"))?;
+                let vault = self.secret_vault()?;
                 let db = self.db();
-                let key = Self::connection_secret_in(&db, connection_id, "app_private_key")?
+                let key = Self::connection_secret_in(&vault, &db, connection_id, "app_private_key")?
                     .ok_or_else(|| bad("GitHub App connection has no private key"))?;
                 let (token, expires) =
                     github::mint_installation_token(&app_id, &key, installation_id)?;

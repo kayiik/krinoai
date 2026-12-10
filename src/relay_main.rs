@@ -20,6 +20,7 @@ mod marketplace;
 mod mcp;
 mod relay;
 mod runner;
+mod secrets;
 mod store;
 mod tls;
 mod util;

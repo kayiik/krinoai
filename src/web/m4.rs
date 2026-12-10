@@ -703,8 +703,9 @@ async fn oauth_callback(
         let client_id = stored["client_id"].as_str().unwrap_or("").to_owned();
         let redirect_uri = stored["redirect_uri"].as_str().unwrap_or("").to_owned();
         let client_secret = {
+            let vault = a.store.secret_vault()?;
             let db = a.store.db();
-            Store::connection_secret_in(&db, &connection_id, "oauth_client_secret").ok().flatten()
+            Store::connection_secret_in(&vault, &db, &connection_id, "oauth_client_secret").ok().flatten()
         };
         let tokens = crate::github::exchange_oauth_code(
             &client_id,
@@ -740,8 +741,10 @@ async fn oauth_callback(
         let account_id = user.get("id").and_then(Value::as_i64).ok_or_else(|| {
             internal("GitHub /user returned no id")
         })?;
+        let vault = a.store.secret_vault()?;
         let row = a.store.tx(|c| {
             Store::complete_oauth_connection_in(
+                &vault,
                 c,
                 &connection_id,
                 &login,
@@ -819,12 +822,13 @@ async fn connection_webhook(
             }
         }
         let secret = {
+            let vault = a.store.secret_vault()?;
             let db = a.store.db();
             let row = Store::connection_in(&db, &id)?;
             if row.status == "revoked" {
                 return Err(Error::new(409, "CONNECTION_REVOKED", format!("Connection {id} was revoked")));
             }
-            Store::connection_secret_in(&db, &id, "webhook_secret")?
+            Store::connection_secret_in(&vault, &db, &id, "webhook_secret")?
         };
         let Some(secret) = secret else {
             return Err(Error::new(

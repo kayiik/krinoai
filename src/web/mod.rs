@@ -699,6 +699,11 @@ async fn get_settings(State(app): State<Shared>, h: HeaderMap) -> ApiResult {
         let mut v = settings_payload(&s)?;
         v["port"] = json!(a.port);
         v["detected"] = detected(&s);
+        // Honest encryption-at-rest status: "keyring", "keyfile",
+        // or "none" (no vault yet — the first secret write creates
+        // one). Never a secret value, only which backend holds the
+        // key.
+        v["secret_encryption"] = json!(a.store.secret_encryption_status());
         v["runtimes"] = Value::Array(a.store.runtimes_json()?);
         v["runtime_drivers"] = crate::store::runtime_driver_specs();
         Ok(Json(v))

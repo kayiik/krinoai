@@ -8,11 +8,13 @@
 //! account per workspace ever exists, even a revoked one, so a
 //! revoked account cannot be silently re-created under a new id.
 //!
-//! Secrets live in `connection_secrets` (same protection as runtime
-//! secrets: plaintext in Krino's local SQLite database, redacted from
-//! every public read). There is no separate vault yet; the UI says so
-//! honestly. The seam is `connection_secret_in` /
-//! `set_connection_secret_in` in this file — a vault plugs in there.
+//! Secrets live in `connection_secrets`, encrypted at rest with
+//! the per-state-folder vault in `crate::secrets` (AES-256-GCM;
+//! OS keyring where usable, else an owner-only key file — see
+//! `SecretVault`). They are redacted from every public read, and
+//! legacy plaintext rows are migrated to encrypted storage on
+//! first read. The seam is `connection_secret_in` /
+//! `set_connection_secret_in` in this file.
 //! Installation / OAuth access tokens are never stored at all: they
 //! live only in the in-memory cache in `Store::github_tokens`
 //! (55-minute TTL, cleared on revoke).
@@ -240,20 +242,52 @@ impl Store {
         Self::connection_in(&self.db(), id)
     }
 
+    /// The vault protecting this store's secrets, loaded (or
+    /// created) on demand from the state folder. Loading is cheap
+    /// (one keyring read or one key-file read) and secrets are
+    /// read/written rarely, so no vault is cached on the store.
+    pub fn secret_vault(&self) -> Result<crate::secrets::SecretVault> {
+        crate::secrets::SecretVault::load(&self.root)
+    }
+
+    /// Honest encryption status for the settings surface:
+    /// `keyring`, `keyfile`, or `none` (no vault yet). Never
+    /// creates a vault as a side effect.
+    pub fn secret_encryption_status(&self) -> &'static str {
+        crate::secrets::vault_status(&self.root)
+    }
+
+    /// Read a stored secret, decrypted. A legacy plaintext row
+    /// migrates to encrypted storage on the spot, so old rows
+    /// disappear one read at a time without a bulk migration.
     pub(crate) fn connection_secret_in(
+        vault: &crate::secrets::SecretVault,
         c: &Connection,
         connection_id: &str,
         secret_kind: &str,
     ) -> Result<Option<String>> {
-        Ok(c.query_row(
-            "SELECT secret_value FROM connection_secrets WHERE connection_id=?1 AND secret_kind=?2",
-            params![connection_id, secret_kind],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()?)
+        let stored: Option<String> = c
+            .query_row(
+                "SELECT secret_value FROM connection_secrets WHERE connection_id=?1 AND secret_kind=?2",
+                params![connection_id, secret_kind],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        let Some(stored) = stored else { return Ok(None) };
+        let (plain, legacy) = vault.decrypt(&stored)?;
+        if legacy {
+            c.execute(
+                "UPDATE connection_secrets SET secret_value=?3 WHERE connection_id=?1 AND secret_kind=?2",
+                params![connection_id, secret_kind, vault.encrypt(&plain)?],
+            )?;
+        }
+        Ok(Some(plain))
     }
 
+    /// Store a secret, encrypted at rest. The stored value never
+    /// holds the plaintext.
     pub(crate) fn set_connection_secret_in(
+        vault: &crate::secrets::SecretVault,
         c: &Connection,
         connection_id: &str,
         secret_kind: &str,
@@ -262,10 +296,11 @@ impl Store {
         if !CONNECTION_SECRET_KINDS.contains(&secret_kind) {
             return Err(bad(format!("Unknown secret kind {secret_kind}")));
         }
+        let stored = vault.encrypt(secret_value)?;
         c.execute(
             "INSERT INTO connection_secrets(connection_id,secret_kind,secret_value) VALUES(?1,?2,?3)
              ON CONFLICT(connection_id,secret_kind) DO UPDATE SET secret_value=excluded.secret_value",
-            params![connection_id, secret_kind, secret_value],
+            params![connection_id, secret_kind, stored],
         )?;
         Ok(())
     }
@@ -387,12 +422,14 @@ impl Store {
     /// the same account (either auth kind) is 409 CONNECTION_EXISTS
     /// naming the existing id, revoked rows included.
     pub fn create_connection(&self, body: &Value, actor: &str) -> Result<ConnectionRow> {
-        let row = self.tx(|c| Self::create_connection_in(c, body, actor))?;
+        let vault = self.secret_vault()?;
+        let row = self.tx(|c| Self::create_connection_in(&vault, c, body, actor))?;
         self.notify();
         Ok(row)
     }
 
     pub(crate) fn create_connection_in(
+        vault: &crate::secrets::SecretVault,
         c: &Connection,
         body: &Value,
         actor: &str,
@@ -511,7 +548,7 @@ impl Store {
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| bad("private_key is required for a GitHub App connection"))?;
-            Self::set_connection_secret_in(c, &id, "app_private_key", private_key.trim())?;
+            Self::set_connection_secret_in(vault, c, &id, "app_private_key", private_key.trim())?;
         }
         if auth_kind == "oauth" && account_login.is_none() {
             // A pending OAuth row has no account yet: it is suspended
@@ -526,7 +563,7 @@ impl Store {
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
         {
-            Self::set_connection_secret_in(c, &id, "webhook_secret", secret.trim())?;
+            Self::set_connection_secret_in(vault, c, &id, "webhook_secret", secret.trim())?;
         }
         Self::audit_in(
             c,
@@ -541,6 +578,7 @@ impl Store {
     /// Complete a pending OAuth connection after the callback verified
     /// the account via GET /user. Only the refresh token is stored.
     pub(crate) fn complete_oauth_connection_in(
+        vault: &crate::secrets::SecretVault,
         c: &Connection,
         id: &str,
         account_login: &str,
@@ -585,9 +623,9 @@ impl Store {
             "UPDATE connections SET account_login=?2, account_id=?3, status='active', last_verified_at=?4, last_error=NULL, updated_at=?4 WHERE id=?1",
             params![id, account_login, account_id, now],
         )?;
-        Self::set_connection_secret_in(c, id, "oauth_refresh_token", refresh_token)?;
+        Self::set_connection_secret_in(vault, c, id, "oauth_refresh_token", refresh_token)?;
         if let Some(secret) = client_secret.filter(|s| !s.is_empty()) {
-            Self::set_connection_secret_in(c, id, "oauth_client_secret", secret)?;
+            Self::set_connection_secret_in(vault, c, id, "oauth_client_secret", secret)?;
         }
         Self::audit_in(
             c,
@@ -713,6 +751,7 @@ impl Store {
         if secret_value.trim().is_empty() || secret_value.len() > 16_384 {
             return Err(bad("secret must be 1..=16384 characters"));
         }
+        let vault = self.secret_vault()?;
         self.tx(|c| {
             let row = Self::connection_in(c, id)?;
             if row.status == "revoked" {
@@ -722,7 +761,7 @@ impl Store {
                     format!("Connection {id} was revoked"),
                 ));
             }
-            Self::set_connection_secret_in(c, id, secret_kind, secret_value.trim())?;
+            Self::set_connection_secret_in(&vault, c, id, secret_kind, secret_value.trim())?;
             Self::audit_in(c, actor, "connection.rotate_secret", id, secret_kind)?;
             Ok(())
         })?;
@@ -1406,6 +1445,7 @@ impl Store {
                 row.workspace_id,
             )
         };
+        let vault = self.secret_vault()?;
         let minted: Result<(String, i64, Option<String>)> = (|| {
             let db = self.db();
             match auth_kind.as_str() {
@@ -1413,7 +1453,7 @@ impl Store {
                     let app_id = app_id.ok_or_else(|| bad("GitHub App connection has no app_id"))?;
                     let installation_id = installation_id
                         .ok_or_else(|| bad("GitHub App connection has no installation_id"))?;
-                    let key = Self::connection_secret_in(&db, connection_id, "app_private_key")?
+                    let key = Self::connection_secret_in(&vault, &db, connection_id, "app_private_key")?
                         .ok_or_else(|| bad("GitHub App connection has no private key"))?;
                     let (token, expires) =
                         github::mint_installation_token(&app_id, &key, installation_id)?;
@@ -1423,8 +1463,9 @@ impl Store {
                     let client_id = client_id
                         .ok_or_else(|| bad("OAuth connection has no client_id"))?;
                     let client_secret =
-                        Self::connection_secret_in(&db, connection_id, "oauth_client_secret")?;
+                        Self::connection_secret_in(&vault, &db, connection_id, "oauth_client_secret")?;
                     let refresh = Self::connection_secret_in(
+                        &vault,
                         &db,
                         connection_id,
                         "oauth_refresh_token",
@@ -1459,7 +1500,7 @@ impl Store {
         };
         if let Some(refresh) = new_refresh {
             let db = self.db();
-            let _ = Self::set_connection_secret_in(&db, connection_id, "oauth_refresh_token", &refresh);
+            let _ = Self::set_connection_secret_in(&vault, &db, connection_id, "oauth_refresh_token", &refresh);
         }
         self.github_tokens
             .lock()
@@ -1755,7 +1796,8 @@ mod tests {
         // Revoke deleted the secrets and kept the row for audit.
         let revoked = s.connection(&row.id).unwrap();
         assert_eq!(revoked.status, "revoked");
-        assert!(Store::connection_secret_in(&s.db(), &row.id, "app_private_key")
+        let vault = s.secret_vault().unwrap();
+        assert!(Store::connection_secret_in(&vault, &s.db(), &row.id, "app_private_key")
             .unwrap()
             .is_none());
         assert!(s.verify_audit().unwrap().is_ok());
@@ -1779,6 +1821,58 @@ mod tests {
         let after = s.connection(&row.id).unwrap();
         assert_eq!(after.status, "active");
         assert!(after.last_error.is_some());
+    }
+
+    #[test]
+    fn secrets_are_encrypted_at_rest_and_legacy_rows_migrate_on_read() {
+        let (s, d) = test_store();
+        let ws = workspace(&s, &d);
+        let row = s.create_connection(&app_body(ws), "operator").unwrap();
+        // The stored row holds ciphertext, never the key.
+        let raw: String = s
+            .db()
+            .query_row(
+                "SELECT secret_value FROM connection_secrets WHERE connection_id=?1 AND secret_kind='app_private_key'",
+                [&row.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(raw.starts_with("enc:v1:"), "stored secret must be encrypted: {raw}");
+        assert!(!raw.contains("AAAA"));
+        // Reading it back still yields the plaintext.
+        let vault = s.secret_vault().unwrap();
+        assert_eq!(
+            Store::connection_secret_in(&vault, &s.db(), &row.id, "app_private_key")
+                .unwrap()
+                .as_deref(),
+            Some("-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----")
+        );
+        // A legacy verbatim row decrypts on read and is encrypted
+        // in place by that read (the fixture has no webhook secret
+        // yet, so insert the legacy row directly).
+        s.db()
+            .execute(
+                "INSERT OR REPLACE INTO connection_secrets(connection_id,secret_kind,secret_value) VALUES(?1,'webhook_secret','legacy-webhook-secret')",
+                [&row.id],
+            )
+            .unwrap();
+        assert_eq!(
+            Store::connection_secret_in(&vault, &s.db(), &row.id, "webhook_secret")
+                .unwrap()
+                .as_deref(),
+            Some("legacy-webhook-secret")
+        );
+        let migrated: String = s
+            .db()
+            .query_row(
+                "SELECT secret_value FROM connection_secrets WHERE connection_id=?1 AND secret_kind='webhook_secret'",
+                [&row.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(migrated.starts_with("enc:v1:"), "legacy row must be encrypted after one read");
+        // The settings surface reports the honest backend.
+        assert_eq!(s.secret_encryption_status(), "keyfile");
     }
 
     #[test]
