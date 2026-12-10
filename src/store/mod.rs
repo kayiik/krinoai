@@ -193,7 +193,39 @@ CREATE TABLE IF NOT EXISTS workflow_step_runs(
   generation INTEGER NOT NULL DEFAULT 1, attempt INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL,
   task_id INTEGER, decision_id TEXT, note TEXT, output_summary TEXT,
   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, completed_at INTEGER,
-  revises_task_id INTEGER, UNIQUE(run_id,step_key,generation,attempt));
+  revises_task_id INTEGER,
+  -- Slice 3.6: loop iteration this row belongs to (1 outside a loop),
+  -- split branch key ('' outside a split; the branch index within it),
+  -- enclosing loop/split step key, and the row's input JSON (a branch
+  -- item, or a loop iteration's feedback) so a re-materialisation after
+  -- resume or send-back renders the same brief. The UNIQUE keeps the
+  -- 3.3 guarantee: branch_key is '' (never NULL) so two rows for one
+  -- step, iteration and generation still collide.
+  iteration INTEGER NOT NULL DEFAULT 1, branch_key TEXT NOT NULL DEFAULT '',
+  parent_step_key TEXT, input TEXT,
+  UNIQUE(run_id,step_key,branch_key,iteration,generation,attempt));
+-- Slice 3.6: durable wait subscriptions (ontology p.25). A wait step
+-- creates one row per step row (one generation of the wait): event_key
+-- + correlation_key (which ticket, thread, campaign or run it
+-- concerns), an optional deadline in epoch ms, and a status of active
+-- | delivered | expired | cancelled. Subscriptions survive restarts;
+-- the full event bus (external Connection sources, triggers) arrives
+-- in slice 3.9 — for now only internal emits via `emit_workflow_event`
+-- deliver into them. A delivery is one matched event for one
+-- subscription; the (subscription_id, event_id) UNIQUE is the dedup:
+-- a re-delivered event id never wakes a run twice.
+CREATE TABLE IF NOT EXISTS event_subscriptions(
+  id TEXT PRIMARY KEY, run_id TEXT NOT NULL, step_row_id INTEGER NOT NULL,
+  step_key TEXT NOT NULL,
+  event_key TEXT NOT NULL, correlation_key TEXT, deadline_ms INTEGER,
+  status TEXT NOT NULL, created_at INTEGER NOT NULL, delivered_at INTEGER,
+  UNIQUE(run_id,step_row_id));
+CREATE TABLE IF NOT EXISTS event_deliveries(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, subscription_id TEXT NOT NULL,
+  event_id TEXT NOT NULL, payload TEXT NOT NULL, delivered_at INTEGER NOT NULL,
+  UNIQUE(subscription_id,event_id));
+CREATE INDEX IF NOT EXISTS event_subscriptions_run ON event_subscriptions(run_id,status);
+CREATE INDEX IF NOT EXISTS event_deliveries_subscription ON event_deliveries(subscription_id,delivered_at);
 -- Slice 3.3: one Attempt of one Task. A transient retry is a new row for
 -- the same task (attempt_no + 1); feedback-driven rework is a new task,
 -- never a new row here. run_id is the native runs row the attempt
@@ -782,6 +814,35 @@ impl Store {
                    decision_id,note,output_summary,created_at,updated_at,completed_at,refs,route,script_receipt,revises_task_id)
                    SELECT id,run_id,step_key,kind,attempt,1,status,task_id,decision_id,note,output_summary,
                    created_at,updated_at,completed_at,refs,route,script_receipt,NULL FROM workflow_step_runs;
+                 DROP TABLE workflow_step_runs;
+                 ALTER TABLE workflow_step_runs_new RENAME TO workflow_step_runs;",
+            )?;
+        }
+        // Slice 3.6: loop iterations and split branches share one step
+        // key across rows, so the UNIQUE must tell them apart (iteration
+        // for loop bodies, branch_key for split branches). A plain ALTER
+        // cannot change the UNIQUE constraint, so databases without the
+        // iteration column get a table rebuild (same columns, same rows,
+        // same ids; iteration 1, no branch, no parent, no input for old
+        // rows). This runs after the 3.3 rebuild above, so generation
+        // and the ALTER-added columns already exist for the copy.
+        if !has_column("workflow_step_runs", "iteration")? {
+            conn.execute_batch(
+                "CREATE TABLE workflow_step_runs_new(
+                   id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, step_key TEXT NOT NULL,
+                   kind TEXT NOT NULL, generation INTEGER NOT NULL DEFAULT 1, attempt INTEGER NOT NULL DEFAULT 1,
+                   status TEXT NOT NULL, task_id INTEGER, decision_id TEXT, note TEXT, output_summary TEXT,
+                   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, completed_at INTEGER,
+                   refs TEXT, route TEXT, script_receipt TEXT, revises_task_id INTEGER,
+                   iteration INTEGER NOT NULL DEFAULT 1, branch_key TEXT NOT NULL DEFAULT '',
+                   parent_step_key TEXT, input TEXT,
+                   UNIQUE(run_id,step_key,branch_key,iteration,generation,attempt));
+                 INSERT INTO workflow_step_runs_new(id,run_id,step_key,kind,generation,attempt,status,task_id,
+                   decision_id,note,output_summary,created_at,updated_at,completed_at,refs,route,script_receipt,revises_task_id,
+                   iteration,branch_key,parent_step_key,input)
+                   SELECT id,run_id,step_key,kind,generation,attempt,status,task_id,decision_id,note,output_summary,
+                   created_at,updated_at,completed_at,refs,route,script_receipt,revises_task_id,
+                   1,'',NULL,NULL FROM workflow_step_runs;
                  DROP TABLE workflow_step_runs;
                  ALTER TABLE workflow_step_runs_new RENAME TO workflow_step_runs;",
             )?;
@@ -1858,6 +1919,70 @@ mod tests {
                 [],
             )
             .is_err());
+        drop(store);
+        assert!(Store::open(&root).is_ok(), "the migration is idempotent");
+    }
+
+    /// Slice 3.6: a database made before the iteration and branch
+    /// columns existed gets its workflow_step_runs rebuilt with
+    /// iteration 1, no branch, and the extended UNIQUE.
+    #[test]
+    fn workflow_step_runs_migration_adds_iteration_and_branch_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("state");
+        std::fs::create_dir_all(&root).unwrap();
+        {
+            let conn = rusqlite::Connection::open(root.join("krino.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE workflow_step_runs(
+                   id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, step_key TEXT NOT NULL, kind TEXT NOT NULL,
+                   generation INTEGER NOT NULL DEFAULT 1, attempt INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL,
+                   task_id INTEGER, decision_id TEXT, note TEXT, output_summary TEXT,
+                   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, completed_at INTEGER,
+                   refs TEXT, route TEXT, script_receipt TEXT, revises_task_id INTEGER,
+                   UNIQUE(run_id,step_key,generation,attempt));",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO workflow_step_runs(run_id,step_key,kind,generation,attempt,status,created_at,updated_at) VALUES('r1','spec','mission',1,1,'done',10,10)",
+                [],
+            )
+            .unwrap();
+        }
+        let store = Store::open(&root).unwrap();
+        let rows: Vec<(String, i64, String)> = store
+            .db()
+            .prepare("SELECT step_key,iteration,branch_key FROM workflow_step_runs ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(rows, vec![("spec".to_string(), 1, String::new())]);
+        // The same step and generation fits at a new iteration; the
+        // same iteration does not.
+        store
+            .db()
+            .execute(
+                "INSERT INTO workflow_step_runs(run_id,step_key,kind,generation,attempt,status,created_at,updated_at,iteration,branch_key) VALUES('r1','spec','mission',1,1,'waiting',30,30,2,'')",
+                [],
+            )
+            .unwrap();
+        assert!(store
+            .db()
+            .execute(
+                "INSERT INTO workflow_step_runs(run_id,step_key,kind,generation,attempt,status,created_at,updated_at,iteration,branch_key) VALUES('r1','spec','mission',1,1,'waiting',30,30,2,'')",
+                [],
+            )
+            .is_err());
+        // A branch row shares the step key but not the branch key.
+        store
+            .db()
+            .execute(
+                "INSERT INTO workflow_step_runs(run_id,step_key,kind,generation,attempt,status,created_at,updated_at,iteration,branch_key) VALUES('r1','spec','mission',1,1,'waiting',30,30,1,'0')",
+                [],
+            )
+            .unwrap();
         drop(store);
         assert!(Store::open(&root).is_ok(), "the migration is idempotent");
     }
