@@ -785,7 +785,7 @@ impl Runner {
                 eprintln!("krino: workflow trigger sweep failed: {}", error.message);
             }
         }
-        self.store.materialize_routines(now_ms(), &crate::clock::local::OsLocalZone)?;
+        self.store.materialize_scheduled(now_ms(), &crate::clock::local::OsLocalZone)?;
         // Slice 3.11: reconcile dispatched external intents before
         // any retry can act again — a settled receipt confirms the
         // intent, so the tick never re-executes an effect that
@@ -832,9 +832,11 @@ impl Runner {
                 self.dispatch_task(candidate)?;
             }
         }
-        // 3. Due schedules.
+        // 3. Due schedules (legacy session/task target only; the
+        // unified materialiser above already started the workflow
+        // runs due workflow-target schedules owe).
         let mut schedule_error = None;
-        for sc in self.store.due_schedules()? {
+        for sc in self.store.due_schedules()?.into_iter().filter(|sc| sc.target_kind != "workflow") {
             if self.store.hold_stale_authorized_work("schedule",&sc.id)? { continue; }
             if self.busy() >= max {
                 break;
@@ -5505,7 +5507,8 @@ mod tests {
                             scheduled=Some(r.store.create_schedule(NewSchedule {
                                 name:"Approved later".into(),prompt:"Work".into(),workspace:project.to_string_lossy().into(),
                                 spec:json!({"kind":"interval","every":"5m"}),tool:None,model:None,permissions:None,
-                                made_by:Some("operator".into()),creator_session:None,agent_id:Some("writer".into())
+                                made_by:Some("operator".into()),creator_session:None,agent_id:Some("writer".into()),
+                                ..Default::default()
                             })?.id);
                         },
                         "session" => {

@@ -637,6 +637,7 @@ fn dispatch(app: &Shared, me: &SessionRow, name: &str, args: &Value, native_run:
                     made_by: Some("agent".into()),
                     creator_session: Some(me.id.clone()),
                     agent_id: me.agent_id.clone(),
+                    ..Default::default()
                 })?;
                 event(app, &me.id, "krino.schedule", json!({"action": "created", "id": row.id, "name": row.name}));
                 return Ok(Out::Json(row.schedule_json()));
@@ -1194,6 +1195,7 @@ mod tests {
                 made_by: Some("operator".into()),
                 creator_session: None,
                 agent_id: None,
+                ..Default::default()
             })
             .unwrap();
         let (_, listed) = call_tool(&app, Bound::Session(me.clone()), "list_schedules", json!({}));

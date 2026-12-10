@@ -280,7 +280,7 @@ fn router_with_ui_source(app: Shared, source: UiSource) -> Router {
         .route("/api/questions/{set}/start", post(start_implementation))
         .route("/api/mail", post(post_mail))
         .route("/api/knowledge", get(knowledge).post(add_knowledge))
-        .route("/api/schedules", post(create_schedule))
+        .route("/api/schedules", get(list_schedules).post(create_schedule))
         .route("/api/schedules/{id}", post(patch_schedule).delete(delete_schedule))
         .route("/api/settings", get(get_settings).post(post_settings))
         .route("/api/runtimes", get(list_runtimes).post(create_runtime))
@@ -1396,17 +1396,52 @@ async fn add_knowledge(State(app): State<Shared>, h: HeaderMap, Json(b): Json<Va
     .await
 }
 
+/// Slice 3.12: the one global schedules view — legacy schedules
+/// and routines (the user-facing name for a scheduled workflow
+/// where they already exist) in a single list, across projects.
+async fn list_schedules(State(app): State<Shared>, h: HeaderMap) -> ApiResult {
+    operator(&app, &h)?;
+    let a = app.clone();
+    blocking(move || Ok(Json(a.store.schedules_global_json()?))).await
+}
+
 async fn create_schedule(State(app): State<Shared>, h: HeaderMap, Json(b): Json<Value>) -> ApiResult {
     operator(&app, &h)?;
     let a = app.clone();
     blocking(move || {
-        let every = b["every_minutes"].as_i64().ok_or_else(|| bad("every_minutes is required"))?;
-        let spec = json!({"kind": "interval", "every": format!("{every}m"),
-            "fresh_conversation": b["fresh_conversation"].as_bool().unwrap_or(true)});
+        // Slice 3.12: a repeat object (interval/daily/weekly/cron)
+        // replaces the legacy every_minutes-only spec, and a
+        // workflow target replaces the session prompt.
+        let target_kind = b["target_kind"].as_str().unwrap_or("task").to_owned();
+        let mut spec = if let Some(repeat) = b.get("repeat").filter(|v| v.is_object()) {
+            repeat.clone()
+        } else {
+            let every = b["every_minutes"].as_i64().ok_or_else(|| bad("every_minutes or repeat is required"))?;
+            json!({"kind": "interval", "every": format!("{every}m"),
+                "fresh_conversation": b["fresh_conversation"].as_bool().unwrap_or(true)})
+        };
+        if spec.get("fresh_conversation").is_none() {
+            spec["fresh_conversation"] = json!(b["fresh_conversation"].as_bool().unwrap_or(true));
+        }
+        if let Some(inputs) = b.get("inputs") {
+            spec["inputs"] = inputs.clone();
+        }
+        let workflow_id = b["workflow_id"].as_str().map(str::to_owned);
+        if target_kind == "workflow" {
+            spec["target_kind"] = json!("workflow");
+            if let Some(workflow_id) = &workflow_id {
+                spec["workflow_id"] = json!(workflow_id);
+            }
+        }
+        let prompt = if target_kind == "workflow" {
+            b["prompt"].as_str().unwrap_or("").to_owned()
+        } else {
+            req_str(&b, "prompt")?.to_owned()
+        };
         let agent = work_agent(&a.store, &b)?;
         let row = a.store.create_schedule(NewSchedule {
             name: req_str(&b, "name")?.to_owned(),
-            prompt: req_str(&b, "prompt")?.to_owned(),
+            prompt,
             workspace: work_folder(&a.store, &b, agent.as_ref())?,
             spec,
             // Only what the operator sets for this schedule; the rest comes from its agent.
@@ -1416,6 +1451,8 @@ async fn create_schedule(State(app): State<Shared>, h: HeaderMap, Json(b): Json<
             made_by: Some("operator".into()),
             creator_session: None,
             agent_id: agent.map(|g| g.id),
+            workflow_id,
+            target_kind: Some(target_kind),
         })?;
         Ok(Json(json!({"schedule": row.to_json()})))
     })
@@ -3451,7 +3488,8 @@ mod admission_tests {
         let schedule = app.store.create_schedule(NewSchedule {
             name:"Delayed".into(),prompt:"Later work".into(),workspace:dir.path().to_string_lossy().into(),
             spec:json!({"kind":"interval","every":"5m"}),tool:None,model:None,permissions:None,
-            made_by:Some("operator".into()),creator_session:None,agent_id:Some("coder".into())
+            made_by:Some("operator".into()),creator_session:None,agent_id:Some("coder".into()),
+            ..Default::default()
         }).unwrap();
         let expected = Store::mutation_authority_in(&app.store.db()).unwrap();
         app.store.update_agent("coder",&json!({"permissions":"read-only"}),"operator").unwrap();

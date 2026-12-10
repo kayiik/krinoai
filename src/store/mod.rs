@@ -163,7 +163,12 @@ CREATE TABLE IF NOT EXISTS schedules(
   spec TEXT NOT NULL, every_minutes INTEGER NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
   revision INTEGER NOT NULL DEFAULT 1, tool TEXT, model TEXT, permissions TEXT, made_by TEXT,
   creator_session TEXT, session_id TEXT, next_run_at INTEGER, last_run_at INTEGER,
-  failures INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
+  failures INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL,
+  -- Slice 3.12: what the schedule starts — a session/task
+  -- (`task`, the legacy behaviour) or a workflow run
+  -- (`workflow`, with `workflow_id`). A scheduled workflow run
+  -- needs no mission.
+  workflow_id TEXT, target_kind TEXT NOT NULL DEFAULT 'task');
 CREATE TABLE IF NOT EXISTS events(
   id INTEGER PRIMARY KEY, at INTEGER NOT NULL, session_id TEXT, run_id INTEGER, type TEXT NOT NULL,
   data TEXT NOT NULL,
@@ -935,6 +940,9 @@ impl Store {
             ("tasks", "inherited_fields", "INTEGER NOT NULL DEFAULT 0"),
             ("runs", "resolved_model", "TEXT"),
             ("schedules", "blocked_reason", "TEXT"),
+            // Slice 3.12: schedules gain a workflow target.
+            ("schedules", "workflow_id", "TEXT"),
+            ("schedules", "target_kind", "TEXT NOT NULL DEFAULT 'task'"),
             ("workflow_step_runs", "script_receipt", "TEXT"),
             ("tasks", "refs", "TEXT"),
             ("tasks", "route", "TEXT"),

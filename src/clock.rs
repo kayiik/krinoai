@@ -26,6 +26,177 @@ pub enum Repeat {
         minute: u8,
         timezone: Zone,
     },
+    /// Slice 3.12: every day at one wall-clock time, in the named
+    /// zone. Slot computation delegates to the weekly machinery
+    /// with all seven weekdays; the kind round-trips as `daily`.
+    Daily {
+        hour: u8,
+        minute: u8,
+        timezone: Zone,
+    },
+    /// Slice 3.12: a five-field cron expression
+    /// (`minute hour day-of-month month weekday`, `*`, lists,
+    /// ranges and steps; weekday 0 and 7 are both Sunday). The
+    /// parsed sets are kept alongside the original text so
+    /// `to_json` round-trips exactly what the operator wrote.
+    Cron {
+        expr: CronExpr,
+        timezone: Zone,
+    },
+}
+
+/// Slice 3.12: a parsed five-field cron expression. Weekdays are
+/// normalised to 1..=7 (Monday..Sunday); `dom_restricted` /
+/// `dow_restricted` record whether that field was `*`, for the
+/// standard cron rule that a restricted day-of-month OR a restricted
+/// weekday matches when both are restricted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CronExpr {
+    pub minutes: Vec<u8>,
+    pub hours: Vec<u8>,
+    pub days_of_month: Vec<u8>,
+    pub months: Vec<u8>,
+    pub days_of_week: Vec<u8>,
+    pub dom_restricted: bool,
+    pub dow_restricted: bool,
+    pub expr: String,
+}
+
+fn parse_cron_field(text: &str, min: u8, max: u8) -> Result<(Vec<u8>, bool)> {
+    let mut values: Vec<u8> = Vec::new();
+    let mut restricted = false;
+    for part in text.split(',') {
+        if part.is_empty() {
+            return Err(bad("cron fields must not be empty"));
+        }
+        if part != "*" {
+            restricted = true;
+        }
+        let (range, step) = match part.split_once('/') {
+            Some((range, step)) => {
+                let step: u8 = step
+                    .parse()
+                    .map_err(|_| bad("cron step must be a positive integer"))?;
+                if step == 0 {
+                    return Err(bad("cron step must be a positive integer"));
+                }
+                (range, step)
+            }
+            None => (part, 1),
+        };
+        let (lo, hi) = if range == "*" {
+            (min, max)
+        } else if let Some((a, b)) = range.split_once('-') {
+            (
+                a.parse().map_err(|_| bad("cron range bounds must be integers"))?,
+                b.parse().map_err(|_| bad("cron range bounds must be integers"))?,
+            )
+        } else {
+            let v: u8 = range
+                .parse()
+                .map_err(|_| bad("cron field values must be integers"))?;
+            (v, v)
+        };
+        if lo < min || hi > max || lo > hi {
+            return Err(bad(format!(
+                "cron field {text} is outside {min}..={max}"
+            )));
+        }
+        let mut v = lo;
+        while v <= hi {
+            values.push(v);
+            match v.checked_add(step) {
+                Some(next) if next <= hi => v = next,
+                _ => break,
+            }
+        }
+    }
+    values.sort_unstable();
+    values.dedup();
+    Ok((values, restricted))
+}
+
+pub fn parse_cron_expr(text: &str) -> Result<CronExpr> {
+    let fields: Vec<&str> = text.split_whitespace().collect();
+    if fields.len() != 5 {
+        return Err(bad(
+            "cron expr must have five fields: minute hour day-of-month month weekday",
+        ));
+    }
+    let (minutes, _) = parse_cron_field(fields[0], 0, 59)?;
+    let (hours, _) = parse_cron_field(fields[1], 0, 23)?;
+    let (days_of_month, dom_restricted) = parse_cron_field(fields[2], 1, 31)?;
+    let (months, _) = parse_cron_field(fields[3], 1, 12)?;
+    let (mut days_of_week, dow_restricted) = parse_cron_field(fields[4], 0, 7)?;
+    for day in days_of_week.iter_mut() {
+        if *day == 0 {
+            *day = 7;
+        }
+    }
+    days_of_week.sort_unstable();
+    days_of_week.dedup();
+    Ok(CronExpr {
+        minutes,
+        hours,
+        days_of_month,
+        months,
+        days_of_week,
+        dom_restricted,
+        dow_restricted,
+        expr: text.to_owned(),
+    })
+}
+
+impl CronExpr {
+    fn matches_day(&self, date: Date) -> bool {
+        if !self.months.contains(&u8::from(date.month())) {
+            return false;
+        }
+        let dom = self.days_of_month.contains(&date.day());
+        let dow = self.days_of_week.contains(&date.weekday().number_from_monday());
+        match (self.dom_restricted, self.dow_restricted) {
+            (true, true) => dom || dow,
+            (true, false) => dom,
+            (false, true) => dow,
+            (false, false) => true,
+        }
+    }
+
+    fn times(&self) -> Vec<(u8, u8)> {
+        let mut times = Vec::new();
+        for hour in &self.hours {
+            for minute in &self.minutes {
+                times.push((*hour, *minute));
+            }
+        }
+        times.sort_unstable();
+        times
+    }
+}
+
+fn parse_hhmm(text: &str) -> Result<(u8, u8)> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 5
+        || bytes[2] != b':'
+        || ![bytes[0], bytes[1], bytes[3], bytes[4]]
+            .iter()
+            .all(u8::is_ascii_digit)
+    {
+        return Err(bad("time must be 24-hour HH:MM"));
+    }
+    Ok((
+        (bytes[0] - b'0') * 10 + bytes[1] - b'0',
+        (bytes[3] - b'0') * 10 + bytes[4] - b'0',
+    ))
+}
+
+fn parse_timezone(object: &serde_json::Map<String, Value>) -> Result<Zone> {
+    match object.get("timezone") {
+        None => Ok(Zone::Local),
+        Some(Value::String(s)) if s == "local" => Ok(Zone::Local),
+        Some(Value::String(s)) if s == "UTC" => Ok(Zone::Utc),
+        _ => Err(bad("timezone must be local or UTC")),
+    }
 }
 
 impl Repeat {
@@ -53,6 +224,15 @@ impl Repeat {
                 }
                 Time::from_hms(*hour, *minute, 0).map_err(|_| bad("time must be 24-hour HH:MM"))?;
             }
+            Self::Daily { hour, minute, .. } => {
+                Time::from_hms(*hour, *minute, 0).map_err(|_| bad("time must be 24-hour HH:MM"))?;
+            }
+            Self::Cron { expr, .. } => {
+                let reparsed = parse_cron_expr(&expr.expr)?;
+                if reparsed != *expr {
+                    return Err(bad("cron expr does not match its parsed fields"));
+                }
+            }
         }
         Ok(())
     }
@@ -69,6 +249,18 @@ impl Repeat {
                 timezone,
             } => json!({
                 "kind":"weekly", "weekdays":weekdays, "time":format!("{hour:02}:{minute:02}"),
+                "timezone": if *timezone == Zone::Local { "local" } else { "UTC" }
+            }),
+            Self::Daily {
+                hour,
+                minute,
+                timezone,
+            } => json!({
+                "kind":"daily", "time":format!("{hour:02}:{minute:02}"),
+                "timezone": if *timezone == Zone::Local { "local" } else { "UTC" }
+            }),
+            Self::Cron { expr, timezone } => json!({
+                "kind":"cron", "expr":expr.expr,
                 "timezone": if *timezone == Zone::Local { "local" } else { "UTC" }
             }),
         }
@@ -116,28 +308,51 @@ pub fn parse_repeat(value: &Value) -> Result<Repeat> {
             let text = value["time"]
                 .as_str()
                 .ok_or_else(|| bad("time must be 24-hour HH:MM"))?;
-            let bytes = text.as_bytes();
-            if bytes.len() != 5
-                || bytes[2] != b':'
-                || ![bytes[0], bytes[1], bytes[3], bytes[4]]
-                    .iter()
-                    .all(u8::is_ascii_digit)
-            {
-                return Err(bad("time must be 24-hour HH:MM"));
-            }
+            let (hour, minute) = parse_hhmm(text)?;
             Repeat::Weekly {
                 weekdays,
-                hour: (bytes[0] - b'0') * 10 + bytes[1] - b'0',
-                minute: (bytes[3] - b'0') * 10 + bytes[4] - b'0',
-                timezone: match object.get("timezone") {
-                    None => Zone::Local,
-                    Some(Value::String(s)) if s == "local" => Zone::Local,
-                    Some(Value::String(s)) if s == "UTC" => Zone::Utc,
-                    _ => return Err(bad("timezone must be local or UTC")),
-                },
+                hour,
+                minute,
+                timezone: parse_timezone(object)?,
             }
         }
-        _ => return Err(bad("repeat kind must be interval or weekly")),
+        Some("daily") => {
+            if object
+                .keys()
+                .any(|key| !["kind", "time", "timezone"].contains(&key.as_str()))
+            {
+                return Err(bad(
+                    "daily repeat accepts only kind, time and timezone",
+                ));
+            }
+            let text = value["time"]
+                .as_str()
+                .ok_or_else(|| bad("time must be 24-hour HH:MM"))?;
+            let (hour, minute) = parse_hhmm(text)?;
+            Repeat::Daily {
+                hour,
+                minute,
+                timezone: parse_timezone(object)?,
+            }
+        }
+        Some("cron") => {
+            if object
+                .keys()
+                .any(|key| !["kind", "expr", "timezone"].contains(&key.as_str()))
+            {
+                return Err(bad(
+                    "cron repeat accepts only kind, expr and timezone",
+                ));
+            }
+            let text = value["expr"]
+                .as_str()
+                .ok_or_else(|| bad("expr must be a five-field cron expression"))?;
+            Repeat::Cron {
+                expr: parse_cron_expr(text)?,
+                timezone: parse_timezone(object)?,
+            }
+        }
+        _ => return Err(bad("repeat kind must be interval, weekly, daily or cron")),
     };
     repeat.validate()?;
     Ok(repeat)
@@ -401,6 +616,242 @@ impl<'a> Calendar<'a> {
     }
 }
 
+/// Slice 3.12: the cron analogue of `Calendar`. A cron repeat is a
+/// set of (hour, minute) times on matching days, so the search walks
+/// days (at most six years forward or back — a cron with no
+/// occurrence inside that window, e.g. Feb 29 from just after one,
+/// is still found; anything rarer is out of scope for a scheduler)
+/// instead of jumping between eligible weekdays.
+struct CronCal<'a> {
+    expr: &'a CronExpr,
+    timezone: Zone,
+}
+
+impl<'a> CronCal<'a> {
+    fn from_repeat(repeat: &'a Repeat) -> Result<Self> {
+        if let Repeat::Cron { expr, timezone } = repeat {
+            Ok(Self { expr, timezone: *timezone })
+        } else {
+            Err(internal("Expected a cron routine"))
+        }
+    }
+
+    fn wall_at(&self, ms: i64, zone: &dyn LocalZone) -> Result<PrimitiveDateTime> {
+        match self.timezone {
+            Zone::Local => zone.local_at(ms),
+            Zone::Utc => civil_at(ms),
+        }
+    }
+
+    fn watermark(&self, retired: &RetiredSlots) -> Result<Option<PrimitiveDateTime>> {
+        match self.timezone {
+            Zone::Local => &retired.local,
+            Zone::Utc => &retired.utc,
+        }
+        .as_deref()
+        .map(parse_nominal)
+        .transpose()
+    }
+
+    fn retire(&self, retired: &mut RetiredSlots, through: PrimitiveDateTime) -> Result<()> {
+        if self.watermark(retired)?.is_none_or(|old| through > old) {
+            let target = match self.timezone {
+                Zone::Local => &mut retired.local,
+                Zone::Utc => &mut retired.utc,
+            };
+            *target = Some(nominal(through));
+        }
+        Ok(())
+    }
+
+    fn resolve(&self, dt: PrimitiveDateTime, zone: &dyn LocalZone) -> Result<Option<i64>> {
+        match self.timezone {
+            Zone::Local => Ok(zone.resolve(dt)?.into_iter().min()),
+            Zone::Utc => Ok(Some(timestamp(dt)?)),
+        }
+    }
+
+    fn slot(
+        &self,
+        dt: PrimitiveDateTime,
+        utc_ms: i64,
+        search_from: PrimitiveDateTime,
+        zone: &dyn LocalZone,
+    ) -> Result<Slot> {
+        let text = nominal(dt);
+        let local = if self.timezone == Zone::Local {
+            let (zone_id, rules_fingerprint) = zone.stamp(search_from.date(), dt.date())?;
+            Some(LocalCursor {
+                nominal: text.clone(),
+                search_from: nominal(search_from),
+                zone_id,
+                rules_fingerprint,
+            })
+        } else {
+            None
+        };
+        Ok(Slot {
+            utc_ms,
+            key: format!(
+                "{}:{text}",
+                if self.timezone == Zone::Local { "local" } else { "UTC" }
+            ),
+            local,
+        })
+    }
+
+    fn saved_nominal(&self, saved: &Slot) -> Result<PrimitiveDateTime> {
+        let text = match self.timezone {
+            Zone::Local => saved.local.as_ref().map(|c| c.nominal.as_str()),
+            Zone::Utc => saved.key.strip_prefix("UTC:"),
+        }
+        .ok_or_else(|| internal("Missing persisted routine calendar cursor"))?;
+        parse_nominal(text)
+    }
+
+    fn consistent(&self, saved: &Slot, zone: &dyn LocalZone) -> Result<bool> {
+        let cursor = saved
+            .local
+            .as_ref()
+            .ok_or_else(|| internal("Missing local routine cursor; resume the routine"))?;
+        let dt = parse_nominal(&cursor.nominal)?;
+        let mut candidate = parse_nominal(&cursor.search_from)?;
+        if candidate > dt {
+            return Err(internal("Invalid local routine search horizon"));
+        }
+        let (id, fingerprint) = zone.stamp(candidate.date(), dt.date())?;
+        if id != cursor.zone_id || fingerprint != cursor.rules_fingerprint {
+            return Ok(false);
+        }
+        let mut date = candidate.date();
+        while candidate <= dt {
+            if self.expr.matches_day(date) {
+                for (hour, minute) in self.expr.times() {
+                    let at = date.with_time(Time::from_hms(hour, minute, 0).map_err(|_| clock_range())?);
+                    if at > dt {
+                        break;
+                    }
+                    if at < candidate {
+                        continue;
+                    }
+                    if let Some(ms) = self.resolve(at, zone)? {
+                        return Ok(at == dt
+                            && ms == saved.utc_ms
+                            && saved.key == format!("local:{}", nominal(dt)));
+                    }
+                }
+            }
+            candidate = date
+                .with_time(Time::from_hms(0, 0, 0).map_err(|_| clock_range())?)
+                .checked_add(Duration::days(1))
+                .ok_or_else(clock_range)?;
+            date = candidate.date();
+            if date > dt.date() {
+                break;
+            }
+        }
+        Ok(false)
+    }
+}
+
+const CRON_SEARCH_DAYS: i64 = 6 * 366;
+
+fn next_cron_slot(
+    repeat: &Repeat,
+    after_ms: i64,
+    retired: &RetiredSlots,
+    zone: &dyn LocalZone,
+) -> Result<Slot> {
+    let cal = CronCal::from_repeat(repeat)?;
+    let mut after = cal.wall_at(after_ms, zone)?;
+    if let Some(watermark) = cal.watermark(retired)? {
+        after = after.max(watermark);
+    }
+    let mut date = after.date();
+    let mut search_from: Option<PrimitiveDateTime> = None;
+    for _ in 0..CRON_SEARCH_DAYS {
+        if cal.expr.matches_day(date) {
+            for (hour, minute) in cal.expr.times() {
+                let dt = date.with_time(Time::from_hms(hour, minute, 0).map_err(|_| clock_range())?);
+                if search_from.is_none() {
+                    search_from = Some(dt);
+                }
+                if dt <= after {
+                    continue;
+                }
+                if let Some(ms) = cal.resolve(dt, zone)? {
+                    if ms > after_ms {
+                        return cal.slot(dt, ms, search_from.unwrap(), zone);
+                    }
+                }
+            }
+        }
+        date = date.next_day().ok_or_else(clock_range)?;
+    }
+    Err(clock_range())
+}
+
+fn select_due_cron(
+    repeat: &Repeat,
+    saved: &Slot,
+    now_ms: i64,
+    retired: &RetiredSlots,
+    zone: &dyn LocalZone,
+) -> Result<DueSelection> {
+    let cal = CronCal::from_repeat(repeat)?;
+    if saved.utc_ms > now_ms {
+        return Ok(DueSelection::NotDue);
+    }
+    if cal.timezone == Zone::Local && !cal.consistent(saved, zone)? {
+        let mut retired = retired.clone();
+        let wall = cal.wall_at(now_ms, zone)?;
+        // Retire through the latest matching candidate at or before
+        // now, so the rebase does not replay it.
+        let mut date = wall.date();
+        'outer: for _ in 0..CRON_SEARCH_DAYS {
+            if cal.expr.matches_day(date) {
+                for (hour, minute) in cal.expr.times().into_iter().rev() {
+                    let dt = date.with_time(Time::from_hms(hour, minute, 0).map_err(|_| clock_range())?);
+                    if dt <= wall && cal.resolve(dt, zone)?.is_some() {
+                        cal.retire(&mut retired, dt)?;
+                        break 'outer;
+                    }
+                }
+            }
+            date = date.previous_day().ok_or_else(clock_range)?;
+        }
+        let next = next_cron_slot(repeat, now_ms, &retired, zone)?;
+        return Ok(DueSelection::Rebased { next, retired });
+    }
+    let first = cal.saved_nominal(saved)?;
+    let watermark = cal.watermark(retired)?;
+    let mut date = cal.wall_at(now_ms, zone)?.date();
+    for _ in 0..CRON_SEARCH_DAYS {
+        if date < first.date() {
+            break;
+        }
+        if cal.expr.matches_day(date) {
+            for (hour, minute) in cal.expr.times().into_iter().rev() {
+                let dt = date.with_time(Time::from_hms(hour, minute, 0).map_err(|_| clock_range())?);
+                if dt < first || watermark.is_some_and(|old| dt <= old) {
+                    continue;
+                }
+                if let Some(ms) = cal.resolve(dt, zone)? {
+                    if ms <= now_ms {
+                        let latest = cal.slot(dt, ms, dt, zone)?;
+                        let mut retired = retired.clone();
+                        cal.retire(&mut retired, dt)?;
+                        let next = next_cron_slot(repeat, now_ms, &retired, zone)?;
+                        return Ok(DueSelection::Due { latest, next, retired });
+                    }
+                }
+            }
+        }
+        date = date.previous_day().ok_or_else(clock_range)?;
+    }
+    Ok(DueSelection::NotDue)
+}
+
 fn interval_slot(ms: i64) -> Slot {
     Slot {
         utc_ms: ms,
@@ -424,6 +875,28 @@ pub fn next_slot(
         return Ok(interval_slot(
             i64::try_from(next).map_err(|_| clock_range())?,
         ));
+    }
+    if let Repeat::Daily {
+        hour,
+        minute,
+        timezone,
+    } = repeat
+    {
+        // A daily repeat is a weekly repeat on every weekday.
+        return next_slot(
+            &Repeat::Weekly {
+                weekdays: vec![1, 2, 3, 4, 5, 6, 7],
+                hour: *hour,
+                minute: *minute,
+                timezone: *timezone,
+            },
+            after_ms,
+            retired,
+            zone,
+        );
+    }
+    if matches!(repeat, Repeat::Cron { .. }) {
+        return next_cron_slot(repeat, after_ms, retired, zone);
     }
     let calendar = Calendar::from_repeat(repeat)?;
     let mut after = calendar.wall_at(after_ms, zone)?;
@@ -475,6 +948,28 @@ pub fn select_due(
             next: interval_slot(next),
             retired,
         });
+    }
+    if let Repeat::Daily {
+        hour,
+        minute,
+        timezone,
+    } = repeat
+    {
+        return select_due(
+            &Repeat::Weekly {
+                weekdays: vec![1, 2, 3, 4, 5, 6, 7],
+                hour: *hour,
+                minute: *minute,
+                timezone: *timezone,
+            },
+            saved,
+            now_ms,
+            retired,
+            zone,
+        );
+    }
+    if matches!(repeat, Repeat::Cron { .. }) {
+        return select_due_cron(repeat, saved, now_ms, retired, zone);
     }
     let calendar = Calendar::from_repeat(repeat)?;
     if calendar.timezone == Zone::Local && !calendar.consistent(saved, zone)? {
@@ -1152,6 +1647,90 @@ mod tests {
             )
             .is_err());
         }
+    }
+
+    #[test]
+    fn slice312_daily_and_cron_parsing_and_next_slot() {
+        let empty = RetiredSlots::default();
+        // Daily round-trips and is a weekly repeat on every day.
+        let daily = parse_repeat(&json!({"kind":"daily","time":"09:00","timezone":"UTC"})).unwrap();
+        assert_eq!(daily.to_json(), json!({"kind":"daily","time":"09:00","timezone":"UTC"}));
+        assert_eq!(
+            next_slot(&daily, utc(2026, 1, 1, 10, 0), &empty, &Unavailable).unwrap().utc_ms,
+            utc(2026, 1, 2, 9, 0)
+        );
+        assert_eq!(
+            next_slot(&daily, utc(2026, 1, 1, 8, 0), &empty, &Unavailable).unwrap().utc_ms,
+            utc(2026, 1, 1, 9, 0)
+        );
+        for value in [
+            json!({"kind":"daily","time":"9:00","timezone":"UTC"}),
+            json!({"kind":"daily","time":"24:00","timezone":"UTC"}),
+            json!({"kind":"daily","time":"09:00","timezone":"utc"}),
+            json!({"kind":"daily","time":"09:00","weekdays":[1]}),
+            json!({"kind":"daily"}),
+        ] {
+            assert!(parse_repeat(&value).is_err(), "{value}");
+        }
+        // Cron round-trips; Monday 09:00, every 30 minutes, Feb 29.
+        let monday = parse_repeat(&json!({"kind":"cron","expr":"0 9 * * 1","timezone":"UTC"})).unwrap();
+        assert_eq!(monday.to_json(), json!({"kind":"cron","expr":"0 9 * * 1","timezone":"UTC"}));
+        assert_eq!(
+            next_slot(&monday, utc(2026, 1, 1, 0, 0), &empty, &Unavailable).unwrap().utc_ms,
+            utc(2026, 1, 5, 9, 0)
+        );
+        let half = parse_repeat(&json!({"kind":"cron","expr":"*/30 * * * *","timezone":"UTC"})).unwrap();
+        assert_eq!(
+            next_slot(&half, utc(2026, 1, 1, 9, 5), &empty, &Unavailable).unwrap().utc_ms,
+            utc(2026, 1, 1, 9, 30)
+        );
+        let leap = parse_repeat(&json!({"kind":"cron","expr":"0 0 29 2 *","timezone":"UTC"})).unwrap();
+        assert_eq!(
+            next_slot(&leap, utc(2026, 1, 1, 0, 0), &empty, &Unavailable).unwrap().utc_ms,
+            utc(2028, 2, 29, 0, 0)
+        );
+        // Ranges, lists and steps; Sunday is 0 or 7.
+        let listed = parse_repeat(&json!({"kind":"cron","expr":"0 8-10/2 * * 0,7","timezone":"UTC"})).unwrap();
+        assert_eq!(
+            next_slot(&listed, utc(2026, 1, 3, 0, 0), &empty, &Unavailable).unwrap().utc_ms,
+            utc(2026, 1, 4, 8, 0)
+        );
+        for value in [
+            json!({"kind":"cron","expr":"0 9 * *","timezone":"UTC"}),
+            json!({"kind":"cron","expr":"60 9 * * *","timezone":"UTC"}),
+            json!({"kind":"cron","expr":"0 24 * * *","timezone":"UTC"}),
+            json!({"kind":"cron","expr":"0 9 32 * *","timezone":"UTC"}),
+            json!({"kind":"cron","expr":"0 9 * 13 *","timezone":"UTC"}),
+            json!({"kind":"cron","expr":"0 9 * * 8","timezone":"UTC"}),
+            json!({"kind":"cron","expr":"*/0 * * * *","timezone":"UTC"}),
+            json!({"kind":"cron","expr":"0 9 * * *","timezone":"UTC","extra":1}),
+            json!({"kind":"cron","timezone":"UTC"}),
+        ] {
+            assert!(parse_repeat(&value).is_err(), "{value}");
+        }
+        // Cron due selection is latest-only and dedups via the
+        // retired watermark, like weekly.
+        let saved = next_slot(&monday, utc(2026, 1, 1, 0, 0), &empty, &Unavailable).unwrap();
+        let DueSelection::Due { latest, next, retired } =
+            select_due(&monday, &saved, utc(2026, 1, 19, 10, 0), &empty, &Unavailable).unwrap()
+        else {
+            panic!("due")
+        };
+        assert_eq!(rfc3339(latest.utc_ms), "2026-01-19T09:00:00.000Z");
+        assert_eq!(rfc3339(next.utc_ms), "2026-01-26T09:00:00.000Z");
+        assert!(matches!(
+            select_due(&monday, &saved, utc(2026, 1, 19, 10, 0), &retired, &Unavailable).unwrap(),
+            DueSelection::NotDue
+        ));
+        // Daily due selection follows the same latest-only rule.
+        let saved = next_slot(&daily, utc(2026, 1, 1, 0, 0), &empty, &Unavailable).unwrap();
+        let DueSelection::Due { latest, next, .. } =
+            select_due(&daily, &saved, utc(2026, 1, 3, 12, 0), &empty, &Unavailable).unwrap()
+        else {
+            panic!("due")
+        };
+        assert_eq!(rfc3339(latest.utc_ms), "2026-01-03T09:00:00.000Z");
+        assert_eq!(rfc3339(next.utc_ms), "2026-01-04T09:00:00.000Z");
     }
 
     #[test]
