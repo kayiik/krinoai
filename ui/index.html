@@ -742,6 +742,7 @@
       <button type="button" role="tab" id="adt-git" aria-controls="adp-git" data-tab="git">Git</button>
       <button type="button" role="tab" id="adt-mcp" aria-controls="adp-mcp" data-tab="mcp">MCP server</button>
       <button type="button" role="tab" id="adt-agency" aria-controls="adp-agency" data-tab="agency">From Agency</button>
+      <button type="button" role="tab" id="adt-marketplace" aria-controls="adp-marketplace" data-tab="marketplace">Marketplace</button>
     </div>
     <form class="ad-panel form-grid" role="tabpanel" id="adp-folder" aria-labelledby="adt-folder" novalidate>
       <p class="hint">A plugin folder, or a folder of skills (each with a SKILL.md). <span data-product>Krino</span> copies it into its library.</p>
@@ -781,6 +782,10 @@
     <div class="ad-panel" role="tabpanel" id="adp-agency" aria-labelledby="adt-agency" hidden>
       <p class="hint">Plugins in Agency’s cache. Importing copies one into <span data-product>Krino</span>’s library, so any agent can use it.</p>
       <div class="avail-list" id="avail-list"></div>
+    </div>
+    <div class="ad-panel" role="tabpanel" id="adp-marketplace" aria-labelledby="adt-marketplace" hidden>
+      <p class="hint">Pre-built templates that ship with <span data-product>Krino</span>: starter agents, workflow blueprints, skills and packs. Activating installs into the library only — it creates no agent, attaches to no agent and creates no workflow unless you ask for it below. Deactivating detaches and keeps the library; removing deletes it.</p>
+      <div class="avail-list" id="marketplace-list"></div>
     </div>
   </div>
 </dialog>

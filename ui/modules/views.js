@@ -1855,8 +1855,8 @@ export const PERM_SHORT = {
   autopilot: 'May publish without a separate publishing prompt. Folder grants and tool restrictions still apply.',
   'read-only': 'It investigates and reports without changing files.',
 };
-export const KIND_LABEL = { plugin: 'Plugin', skills: 'Skills', mcp: 'MCP', pack: 'Pack' };
-export const KIND_ICON = { plugin: 'plug', skills: 'book', mcp: 'server', pack: 'pack' };
+export const KIND_LABEL = { plugin: 'Plugin', skills: 'Skills', mcp: 'MCP', pack: 'Pack', agent: 'Agent', workflow: 'Workflow', 'task-template': 'Task template', skill: 'Skill', 'relay-pack': 'Relay pack' };
+export const KIND_ICON = { plugin: 'plug', skills: 'book', mcp: 'server', pack: 'pack', agent: 'bot', workflow: 'flow', 'task-template': 'task', skill: 'book', 'relay-pack': 'server' };
 // Release numbers read "v1.2.0"; anything else (a content hash) is shown as it is.
 export const ver = (v) => (v == null || v === '' ? '' : /^\d+(\.\d+)*([-+][\w.-]+)?$/.test(String(v)) ? `v${v}` : String(v));
 
@@ -2479,7 +2479,7 @@ export function setupAgentsPage() {
 // ---------- add-ons (#/addons) ----------
 
 export const adState = { addons: null, available: null, error: null, loading: false, seq: 0, tab: 'folder' };
-export const AD_TABS = ['folder', 'git', 'mcp', 'agency'];
+export const AD_TABS = ['folder', 'git', 'mcp', 'agency', 'marketplace'];
 
 export async function loadAddons() {
   if (store.authFailed || !isSignedIn()) return;
@@ -2648,6 +2648,7 @@ export function openAddonDialog(tab = adState.tab) {
   if (!dlg.open) dlg.showModal();
   selectAddonTab(adState.tab, true);
   loadAddons();
+  loadMarketplace();
 }
 
 export function availRow(p) {
@@ -2685,6 +2686,117 @@ export function renderAvailable() {
   const items = list.map((p) => ({ key: `av:${p.name}`, sig: sigOf(p), render: () => availRow(p) }));
   if (!items.length) {
     items.push({ key: 'empty', sig: 'e', render: () => emptyEl('plug', 'No plugins in Agency’s cache.', 'Install some in Agency, or add a folder or a git repository instead.') });
+  }
+  reconcile(box, items);
+}
+
+// ---------- marketplace (#/addons, Marketplace tab) ----------
+// The catalogue is local and embedded (packs/marketplace.json). Activating
+// installs into the library only; it creates an agent or a workflow only
+// when a name is entered, and attaches to no agent from here (attach from
+// the add-on card once it is installed). Deactivating detaches and keeps
+// the library; removing deletes it. Relay packs are not distributed yet.
+
+export const mpState = { items: null, error: null, loading: false, seq: 0 };
+
+export async function loadMarketplace() {
+  if (store.authFailed || !isSignedIn()) return;
+  const seq = ++mpState.seq;
+  mpState.loading = true;
+  renderMarketplace();
+  try {
+    const res = await api('GET', '/api/marketplace');
+    if (seq !== mpState.seq) return;
+    mpState.items = Array.isArray(res.items) ? res.items : null;
+    mpState.error = null;
+  } catch (err) {
+    if (seq !== mpState.seq) return;
+    mpState.error = err;
+  } finally {
+    if (seq === mpState.seq) {
+      mpState.loading = false;
+      renderMarketplace();
+    }
+  }
+}
+
+function mpRequires(item) {
+  const r = item.requires && typeof item.requires === 'object' ? item.requires : {};
+  const bits = [];
+  if (r.permissions) bits.push(`Permissions: ${r.permissions}`);
+  if (Array.isArray(r.host_tools) && r.host_tools.length) bits.push(`Host tools: ${r.host_tools.join(', ')}`);
+  if (r.mcp_servers && typeof r.mcp_servers === 'object' && Object.keys(r.mcp_servers).length) bits.push(`MCP: ${Object.keys(r.mcp_servers).join(', ')}`);
+  if (Array.isArray(r.allowed_urls) && r.allowed_urls.length) bits.push(`URLs: ${r.allowed_urls.join(', ')}`);
+  if (Array.isArray(r.connections) && r.connections.length) bits.push(`Connections: ${r.connections.join(', ')}`);
+  return bits.length ? h('div', { class: 'av-desc' }, bits.join(' \u00b7 ')) : null;
+}
+
+function marketplaceRow(item) {
+  const active = item.status === 'active';
+  const installed = active || item.status === 'inactive';
+  const actions = [];
+  const refresh = () => { loadMarketplace(); loadAddons(); };
+  if (item.kind === 'relay-pack') {
+    actions.push(h('span', { class: 'muted' }, 'Not yet supported'));
+  } else {
+    if (!active) {
+      let nameInput = null;
+      let body = {};
+      if (item.kind === 'agent' || item.kind === 'workflow' || item.kind === 'task-template') {
+        const label = item.kind === 'agent' ? 'Agent name (optional \u2014 creates one)' : 'Workflow name (optional \u2014 creates one)';
+        nameInput = h('input', { class: 'sel-sm', type: 'text', placeholder: label, 'aria-label': label });
+      }
+      const btn = h('button', { type: 'button', class: 'btn btn-primary btn-sm' }, icon('download'), installed ? 'Re-activate' : 'Activate');
+      btn.addEventListener('click', async () => {
+        if (nameInput && nameInput.value.trim()) {
+          body = item.kind === 'agent'
+            ? { create_agent: { name: nameInput.value.trim() } }
+            : { create_workflow: { name: nameInput.value.trim() } };
+        }
+        const res = await act(btn, () => api('POST', `/api/marketplace/${enc(item.id)}/activate`, body), `${item.name} activated`);
+        if (res) refresh();
+      });
+      actions.push(nameInput, btn);
+    } else {
+      const de = h('button', { type: 'button', class: 'btn btn-sm' }, 'Deactivate');
+      de.addEventListener('click', async () => {
+        const res = await act(de, () => api('POST', `/api/marketplace/${enc(item.id)}/deactivate`, {}), `${item.name} deactivated`);
+        if (res) refresh();
+      });
+      actions.push(de);
+    }
+    if (installed) {
+      actions.push(confirmBtn({
+        key: `mp-rm:${item.id}`, cls: 'btn btn-sm btn-danger', label: 'Remove', armedLabel: 'Confirm remove', iconName: 'trash',
+        title: 'Remove it from the marketplace and the library. Built-ins and in-use add-ons are refused.',
+        run: (b) => act(b, () => api('POST', `/api/marketplace/${enc(item.id)}/remove`, {}), `${item.name} removed`).then((res) => { if (res) refresh(); return res; }),
+      }));
+    }
+  }
+  return h('div', { class: 'av-row' },
+    h('span', { class: `ad-ico sm kind-${item.kind || 'plugin'}`, 'aria-hidden': 'true' }, icon(KIND_ICON[item.kind] || 'plug')),
+    h('div', { class: 'grow' },
+      h('div', { class: 'av-name' }, h('b', null, item.name), kindBadge(item.kind),
+        item.version ? h('span', { class: 'chip chip-outline chip-mono' }, ver(item.version)) : null,
+        active ? h('span', { class: 'badge badge-plain badge-done' }, 'Active')
+          : installed ? h('span', { class: 'badge badge-plain' }, 'Inactive') : null),
+      item.description ? h('div', { class: 'av-desc' }, item.description) : null,
+      mpRequires(item)),
+    h('div', { class: 'ad-actions' }, actions));
+}
+
+export function renderMarketplace() {
+  const box = $('#marketplace-list');
+  if (!box) return;
+  if (!mpState.items) {
+    if (mpState.error) box.replaceChildren(emptyEl('alert', 'Couldn\u2019t list the marketplace.', mpState.error.message));
+    else box.replaceChildren(loadingEl('Looking in the marketplace\u2026'));
+    return;
+  }
+  const list = mpState.items.slice().sort((a, b) => (a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : byName(a, b)));
+  const items = list.map((item) => ({ key: `mp:${item.id}`, sig: sigOf(item), render: () => marketplaceRow(item) }));
+  if (!items.length) {
+    items.push({ key: 'empty', sig: 'e', render: () => emptyEl('plug', 'The marketplace is empty.', 'Nothing ships in the embedded catalogue.') });
   }
   reconcile(box, items);
 }
