@@ -226,9 +226,10 @@ async fn create_run(
         }
     };
     let pid = child.id();
-    // The prompt goes to the child's stdin (first line = the prompt
-    // for v1 CLIs; steer appends further lines). stdin stays open
-    // for steering until the child exits or is aborted.
+    // The prompt goes to the child's stdin (first line = the brief
+    // for v1 CLIs — the mission line, not the profile header; see
+    // RelayRunRequest::prompt — steer appends further lines). stdin
+    // stays open for steering until the child exits or is aborted.
     let mut stdin = child.stdin.take();
     if let Some(stdin) = stdin.as_mut() {
         let _ = stdin.write_all(req.prompt.as_bytes());

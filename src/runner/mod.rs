@@ -1836,9 +1836,13 @@ impl Runner {
             }
         }
         // Zero-MCP first cut: there is no separate system channel
-        // on the relay, so the agent's system prompt is inlined at
-        // the top of the turn prompt (the profile files carry the
-        // same instructions for CLIs that read them).
+        // on the relay, so the agent's system prompt is inlined in
+        // the turn prompt (the profile files carry the same
+        // instructions for CLIs that read them). N3: the brief goes
+        // FIRST — the v1 relay protocol is first-line-only for the
+        // prompt, so a CLI that only reads line 1 must see the
+        // mission, not the "# Relay Writer" profile header. The
+        // profile header and instructions follow after the brief.
         if let Some(p) = &input.profile {
             let mut body = format!("# {}\n\n{}\n", p.agent.name, p.agent.role);
             if !p.agent.instructions.trim().is_empty() {
@@ -1846,7 +1850,7 @@ impl Runner {
                 body.push_str(&p.agent.instructions);
                 body.push('\n');
             }
-            prompt_text = format!("{body}\n\n{prompt_text}");
+            prompt_text = format!("{prompt_text}\n\n{body}");
         }
         let settings = &input.settings;
         let grants = &input.grants;
@@ -2799,6 +2803,13 @@ mod tests {
         assert!(
             events.iter().any(|e| e.contains("TEXT_MESSAGE_CONTENT") && e.contains("Done:")),
             "events: {events:?}"
+        );
+        // N3: the brief is the prompt's first stdin line — the fake
+        // CLI echoes line 1, so it must be the mission line, not
+        // the "# Relay Writer" profile header.
+        assert!(
+            events.iter().any(|e| e.contains("TEXT_MESSAGE_CONTENT") && e.contains("Done: Mission T-")),
+            "first stdin line must be the brief: {events:?}"
         );
         assert!(events.iter().any(|e| e.contains("RUN_FINISHED")));
         // The relay edit landed and the diff became a patch artifact.
