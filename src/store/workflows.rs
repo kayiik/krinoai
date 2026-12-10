@@ -284,8 +284,11 @@ pub enum StepKind {
         /// Deprecated alias for `gate_policy.route_back_to`: the steps
         /// this gate may route back to on request-changes (SendBack).
         /// A target must be declared here (or in the policy) and be a
-        /// strict upstream ancestor; see `decide_workflow_gate`.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        /// strict upstream ancestor; see `decide_workflow_gate`. It
+        /// always serializes (even empty): script trust compares the
+        /// stored definition to the approved JSON exactly, so omitting
+        /// an empty list would break previously approved definitions.
+        #[serde(default)]
         send_back_targets: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         gate_policy: Option<GatePolicy>,
