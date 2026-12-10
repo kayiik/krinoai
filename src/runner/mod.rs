@@ -1884,9 +1884,19 @@ impl Runner {
                 return Err(self.reject_startup(run_id, e, std::path::Path::new(&endpoint.url)));
             }
         };
+        // Relay profile files live on the relay host, not here: the
+        // relay server already hash-verifies each one on receipt and
+        // returns those hashes (kept under `relay_files` for the
+        // record). Recording their bare names under `files` made
+        // activation re-read them from this host's cwd and hold every
+        // relay launch with APPROVAL_CONTEXT_CHANGED ("Prepared native
+        // configuration is unavailable"). Native paths record `files`
+        // only for config that lives on this host; the ACP and
+        // OpenCode-server launches already record `files: []`.
         let prepared = json!({"ceilings": input.ceilings, "runtime": rt.id, "driver": "relay", "relay": endpoint.url,
             "relay_run_id": dispatched.relay_run_id, "permissions": recorded, "allow_publish": false, "interactive": false,
-            "files": dispatched.file_hashes.iter().map(|f| json!({"path": f.path, "sha256": f.sha256})).collect::<Vec<_>>(),
+            "files": [],
+            "relay_files": dispatched.file_hashes.iter().map(|f| json!({"path": f.path, "sha256": f.sha256})).collect::<Vec<_>>(),
             "lease_digest": lease_token.as_ref().map(|t| sha256_hex(t))});
         if let Err(e) = self.store.record_prepared_native_run(run_id, &prepared) {
             if let Some(t) = &lease_token {
@@ -2587,6 +2597,10 @@ mod tests {
             .db()
             .execute("UPDATE tasks SET status='active' WHERE id=?1", rusqlite::params![task.id])
             .unwrap();
+        // The session runs as the Writer, whose instructions become a
+        // relay profile file: a live relay mission always carries one
+        // (every real agent has instructions), and its basename must
+        // never make activation re-read it from the main host's cwd.
         let s = r
             .store
             .create_session(NewSession {
@@ -2602,6 +2616,7 @@ mod tests {
                 schedule_id: None,
                 env: None,
                 prompt: None,
+                agent_id: Some("writer".into()),
                 ..Default::default()
             })
             .unwrap();
