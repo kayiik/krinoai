@@ -259,6 +259,10 @@ fn router_with_ui_source(app: Shared, source: UiSource) -> Router {
         .route("/api/agents/{id}/action", post(agent_action))
         .route("/api/addons", get(list_addons).post(import_addon))
         .route("/api/addons/{id}/action", post(addon_action))
+        .route("/api/marketplace", get(list_marketplace))
+        .route("/api/marketplace/{id}/activate", post(marketplace_activate))
+        .route("/api/marketplace/{id}/deactivate", post(marketplace_deactivate))
+        .route("/api/marketplace/{id}/remove", post(marketplace_remove))
         .route("/api/projects", get(list_projects).post(save_project))
         .route("/api/projects/{id}", get(get_project))
         .route("/api/assistant", get(get_assistant))
@@ -1638,6 +1642,37 @@ async fn list_addons(State(app): State<Shared>, h: HeaderMap) -> ApiResult {
         Ok(Json(json!({"addons": addons, "available": crate::addons::available(&a.store)})))
     })
     .await
+}
+
+// Marketplace v1 (opt-in add-ons / agents / packs): the catalogue is local
+// and embedded; activation is operator-only and explicit — a default
+// activate installs into the library only and creates/attaches nothing.
+// Deactivate detaches and marks inactive but keeps library files and any
+// agents/workflows it created; remove deletes the library row/files too.
+// Relay-pack activation is rejected (501): relay distribution is not yet
+// supported.
+async fn list_marketplace(State(app): State<Shared>, h: HeaderMap) -> ApiResult {
+    operator(&app, &h)?;
+    let a = app.clone();
+    blocking(move || Ok(Json(crate::marketplace::list(&a.store)?))).await
+}
+
+async fn marketplace_activate(State(app): State<Shared>, h: HeaderMap, Path(id): Path<String>, Json(b): Json<Value>) -> ApiResult {
+    operator(&app, &h)?;
+    let a = app.clone();
+    blocking(move || Ok(Json(json!({"item": crate::marketplace::activate(&a.store, &id, &b, "operator")?})))).await
+}
+
+async fn marketplace_deactivate(State(app): State<Shared>, h: HeaderMap, Path(id): Path<String>) -> ApiResult {
+    operator(&app, &h)?;
+    let a = app.clone();
+    blocking(move || Ok(Json(json!({"item": crate::marketplace::deactivate(&a.store, &id, "operator")?})))).await
+}
+
+async fn marketplace_remove(State(app): State<Shared>, h: HeaderMap, Path(id): Path<String>) -> ApiResult {
+    operator(&app, &h)?;
+    let a = app.clone();
+    blocking(move || Ok(Json(crate::marketplace::remove_item(&a.store, &id, "operator")?))).await
 }
 
 async fn import_addon(State(app): State<Shared>, h: HeaderMap, Json(b): Json<Value>) -> ApiResult {
