@@ -1169,7 +1169,12 @@ async fn stream(State(app): State<Shared>, h: HeaderMap, Path(id): Path<String>,
     }
     let rx = app.store.events.subscribe();
     let closing = app.closing.clone();
-    let stream = futures_util::stream::unfold((rx, id, closing), |(mut rx, id, mut closing)| async move {
+    // Real heartbeat: axum's keep-alive sends SSE comment lines, which
+    // never fire EventSource.onmessage, so the client's stall watchdog
+    // cannot tell a healthy idle stream from a stalled one. Emit a named
+    // "ping" event every 30s instead; the client resets its watchdog on it.
+    let heartbeat = tokio::time::interval(std::time::Duration::from_secs(30));
+    let stream = futures_util::stream::unfold((rx, id, closing, heartbeat), |(mut rx, id, mut closing, mut heartbeat)| async move {
         loop {
             if *closing.borrow() {
                 return None;
@@ -1178,11 +1183,15 @@ async fn stream(State(app): State<Shared>, h: HeaderMap, Path(id): Path<String>,
                 got = rx.recv() => match got {
                     Ok(ev) if ev["session_id"].as_str() == Some(id.as_str()) => {
                         let e = Event::default().data(ev.to_string());
-                        return Some((Ok::<Event, Infallible>(e), (rx, id, closing)));
+                        return Some((Ok::<Event, Infallible>(e), (rx, id, closing, heartbeat)));
                     }
                     Ok(_) => continue,
                     // Fell behind: end the stream; the browser reconnects and catches up from its last id.
                     Err(_) => return None,
+                },
+                _ = heartbeat.tick() => {
+                    let e = Event::default().event("ping").data("ping");
+                    return Some((Ok::<Event, Infallible>(e), (rx, id, closing, heartbeat)));
                 },
                 // Krino is shutting down: end the stream so the server can exit.
                 _ = closing.changed() => return None,

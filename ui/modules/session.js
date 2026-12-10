@@ -6,7 +6,7 @@ import { WORK_COLS, boardStatus, earlierLinks, missionReport, progressLinks, WF_
 
 // ---------- session view ----------
 
-export const sv = { id: null, detail: null, tl: null, es: null, loading: false, lastDetail: 0, lastUpdated: '', notFound: false, mockTimer: 0, retryTimer: 0, fallbackTimer: 0, streamGen: 0, title: '' };
+export const sv = { id: null, detail: null, tl: null, es: null, loading: false, lastDetail: 0, lastUpdated: '', notFound: false, mockTimer: 0, retryTimer: 0, fallbackTimer: 0, stallTimer: 0, streamGen: 0, title: '' };
 
 export const RUN_KIND = { start: 'start', resume: 'resume', answers: 'answers', message: 'message', nudge: 'nudge', children: 'children finished', subtasks: 'sub-missions finished', schedule: 'schedule', interactive: 'interactive' };
 export const PROMPT_KIND = {
@@ -408,10 +408,11 @@ export class Timeline {
   }
 }
 
-export function setLive(state) {
+export function setLive(state, reason) {
   const el = $('#tl-live');
   el.className = `tl-live ${state === 'on' ? 'on' : state === 'off' ? 'off' : ''}`;
   el.textContent = { on: 'Live', off: 'Reconnecting…', connecting: 'Connecting…', ended: 'Not live' }[state] || '';
+  el.title = reason || '';
 }
 
 export function enterSession(id) {
@@ -437,6 +438,7 @@ export function leaveSession() {
   if (sv.es) { sv.es.close(); sv.es = null; }
   clearInterval(sv.mockTimer);
   clearTimeout(sv.retryTimer);
+  clearTimeout(sv.stallTimer);
   clearInterval(sv.fallbackTimer);
   sv.tl?.destroy();
   Object.assign(sv, { id: null, detail: null, tl: null, loading: false, lastDetail: 0, lastUpdated: '', notFound: false, title: '' });
@@ -505,8 +507,22 @@ export async function openStream() {
   const retryLater = () => {
     clearInterval(sv.fallbackTimer);
     clearTimeout(sv.retryTimer);
+    clearTimeout(sv.stallTimer);
     sv.fallbackTimer = setInterval(backfill, 3000);
     sv.retryTimer = setTimeout(() => { if (current()) { clearInterval(sv.fallbackTimer); openStream(); } }, 15000);
+  };
+  // Stall watchdog: the stream must open within 10s, then deliver a
+  // message at least every 45s, or it is closed and retried with a fresh
+  // ticket. (EventSource reports nothing for a connect stuck in CONNECTING.)
+  const armStall = (ms, reason) => {
+    clearTimeout(sv.stallTimer);
+    sv.stallTimer = setTimeout(() => {
+      if (!current()) return;
+      es.close();
+      if (sv.es === es) sv.es = null;
+      setLive('off', reason);
+      retryLater();
+    }, ms);
   };
   if (typeof EventSource === 'undefined') { setLive('ended'); sv.fallbackTimer = setInterval(backfill, 3000); return; }
   // A short-lived ticket for this session's stream keeps the operator token out of URLs.
@@ -515,24 +531,34 @@ export async function openStream() {
     ticket = (await api('POST', `/api/sessions/${enc(id)}/stream-ticket`, {})).ticket;
   } catch {
     if (!current()) return;
-    setLive('off');
+    setLive('off', 'Could not get a stream ticket — retrying.');
     retryLater();
     return;
   }
   if (!current()) return;
+  if (sv.es) { sv.es.close(); sv.es = null; }
   const es = new EventSource(`/api/sessions/${enc(id)}/stream?ticket=${enc(ticket)}`);
+  armStall(10000, 'Live stream did not open — retrying.');
+  sv.fallbackTimer = setInterval(backfill, 3000);
+  backfill(); // catch up now; the stream has not opened yet
   sv.es = es;
   es.onopen = () => {
     setLive('on');
     clearInterval(sv.fallbackTimer);
+    armStall(45000, 'Live stream went quiet — retrying.');
     backfill(); // whatever happened while there was no stream
   };
   es.onmessage = (e) => {
     if (sv.id !== id || !sv.tl) return;
+    armStall(45000, 'Live stream went quiet — retrying.');
     let ev;
     try { ev = JSON.parse(e.data); } catch { return; }
     if (sv.tl.add(ev)) onLiveEvent(ev);
   };
+  // Server heartbeat (named "ping" event every 30s): a healthy idle
+  // stream sends no real events, so without this the 45s watchdog above
+  // would cycle a live stream. Pings only reset the watchdog.
+  es.addEventListener('ping', () => { if (current()) armStall(45000, 'Live stream went quiet — retrying.'); });
   es.onerror = () => {
     if (!current()) { es.close(); return; }
     setLive('off');

@@ -413,6 +413,10 @@ async function boot() {
     } catch { /* fallback to login screen */ }
     if (!auth.cookie) { showAuth(false); return; }
   }
+  // The cookie session was only established by the /api/auth/status check
+  // above, after setupComposers() already ran connectPendingSends() with no
+  // session: reconnect now so the composers get a connection prefix.
+  void connectPendingSends();
   $('#needs-list').replaceChildren(loadingEl('Loading your desk…'));
   applyRoute();
   poll();

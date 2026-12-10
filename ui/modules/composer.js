@@ -1015,7 +1015,6 @@ export function enhanceMessageInput(ta, key) {
 
 export async function connectPendingSends() {
   closeLegacyReview();
-  connectionPrefix = '';
   selectMessageDraftScope('');
   for (const ta of messageInputs()) {
     ta.value = '';
@@ -1028,7 +1027,10 @@ export async function connectPendingSends() {
   withdrawnCopies.clear();
   inboxDrafts.clear();
   unsavedInbox.clear();
-  if (!isSignedIn()) return;
+  // Compute the new prefix into a local first: only assign connectionPrefix
+  // once the new connection is confirmed below, so an aborted or racing
+  // call cannot strand a working prefix as ''.
+  if (!isSignedIn()) { connectionPrefix = ''; return; }
   const generation = auth.generation, token = auth.token, cookie = auth.cookie;
   const scopeSeed = token || (cookie ? `cookie:${location.origin}` : 'mock');
   const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(scopeSeed));
