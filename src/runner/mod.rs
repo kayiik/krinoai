@@ -1273,6 +1273,71 @@ impl Runner {
         }
     }
 
+    /// N2: file paths a mission brief (or done_when) names as its
+    /// deliverable, e.g. `relay-hello2.txt` or `src/main.rs`. The
+    /// zero-MCP auto-report verifies these exist before marking the
+    /// task done; a run that merely says "DONE" must not complete a
+    /// mission whose file was never created. Conservative on purpose:
+    /// prose words, versions (`v1.2`), URLs and absolute paths are
+    /// not deliverables, and a brief naming no file verifies nothing
+    /// (the auto-report then behaves as before).
+    fn deliverable_names(brief: &str, done_when: Option<&str>) -> Vec<String> {
+        fn looks_like_file(token: &str) -> Option<String> {
+            let token = token.trim_matches(|c: char| matches!(c, '`' | '"' | '\'' | '(' | '[' | '{' | '<'));
+            let token = token.trim_end_matches(|c: char| matches!(c, '`' | '"' | '\'' | '.' | ',' | ';' | ':' | ')' | ']' | '}' | '>'));
+            if token.is_empty() || token.len() > 256 || token.contains("://") || token.contains('\\') || token.contains('\0') {
+                return None;
+            }
+            if token.starts_with('/') || token.starts_with('~') || token.starts_with('.') {
+                return None;
+            }
+            if !token.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b)) {
+                return None;
+            }
+            if token.split('/').any(|part| part.is_empty() || part == "..") {
+                return None;
+            }
+            let last = token.rsplit('/').next().unwrap_or(token);
+            let Some(dot) = last.rfind('.') else { return None };
+            let (stem, ext) = (&last[..dot], &last[dot + 1..]);
+            if stem.is_empty() || ext.len() < 2 || ext.len() > 10 || !ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return None;
+            }
+            Some(token.to_owned())
+        }
+        let mut text = brief.to_owned();
+        if let Some(dw) = done_when {
+            text.push('\n');
+            text.push_str(dw);
+        }
+        let mut names: Vec<String> = Vec::new();
+        let mut push = |name: String| {
+            if names.len() < 8 && !names.contains(&name) {
+                names.push(name);
+            }
+        };
+        // Backticked spans first: `relay-hello2.txt`.
+        let mut rest = text.as_str();
+        while let Some(start) = rest.find('`') {
+            let after = &rest[start + 1..];
+            match after.find('`') {
+                Some(end) => {
+                    if let Some(name) = looks_like_file(&after[..end]) {
+                        push(name);
+                    }
+                    rest = &after[end + 1..];
+                }
+                None => break,
+            }
+        }
+        for token in text.split_whitespace() {
+            if let Some(name) = looks_like_file(token) {
+                push(name);
+            }
+        }
+        names
+    }
+
     fn format_deliverables_note(artifacts: &[(ArtifactRow, Option<PathBuf>)], inline_bytes: &[(ArtifactRow, Vec<u8>)]) -> String {
         let mut lines = Vec::new();
         if !artifacts.is_empty() {
@@ -1638,9 +1703,37 @@ impl Runner {
                             refs.push(json!({"kind": "file", "label": format!("Patch artifact {}", art.id), "value": art.name}));
                         }
                     }
+                    // N2: verify the brief-named deliverable exists
+                    // on the server host before auto-reporting done —
+                    // same rule as the relay path (a run that says
+                    // DONE without creating the file fails instead of
+                    // completing the mission). A brief naming no file
+                    // verifies nothing.
+                    let mut verify_error: Option<String> = None;
+                    if out.exit_code == Some(0) && !out.aborted {
+                        if let Some(tid) = task_id {
+                            if let Ok(task) = me.store.task(tid) {
+                                if task.status == "active" {
+                                    for name in Self::deliverable_names(&task.brief, task.done_when.as_deref()) {
+                                        match opencode_server::file_exists(&endpoint, &name, remote_dir.as_deref()) {
+                                            Ok(true) => {}
+                                            Ok(false) => {
+                                                verify_error = Some(format!("claimed deliverable {name} not found on the OpenCode server host"));
+                                                break;
+                                            }
+                                            Err(e) => {
+                                                verify_error = Some(format!("could not verify claimed deliverable {name} on the OpenCode server host: {}", e.message));
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     // Outbound-only zero-MCP completion: if the mission is still active and the turn
                     // completed with a substantive answer, record its report automatically.
-                    if out.exit_code == Some(0) && !out.aborted && !out.final_text.trim().is_empty() {
+                    if out.exit_code == Some(0) && !out.aborted && verify_error.is_none() && !out.final_text.trim().is_empty() {
                         if let Some(tid) = task_id {
                             if let Ok(task) = me.store.task(tid) {
                                 if task.status == "active" {
@@ -1660,7 +1753,10 @@ impl Runner {
                             }
                         }
                     }
-                    (out.exit_code, out.error.unwrap_or_default())
+                    match verify_error {
+                        Some(message) => (Some(1), message),
+                        None => (out.exit_code, out.error.unwrap_or_default()),
+                    }
                 }
                 Err(e) => (Some(1), e.message),
             };
@@ -1978,9 +2074,37 @@ impl Runner {
                             refs.push(json!({"kind": "file", "label": format!("Patch artifact {}", art.id), "value": art.name}));
                         }
                     }
+                    // N2: verify the brief-named deliverable exists
+                    // on the relay host before auto-reporting done. A
+                    // run that says DONE without creating the file
+                    // fails instead of completing the mission (T-3
+                    // reported done while relay-hello2.txt did not
+                    // exist). A brief naming no file verifies nothing.
+                    let mut verify_error: Option<String> = None;
+                    if out.exit_code == Some(0) && !out.aborted {
+                        if let Some(tid) = task_id {
+                            if let Ok(task) = me.store.task(tid) {
+                                if task.status == "active" {
+                                    for name in Self::deliverable_names(&task.brief, task.done_when.as_deref()) {
+                                        match relay_client::relay_file_exists(&endpoint, &relay_run_id, &name) {
+                                            Ok(true) => {}
+                                            Ok(false) => {
+                                                verify_error = Some(format!("claimed deliverable {name} not found on the relay host"));
+                                                break;
+                                            }
+                                            Err(e) => {
+                                                verify_error = Some(format!("could not verify claimed deliverable {name} on the relay host: {}", e.message));
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     // Outbound-only zero-MCP completion: if the mission is still active and the turn
                     // completed with a substantive answer, record its report automatically.
-                    if out.exit_code == Some(0) && !out.aborted && !out.final_text.trim().is_empty() {
+                    if out.exit_code == Some(0) && !out.aborted && verify_error.is_none() && !out.final_text.trim().is_empty() {
                         if let Some(tid) = task_id {
                             if let Ok(task) = me.store.task(tid) {
                                 if task.status == "active" {
@@ -2000,7 +2124,10 @@ impl Runner {
                             }
                         }
                     }
-                    (out.exit_code, out.error.unwrap_or_default())
+                    match verify_error {
+                        Some(message) => (Some(1), message),
+                        None => (out.exit_code, out.error.unwrap_or_default()),
+                    }
                 }
                 Err(e) => {
                     // The turn itself failed to stream (the relay may
@@ -2688,6 +2815,120 @@ mod tests {
     }
 
     #[test]
+    fn relay_zero_mcp_report_does_not_complete_without_the_claimed_deliverable() {
+        // N2 (T-3): a relay turn that replies DONE without creating
+        // the brief-named file must not auto-report the mission done.
+        // The run fails with the missing deliverable named, the task
+        // stays active, and the session needs the operator.
+        let relay_dir = tempfile::tempdir().unwrap();
+        let relay_root = relay_dir.path().join("relay-state");
+        let relay_store = crate::store::Store::open(&relay_root).unwrap();
+        let (relay_key, _) = crate::auth::generate_relay_key(&relay_store, "main-test").unwrap();
+        let relay_state = crate::relay::server::RelayState::new(
+            relay_store.clone(),
+            relay_root.clone(),
+            crate::relay::server::relay_id(&relay_store).unwrap(),
+        );
+        let rt_tokio = tokio::runtime::Runtime::new().unwrap();
+        let listener = rt_tokio
+            .block_on(tokio::net::TcpListener::bind(("127.0.0.1", 0)))
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = rt_tokio.spawn(crate::relay::server::serve_relay_on(listener, relay_state));
+
+        let (r, dir) = queue_fixture();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        // Fake CLI: reads the prompt's first line, claims DONE, and
+        // creates nothing — the stand-in shape from live T-3.
+        let fake = dir.path().join("fake-cli.sh");
+        std::fs::write(&fake, "#!/bin/sh\nIFS= read -r line\necho \"DONE\"\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let runtime = r
+            .store
+            .create_runtime(
+                &json!({"name": "Relay Box", "driver": "relay", "config": {
+                    "url": format!("http://127.0.0.1:{port}"),
+                    "secret": relay_key,
+                    "cli": fake.to_string_lossy(),
+                    "default_workdir": repo.to_string_lossy(),
+                }}),
+                "operator",
+            )
+            .unwrap();
+        let task = r
+            .store
+            .create_tasks(vec![NewTask {
+                workspace: repo.to_string_lossy().to_string(),
+                title: "Write the greeting file".into(),
+                brief: "Create relay-hello2.txt in the workspace with a greeting.".into(),
+                done_when: Some("relay-hello2.txt exists with a greeting.".into()),
+                priority: "p2".into(),
+                created_by: "operator".into(),
+                ..Default::default()
+            }])
+            .unwrap()
+            .remove(0);
+        r.store
+            .db()
+            .execute("UPDATE tasks SET status='active' WHERE id=?1", rusqlite::params![task.id])
+            .unwrap();
+        let s = r
+            .store
+            .create_session(NewSession {
+                id: None,
+                name: "relay-lead".into(),
+                workspace: repo.to_string_lossy().to_string(),
+                origin: "launched".into(),
+                tool: runtime.id.clone(),
+                model: None,
+                permissions: "guarded".into(),
+                parent_id: None,
+                task_id: Some(task.id),
+                schedule_id: None,
+                env: None,
+                prompt: None,
+                agent_id: Some("writer".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        r.store.take_pending(&s.id).unwrap();
+        r.launch(&s.id, "start", "Write the greeting file", false, None).unwrap();
+
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while r.is_running(&s.id) && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!r.is_running(&s.id), "relay run must finish");
+        assert!(!repo.join("relay-hello2.txt").exists(), "the stand-in must not create the file");
+        assert_eq!(r.store.task(task.id).unwrap().status, "active", "unverified mission must not report done");
+        let runs = r.store.runs(&s.id).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].exit_code, Some(1), "unverified deliverable fails the run");
+        let session = r.store.session(&s.id).unwrap();
+        assert_eq!(session.state, "needs_you");
+        assert_eq!(session.waiting.as_deref(), Some("failed"));
+        let events: Vec<String> = {
+            let db = r.store.db();
+            let mut st = db.prepare("SELECT data FROM events WHERE session_id=?1 ORDER BY id").unwrap();
+            st.query_map([&s.id], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert!(
+            events.iter().any(|e| e.contains("RUN_ERROR") && e.contains("relay-hello2.txt")),
+            "the missing deliverable must be named in the failure: {events:?}"
+        );
+        server.abort();
+        drop(rt_tokio);
+    }
+
+    #[test]
     fn relay_abandoned_launch_aborts_the_relay_child() {
         // N1: when main abandons a relay run after dispatching it
         // (here the prepared-run record fails: the relay answered
@@ -2872,6 +3113,27 @@ mod tests {
         }
         server.abort();
         drop(rt_tokio);
+    }
+
+    #[test]
+    fn deliverable_names_extracts_brief_named_files_and_ignores_prose() {
+        // N2: the brief's file is the verification contract; prose,
+        // versions and URLs are not deliverables.
+        assert_eq!(
+            Runner::deliverable_names("Create relay-hello2.txt in the workspace.", Some("relay-hello2.txt exists.")),
+            vec!["relay-hello2.txt"]
+        );
+        assert_eq!(
+            Runner::deliverable_names("Append a relay edit comment to main.rs.", Some("main.rs contains a relay edit comment.")),
+            vec!["main.rs"]
+        );
+        assert_eq!(
+            Runner::deliverable_names("Write `src/report.md` and update `src/report.md` too.", None),
+            vec!["src/report.md"]
+        );
+        assert!(Runner::deliverable_names("Fix the bug and reply DONE.", None).is_empty());
+        assert!(Runner::deliverable_names("See https://example.com/guide.txt for v1.2 details, e.g. the notes.", None).is_empty());
+        assert!(Runner::deliverable_names("Use /abs/path.txt or C:\\temp\\x.txt.", None).is_empty());
     }
 
     #[test]

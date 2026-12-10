@@ -282,9 +282,29 @@ pub fn fetch_run_diff(endpoint: &RelayEndpoint, relay_run_id: &str) -> Option<St
     (!patch.trim().is_empty()).then(|| patch.to_owned())
 }
 
+/// Check a file exists under a relay run's working directory
+/// (`GET /runs/{id}/exists`). Used before auto-reporting a zero-MCP
+/// mission done: a claimed deliverable that is not there must not
+/// complete the mission (N2).
+pub fn relay_file_exists(endpoint: &RelayEndpoint, relay_run_id: &str, path: &str) -> Result<bool> {
+    let v = get_json(endpoint, &format!("/runs/{relay_run_id}/exists?path={}", url_encode(path)))?;
+    Ok(v["exists"].as_bool().unwrap_or(false))
+}
+
 /// Fetch the run's status (`GET /runs/{id}`).
 pub fn fetch_run_status(endpoint: &RelayEndpoint, relay_run_id: &str) -> Result<Value> {
     get_json(endpoint, &format!("/runs/{relay_run_id}"))
+}
+
+fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
 }
 
 pub struct RelayControl {

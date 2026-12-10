@@ -348,6 +348,33 @@ pub fn fetch_session_diff(endpoint: &OpenCodeEndpoint, ext_id: &str, directory: 
     None
 }
 
+/// Check a file exists on the OpenCode server host (`GET
+/// /file/content?path=`): 200 means it is there, 404 means it is
+/// not. Any other outcome is an error, not a verdict (N2). The body
+/// is never read — only the status matters here.
+pub fn file_exists(endpoint: &OpenCodeEndpoint, path: &str, directory: Option<&str>) -> Result<bool> {
+    let agent = agent_for(Some(Duration::from_secs(30)));
+    let url = build_url(endpoint, &format!("/file/content?path={}", url_encode(path)), directory);
+    let mut req = agent.get(&url);
+    if let Some(auth) = &endpoint.auth_header {
+        req = req.header("Authorization", auth);
+    }
+    if let Some(dir) = directory.map(str::trim).filter(|d| !d.is_empty()) {
+        req = req.header("x-opencode-directory", dir);
+    }
+    match req.call() {
+        Ok(resp) => Ok(matches!(resp.status().as_u16(), 200..300)),
+        Err(ureq::Error::StatusCode(code)) => {
+            if code == 404 {
+                Ok(false)
+            } else {
+                Err(bad(format!("OpenCode server GET /file/content returned HTTP {code}")))
+            }
+        }
+        Err(e) => Err(bad(format!("OpenCode server GET /file/content failed: {e}"))),
+    }
+}
+
 /// Fetch the final assistant text message from `GET /session/{id}/message` as ground truth once
 /// the turn finishes (avoids any ambiguity with echoed user message parts in SSE).
 fn fetch_last_assistant_text(endpoint: &OpenCodeEndpoint, ext_id: &str, directory: Option<&str>) -> Option<String> {
@@ -823,6 +850,43 @@ mod tests {
             assert!(events.iter().any(|e| e["type"] == "RUN_ERROR" && e["message"].as_str().unwrap_or("").contains(needle)), "events: {events:?}");
             assert!(!events.iter().any(|e| e["type"] == "RUN_FINISHED"));
         }
+    }
+
+    #[test]
+    fn opencode_server_file_exists_distinguishes_present_from_missing() {
+        // N2: the server-side deliverable check reads status only —
+        // 200 means the file is there, 404 means it is not.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                let _ = reader.read_line(&mut first);
+                loop {
+                    let mut hline = String::new();
+                    if reader.read_line(&mut hline).unwrap_or(0) == 0 || hline.trim().is_empty() {
+                        break;
+                    }
+                }
+                if first.contains("path=present.txt") {
+                    let body = r#"{"type":"text","content":"hello"}"#;
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                } else if first.contains("path=missing.txt") {
+                    let body = r#"{"error":"not found"}"#;
+                    let _ = write!(stream, "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                } else {
+                    let _ = write!(stream, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                }
+                let _ = stream.flush();
+            }
+        });
+        let server = ServerHarness::from_parts("opencode-server-v1", &format!("http://127.0.0.1:{port}"), None, None, None);
+        let endpoint = OpenCodeEndpoint::from_server_harness(&server).unwrap();
+        assert!(file_exists(&endpoint, "present.txt", None).unwrap());
+        assert!(!file_exists(&endpoint, "missing.txt", None).unwrap());
+        let _ = handle.join();
     }
 
     #[test]

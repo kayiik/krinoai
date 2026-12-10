@@ -421,6 +421,31 @@ fn kill_process_group(pid: u32) {
     }
 }
 
+/// N2: does a named file exist under the run's working directory?
+/// Main asks this before auto-reporting a zero-MCP mission done, so
+/// a run cannot claim a deliverable it never created (T-3 reported
+/// done while relay-hello2.txt did not exist). The path must stay
+/// under the run's cwd; directories do not count as the file.
+async fn run_file_exists(
+    State(state): State<Arc<RelayState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
+    require_relay_key(&state, &headers)?;
+    let run = get_run_state(&state, &id)?;
+    let raw = q.get("path").map(String::as_str).unwrap_or("").trim();
+    if raw.is_empty() || raw.len() > 1024 || raw.contains('\0') {
+        return Err(err(StatusCode::BAD_REQUEST, "File path must be a non-empty relative path"));
+    }
+    if std::path::Path::new(raw).is_absolute() || raw.split('/').any(|p| p == ".." || p.is_empty()) {
+        return Err(err(StatusCode::BAD_REQUEST, "File path must stay under the run's working directory"));
+    }
+    let target = run.cwd.join(raw);
+    let size = std::fs::metadata(&target).ok().filter(|m| m.is_file()).map(|m| m.len());
+    Ok(Json(json!({"exists": size.is_some(), "size": size})).into_response())
+}
+
 async fn get_diff(State(state): State<Arc<RelayState>>, headers: HeaderMap, Path(id): Path<String>) -> ApiResult {
     require_relay_key(&state, &headers)?;
     let run = get_run_state(&state, &id)?;
@@ -500,6 +525,7 @@ pub fn router(state: Arc<RelayState>) -> Router {
         .route("/relay/v1/runs/{id}/steer", post(steer_run))
         .route("/relay/v1/runs/{id}/abort", post(abort_run))
         .route("/relay/v1/runs/{id}/diff", get(get_diff))
+        .route("/relay/v1/runs/{id}/exists", get(run_file_exists))
         .route("/relay/v1/files", get(read_file).post(write_file))
         .with_state(state)
 }
