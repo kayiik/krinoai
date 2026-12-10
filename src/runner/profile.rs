@@ -569,17 +569,17 @@ mod tests {
         let dir = d.path().join("reused-profile");
 
         let input = Store::profile_inputs_in(&c, &composed).unwrap();
-        let preview = prepare_checked(&dir, input, "copilot", &names("Ana"), false, false, &Default::default()).unwrap();
+        let preview = prepare_checked(&dir, input, "copilot", &names("Ana"), false, false, &Default::default(), None).unwrap();
         assert_eq!(preview.preview["skills"], json!(["clarify-scope", "knowledge-distillation"]));
         assert!(!dir.exists(), "preview does not write");
 
         let input = Store::profile_inputs_in(&c, &composed).unwrap();
-        let _written = prepare_checked(&dir, input, "copilot", &names("Ana"), true, false, &Default::default()).unwrap();
+        let _written = prepare_checked(&dir, input, "copilot", &names("Ana"), true, false, &Default::default(), None).unwrap();
         assert!(dir.join("skills").join("clarify-scope").join("SKILL.md").is_file());
         assert!(dir.join("skills").join("knowledge-distillation").join("SKILL.md").is_file());
 
         let detached = Store::profile_inputs_in(&c, &base).unwrap();
-        let next = prepare_checked(&dir, detached, "copilot", &names("Ana"), true, false, &Default::default()).unwrap();
+        let next = prepare_checked(&dir, detached, "copilot", &names("Ana"), true, false, &Default::default(), None).unwrap();
         assert_eq!(next.preview["skills"], json!([]));
         assert!(!dir.join("skills").join("clarify-scope").exists());
         assert!(!dir.join("skills").join("knowledge-distillation").exists());

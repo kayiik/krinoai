@@ -51,6 +51,9 @@ pub struct ConnectionRow {
 }
 
 const CONNECTION_COLS: &str = "id,kind,auth_kind,account_login,account_id,display_name,workspace_id,app_id,installation_id,client_id,scopes,repos,status,last_verified_at,last_error,created_by,created_at,updated_at";
+/// Same columns, qualified for queries that join `connections` with
+/// `agent_connections` (both tables carry `workspace_id`).
+const CONNECTION_COLS_C: &str = "c.id,c.kind,c.auth_kind,c.account_login,c.account_id,c.display_name,c.workspace_id,c.app_id,c.installation_id,c.client_id,c.scopes,c.repos,c.status,c.last_verified_at,c.last_error,c.created_by,c.created_at,c.updated_at";
 
 fn connection_row(r: &rusqlite::Row) -> rusqlite::Result<ConnectionRow> {
     Ok(ConnectionRow {
@@ -775,7 +778,7 @@ impl Store {
     pub fn agent_connections(&self, agent_id: &str) -> Result<Vec<ConnectionRow>> {
         let db = self.db();
         let mut st = db.prepare(&format!(
-            "SELECT {CONNECTION_COLS} FROM connections c JOIN agent_connections ac ON ac.connection_id=c.id
+            "SELECT {CONNECTION_COLS_C} FROM connections c JOIN agent_connections ac ON ac.connection_id=c.id
              WHERE ac.agent_id=?1 ORDER BY c.account_login COLLATE NOCASE"
         ))?;
         let rows = st
@@ -802,7 +805,7 @@ impl Store {
         workspace_id: i64,
     ) -> Result<Vec<ConnectionRow>> {
         let mut st = c.prepare(&format!(
-            "SELECT {CONNECTION_COLS} FROM connections c JOIN agent_connections ac ON ac.connection_id=c.id
+            "SELECT {CONNECTION_COLS_C} FROM connections c JOIN agent_connections ac ON ac.connection_id=c.id
              WHERE ac.agent_id=?1 AND c.workspace_id=?2 AND c.status='active' ORDER BY c.id"
         ))?;
         let rows = st

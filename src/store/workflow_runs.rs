@@ -6243,6 +6243,20 @@ impl Store {
                     }
                 }
                 for row in rows.values() {
+                    // GitHub Connections slice: a step blocked by a
+                    // missing/revoked/denied connection never ran, so
+                    // on resume it goes back to waiting in place —
+                    // no new generation, no rework. Without this a
+                    // rebind onto a live connection could never
+                    // unblock the run.
+                    if row.status == "blocked" {
+                        c.execute(
+                            "UPDATE workflow_step_runs SET status='waiting',updated_at=?2 WHERE id=?1",
+                            params![row.id, now_ms],
+                        )?;
+                    }
+                }
+                for row in rows.values() {
                     if matches!(row.status.as_str(), "failed" | "cancelled") {
                         // Slice 3.3: resume is rework from the failed
                         // point, so like a send-back it starts a new
@@ -8028,7 +8042,8 @@ mod tests {
             let conn = Connection::open_in_memory().unwrap();
             Store::migrate(&conn).unwrap();
             let s = Store { conn: Mutex::new(conn), root: dir.path().into(),
-                events: broadcast::channel(1024).0, wake: Arc::new(Notify::new()) };
+                events: broadcast::channel(1024).0, wake: Arc::new(Notify::new()),
+                github_tokens: Mutex::new(std::collections::HashMap::new()) };
             s.ensure_builtins("copilot", &dir.path().join("assistant")).unwrap();
             let def = s.create_workflow(&json!({"name":"Launch note","definition":{"steps":[
                 mission("spec", &[]), gate("gate1", &["spec"], &["spec"])
@@ -11441,6 +11456,324 @@ mod tests {
         assert_eq!(
             s.task(task_id).unwrap().criteria,
             Some(json!([{"id":"done_when","text":"Verified"}]))
+        );
+    }
+
+    // GitHub Connections slice: test helpers.
+    fn gh_workspace(s: &Store, dir: &tempfile::TempDir) -> i64 {
+        Store::workspace_id_in(&s.db(), &dir.path().to_string_lossy()).unwrap()
+    }
+
+    fn gh_connection(s: &Store, ws: i64, login: &str, account_id: i64, repos: &[&str]) -> ConnectionRow {
+        s.create_connection(
+            &json!({"kind":"github","auth_kind":"github_app","workspace_id":ws,
+                "account_login":login,"account_id":account_id,"app_id":"12345","installation_id":678,
+                "private_key":"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----",
+                "repos": repos}),
+            "operator",
+        )
+        .unwrap()
+    }
+
+    fn set_agent_workspace(s: &Store, agent: &str, ws: i64) {
+        s.db()
+            .execute("UPDATE agents SET workspace_id=?2 WHERE id=?1", params![agent, ws])
+            .unwrap();
+    }
+
+    fn gh_task(key: &str, deps: &[&str]) -> Value {
+        json!({"key":key,"kind":"task","role":"coder","title":key,"brief":"Do it",
+            "done_when":"Done","connection_kind":"github","depends_on":deps})
+    }
+
+    fn start_gh(
+        s: &Store,
+        dir: &std::path::Path,
+        def: &WorkflowRow,
+        inputs: Value,
+        request: &str,
+        requested: &RunConnectionRequest,
+    ) -> Result<WorkflowRunRow> {
+        s.start_workflow_run_with_trigger_and_connections(
+            &def.id,
+            dir.to_str().unwrap(),
+            &inputs,
+            request,
+            10,
+            "manual",
+            None,
+            None,
+            |_, _| Ok(None),
+            requested,
+        )
+    }
+
+    #[test]
+    fn github_run_binding_snapshot_and_rebind() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant")).unwrap();
+        let ws = gh_workspace(&s, &dir);
+        set_agent_workspace(&s, "coder", ws);
+        set_agent_workspace(&s, "writer", ws);
+        let conn = gh_connection(&s, ws, "octo-org", 42, &["octo-org/repo-a"]);
+        s.grant_agent_connection("coder", &conn.id, "operator").unwrap();
+        let def = create_def(&s, v2def(json!([gh_task("build", &[]), task("docs", &["build"])])));
+        let requested = RunConnectionRequest {
+            bindings: vec![("coder".into(), Some(conn.id.clone()))],
+            ..Default::default()
+        };
+        let run = start_gh(&s, dir.path(), &def, json!({}), "req-gh-1", &requested).unwrap();
+        let bindings = s.role_bindings(&run.id).unwrap();
+        let coder = bindings.iter().find(|b| b.role == "coder").unwrap();
+        assert_eq!(coder.agent_id, "coder");
+        assert_eq!(coder.connection_id, Some(conn.id.clone()));
+        // The materialised task carries the binding's connection.
+        let build_task = step(&s, &run.id, "build")["task_id"].as_i64().unwrap();
+        assert_eq!(
+            s.task(build_task).unwrap().connection_id,
+            Some(conn.id.clone())
+        );
+        // A cross-workspace connection is a 400, not a binding.
+        std::fs::create_dir_all(dir.path().join("other")).unwrap();
+        let other_ws = Store::workspace_id_in(&s.db(), &dir.path().join("other").to_string_lossy()).unwrap();
+        let foreign = gh_connection(&s, other_ws, "far-org", 99, &[]);
+        let bad_requested = RunConnectionRequest {
+            bindings: vec![("coder".into(), Some(foreign.id.clone()))],
+            ..Default::default()
+        };
+        let err = start_gh(&s, dir.path(), &def, json!({}), "req-gh-2", &bad_requested).unwrap_err();
+        assert_eq!(err.code, "BAD_REQUEST");
+        // Settle the build, then rebind the role to another agent on
+        // another connection: the snapshot updates, history is
+        // appended, and the completed task keeps its old agent.
+        settle(&s, &run.id, "build", "Built");
+        let conn2 = gh_connection(&s, ws, "other-org", 43, &[]);
+        s.grant_agent_connection("writer", &conn2.id, "operator").unwrap();
+        let (binding, _) = s
+            .rebind_workflow_role_with_connection(
+                &run.id, "coder", "writer", Some(&conn2.id), "operator", Some("hand off"), 20,
+            )
+            .unwrap();
+        assert_eq!(binding.agent_id, "writer");
+        assert_eq!(binding.connection_id, Some(conn2.id.clone()));
+        assert_eq!(s.role_binding_history(&run.id).unwrap().len(), 1);
+        assert_eq!(s.task(build_task).unwrap().agent_id.as_deref(), Some("coder"));
+        // Rebinding to a connection the new agent is not granted is
+        // rejected and leaves the binding exactly as it was.
+        let err = s
+            .rebind_workflow_role_with_connection(
+                &run.id, "coder", "coder", Some(&conn2.id), "operator", None, 30,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "CONNECTION_NOT_GRANTED");
+        let kept = s
+            .role_bindings(&run.id)
+            .unwrap()
+            .into_iter()
+            .find(|b| b.role == "coder")
+            .unwrap();
+        assert_eq!(kept.agent_id, "writer");
+        assert_eq!(kept.connection_id, Some(conn2.id.clone()));
+    }
+
+    #[test]
+    fn github_trust_grant_gates_schedule_and_trigger() {
+        use crate::clock::local::OsLocalZone;
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant")).unwrap();
+        let ws = gh_workspace(&s, &dir);
+        set_agent_workspace(&s, "coder", ws);
+        let conn = gh_connection(&s, ws, "octo-org", 42, &["octo-org/repo-a"]);
+        s.grant_agent_connection("coder", &conn.id, "operator").unwrap();
+        let exe = std::env::current_exe().unwrap().to_string_lossy().to_string();
+        let def = create_def(
+            &s,
+            v2def(json!([
+                {"key":"inspect","kind":"script","command":exe,"args":["--version"],"timeout_seconds":30},
+                gh_task("build", &["inspect"]),
+            ])),
+        );
+        let workspace = dir.path().to_string_lossy().to_string();
+        let schedule = |name: &str| {
+            s.create_schedule(NewSchedule {
+                name: name.into(),
+                prompt: "".into(),
+                workspace: workspace.clone(),
+                spec: json!({"kind": "interval", "every": "15m"}),
+                tool: None,
+                model: None,
+                permissions: None,
+                made_by: Some("test".into()),
+                creator_session: None,
+                workflow_id: Some(def.id.clone()),
+                target_kind: Some("workflow".into()),
+                connection_ids: vec![conn.id.clone()],
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        // No grant: the schedule holds with SCRIPT_TRUST_REQUIRED and
+        // starts no run.
+        let first = schedule("no-grant");
+        let due = first.next_run_at.unwrap();
+        assert!(s
+            .materialize_scheduled_workflows(due, &OsLocalZone)
+            .unwrap()
+            .is_empty());
+        let held = s.schedule(&first.id).unwrap();
+        assert!(!held.enabled);
+        assert!(held
+            .blocked_reason
+            .as_deref()
+            .unwrap()
+            .contains("Approve the exact local script definition"));
+        assert_eq!(
+            s.db()
+                .query_row("SELECT COUNT(*) FROM workflow_runs", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        // Grant trust for this revision (script + connection): the
+        // schedule now starts a run.
+        s.create_trust_grant(&def.id, def.revision, ws, &[conn.id.clone()], true, "operator")
+            .unwrap();
+        let second = schedule("with-grant");
+        let runs = s
+            .materialize_scheduled_workflows(second.next_run_at.unwrap(), &OsLocalZone)
+            .unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].trigger, "schedule");
+        // Editing the workflow (new revision) voids the grant: the
+        // next schedule holds again.
+        let mut definition = serde_json::to_value(&s.workflow(&def.id).unwrap().definition).unwrap();
+        definition["steps"][1]["brief"] = json!("Do it, revised");
+        let bumped = s
+            .patch_workflow(&def.id, def.revision, &json!({"definition": definition}), 20)
+            .unwrap();
+        assert_eq!(bumped.revision, def.revision + 1);
+        let third = schedule("bumped");
+        assert!(s
+            .materialize_scheduled_workflows(third.next_run_at.unwrap(), &OsLocalZone)
+            .unwrap()
+            .is_empty());
+        assert!(!s.schedule(&third.id).unwrap().enabled);
+        // Trigger without a grant for the new revision: no child, the
+        // failure is audited, the event is still marked processed.
+        let trigger = s
+            .create_workflow_trigger_with_connections(
+                &def.id,
+                "github.push",
+                None,
+                &workspace,
+                &json!({}),
+                &json!([]),
+                &[conn.id.clone()],
+                "operator",
+            )
+            .unwrap();
+        let runs_before: i64 = s
+            .db()
+            .query_row("SELECT COUNT(*) FROM workflow_runs", [], |r| r.get::<_, i64>(0))
+            .unwrap();
+        s.emit_event_with_uid("github.push", None, Some("evt-trig-1"), &json!({})).unwrap();
+        let runs_after: i64 = s
+            .db()
+            .query_row("SELECT COUNT(*) FROM workflow_runs", [], |r| r.get::<_, i64>(0))
+            .unwrap();
+        assert_eq!(runs_after, runs_before);
+        let failures: i64 = s
+            .db()
+            .query_row(
+                "SELECT COUNT(*) FROM audit WHERE action='workflow.trigger_failed' AND subject=?1",
+                [&trigger.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(failures >= 1);
+        let processed: i64 = s
+            .db()
+            .query_row(
+                "SELECT triggers_processed FROM events WHERE event_uid='evt-trig-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(processed, 1);
+        // Grant the new revision: the trigger starts a child, and a
+        // redelivery of the same event uid starts no second child.
+        s.create_trust_grant(&def.id, bumped.revision, ws, &[conn.id.clone()], true, "operator")
+            .unwrap();
+        s.emit_event_with_uid("github.push", None, Some("evt-trig-2"), &json!({})).unwrap();
+        let runs_now: i64 = s
+            .db()
+            .query_row("SELECT COUNT(*) FROM workflow_runs", [], |r| r.get::<_, i64>(0))
+            .unwrap();
+        assert_eq!(runs_now, runs_before + 1);
+        s.emit_event_with_uid("github.push", None, Some("evt-trig-2"), &json!({})).unwrap();
+        let runs_dup: i64 = s
+            .db()
+            .query_row("SELECT COUNT(*) FROM workflow_runs", [], |r| r.get::<_, i64>(0))
+            .unwrap();
+        assert_eq!(runs_dup, runs_now);
+    }
+
+    #[test]
+    fn github_repo_scope_and_revocation_block_steps() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant")).unwrap();
+        let ws = gh_workspace(&s, &dir);
+        set_agent_workspace(&s, "coder", ws);
+        set_agent_workspace(&s, "writer", ws);
+        let conn = gh_connection(&s, ws, "octo-org", 42, &["octo-org/repo-a"]);
+        s.grant_agent_connection("coder", &conn.id, "operator").unwrap();
+        let def = create_def(
+            &s,
+            v2def(json!([gh_task("build", &[]), gh_task("docs", &["build"]), gh_task("ship", &["docs"])])),
+        );
+        let requested = RunConnectionRequest {
+            bindings: vec![("coder".into(), Some(conn.id.clone()))],
+            ..Default::default()
+        };
+        // A repo outside the connection's list blocks the step (the
+        // run does not fail).
+        let run = start_gh(&s, dir.path(), &def, json!({"repo": "other-org/nope"}), "req-scope-1", &requested).unwrap();
+        s.advance_workflow_runs(30).unwrap();
+        assert_eq!(step(&s, &run.id, "build")["status"], "blocked");
+        assert_ne!(s.workflow_run(&run.id).unwrap()["status"], "failed");
+        // Inside the list the steps materialise; revoking the
+        // connection mid-run blocks the next step to materialise
+        // with CONNECTION_REVOKED (blocked, not failed), and a
+        // rebind onto a live connection resumes it.
+        let run2 = start_gh(&s, dir.path(), &def, json!({"repo": "octo-org/repo-a"}), "req-scope-2", &requested).unwrap();
+        settle(&s, &run2.id, "build", "Built");
+        // Complete "docs" without advancing (settle would advance
+        // and materialise "ship" first): revoke before "ship"
+        // materialises, then advance.
+        let docs_task = step(&s, &run2.id, "docs")["task_id"].as_i64().unwrap();
+        let (owner, native_run) = native(&s, docs_task);
+        s.complete_task(docs_task, Some(&owner.id), "Documented").unwrap();
+        s.advance_workflow_runs(20).unwrap();
+        s.finish_run(native_run, Some(0), "ok", |_, _| String::new()).unwrap();
+        // "docs" is done, but "ship" materialises only on the next
+        // advance: revoke in that window.
+        s.revoke_connection(&conn.id, "operator").unwrap();
+        s.advance_workflow_runs(40).unwrap();
+        assert_eq!(step(&s, &run2.id, "ship")["status"], "blocked");
+        assert_eq!(s.workflow_run(&run2.id).unwrap()["status"], "blocked");
+        let conn2 = gh_connection(&s, ws, "other-org", 43, &["octo-org/repo-a"]);
+        s.grant_agent_connection("writer", &conn2.id, "operator").unwrap();
+        let (binding, _) = s
+            .rebind_workflow_role_with_connection(
+                &run2.id, "coder", "writer", Some(&conn2.id), "operator", Some("connection revoked"), 50,
+            )
+            .unwrap();
+        assert_eq!(binding.connection_id, Some(conn2.id.clone()));
+        s.advance_workflow_runs(60).unwrap();
+        assert_eq!(step(&s, &run2.id, "ship")["status"], "running");
+        let ship_task = step(&s, &run2.id, "ship")["task_id"].as_i64().unwrap();
+        assert_eq!(
+            s.task(ship_task).unwrap().connection_id,
+            Some(conn2.id.clone())
         );
     }
 }
