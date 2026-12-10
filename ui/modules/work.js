@@ -2,6 +2,7 @@ import { $, $$, names as personal, resolveModelSpec, ApiError, K, MOCK, PERM_LAB
 import { blockedRecoveryForm, doneWhenEl, isLimit, openSessionBtn, reassignForm, sessLink, stopBtn, terminalBtn } from './inbox.js';
 import { prettyJson } from './session.js';
 import { ap, loadAgent, m4Dialog, projectPage } from './views.js';
+import { connectionSummary, loadConnections } from './connections.js';
 import { canPreviewRef, latestAttempt, refPreviewControls } from './workflows.js';
 import { clearComposer, composeText, composerError, enhanceMessageInput, renderNewWorkRuntime, sendWithUndo, syncNewWorkComposer } from './composer.js';
 
@@ -791,6 +792,10 @@ export function scheduleItem(s) {
   if (s.last_run_at) meta.push(h('span', null, 'last ', timeEl(s.last_run_at)));
   if (Number(s.failures)) meta.push(h('span', { class: 'chip chip-danger' }, plural(Number(s.failures), 'failure')));
   if (s.workspace) meta.push(h('span', { title: wsPath(s.workspace) }, wsName(s.workspace)));
+  if (Array.isArray(s.connection_ids) && s.connection_ids.length) {
+    void loadConnections(null);
+    meta.push(h('span', null, 'GitHub: ', s.connection_ids.map(connectionSummary).join(', ')));
+  }
   if (s.session_id) meta.push(h('a', { href: `#/session/${enc(s.session_id)}` }, 'Last conversation'));
   return h('article', { class: `feed-item sched${s.enabled ? '' : ' off'}` },
     h('div', { class: 'sched-name', title: s.name }, s.name || s.id),

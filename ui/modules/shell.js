@@ -11,6 +11,7 @@ export const destinations = Object.freeze([
   { id: 'missions', label: 'Missions', href: '#/missions' },
   { id: 'workflows', label: 'Workflows', href: '#/workflows' },
   { id: 'agents', label: 'Agents', href: '#/agents' },
+  { id: 'connections', label: 'Connections', href: '#/connections' },
   { id: 'projects', label: 'Projects', href: '#/projects' },
   { id: 'addons', label: 'Add-ons', href: '#/addons' },
   { id: 'settings', label: 'Settings', href: '#/settings' },
@@ -19,7 +20,7 @@ export const destinations = Object.freeze([
 
 export default destinations;
 
-const RAIL_ICONS = { home: 'sparkle', inbox: 'inbox', missions: 'layers', workflows: 'flow', agents: 'bot', projects: 'folder', addons: 'plug', settings: 'gear', glossary: 'book' };
+const RAIL_ICONS = { home: 'sparkle', inbox: 'inbox', missions: 'layers', workflows: 'flow', agents: 'bot', connections: 'branch', projects: 'folder', addons: 'plug', settings: 'gear', glossary: 'book' };
 
 // Only Home carries a personal name; every other label is a fixed concept word.
 const labelOf = (d) => (d.id === 'home' ? names().home : d.label);
@@ -28,7 +29,7 @@ const labelOf = (d) => (d.id === 'home' ? names().home : d.label);
 export function railTarget() {
   return {
     home: 'home', inbox: 'inbox', missions: 'missions', settings: 'settings', session: 'missions',
-    agents: 'agents', agent: 'agents', projects: 'projects', project: 'projects', addons: 'addons',
+    agents: 'agents', agent: 'agents', connections: 'connections', projects: 'projects', project: 'projects', addons: 'addons',
     workflows: 'workflows', 'workflow-run': 'workflows', glossary: 'glossary',
   }[route.view] || null;
 }

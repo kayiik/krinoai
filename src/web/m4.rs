@@ -42,7 +42,7 @@ pub(super) fn routes() -> Router<Shared> {
         .route("/api/connections/{id}/test", post(test_connection))
         .route("/api/connections/{id}/rotate-secret", post(rotate_connection_secret))
         .route("/api/connections/{id}/webhook", post(connection_webhook))
-        .route("/api/agents/{id}/connections", post(grant_agent_connection))
+        .route("/api/agents/{id}/connections", get(list_agent_connections).post(grant_agent_connection))
         .route(
             "/api/agents/{id}/connections/{conn}",
             axum::routing::delete(ungrant_agent_connection),
@@ -853,6 +853,19 @@ async fn connection_webhook(
             &event_payload,
         )?;
         Ok(Json(json!({"event": emitted})))
+    })
+    .await
+}
+
+async fn list_agent_connections(
+    State(app): State<Shared>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult {
+    operator(&app, &h)?;
+    blocking(move || {
+        let _ = app.store.agent(&id)?;
+        Ok(Json(json!({"agent": id, "connections": app.store.agent_connections_json(&id)?})))
     })
     .await
 }

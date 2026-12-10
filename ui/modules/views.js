@@ -3,6 +3,7 @@ import { allowedDirsField, directoryLines, loadGateWorkflowName, needKey, projec
 import { talkToAssistant } from './session.js';
 import { updateTitle } from './shell.js';
 import { TASK_STATUS_CLS, automationAction, callout, formValue, isQueued, knowledgeItem, modelText, newWorkBtn, openEditMission, openNewWork, openTask, paintTabs, projectRoutines, queueItem, renderAgentQueues, renderMailFeed, renderRoutineList, renderSchedules, renderWatches, routineEditor, taskStatusLabel, taskView, toolText, wireTablist, workflows } from './work.js';
+import { connectionCheckboxField, connectionSelectField, grantTrustForRevision, loadConnections, loadTrustGrant, openBindConnectionDialog, workspaceIdForPath, connectionSummary } from './connections.js';
 import { canPreviewRef, flattenSteps, latestAttempt, localPreviewKey, receiptView, resetStepInspector, runNumber, runTelemetry, selectStep, selectedStep, inspectorVersion, statusLabel, stepInspector, stepsTable, workflowDag } from './workflows.js';
 
 
@@ -110,15 +111,58 @@ export function workflowStartForm(w) {
   const status = h('p', { class: 'hint', role: 'status' }, pending ? (pending.script_trust ? 'Pending request: retry recovers the original workspace and inputs.'
     : 'Pending request: retry resubmits the original request; later edits to this form are not sent.') : '');
   const scripts = (steps) => steps.flatMap((s) => s.kind === 'script' ? [s] : scripts(s.steps || []));
+  const ghSteps = (steps) => steps.flatMap((s) => ((s.connection_kind === 'github' && (s.kind === 'task' || s.kind === 'mission')) ? [s] : []).concat(ghSteps(s.steps || [])));
   const review = pending?.script_trust || w;
   const operations = scripts(review.definition?.steps || []);
+  const ghRoles = [...new Set(ghSteps(review.definition?.steps || []).map((s) => s.role || s.agent).filter(Boolean))];
   const start = h('button', { type: 'submit', class: 'btn btn-primary' }, operations.length ? 'Approve scripts and start' : 'Start');
+  // Per-role GitHub connection pickers plus the live trust-grant state
+  // for this revision. They follow the workspace field: changing it
+  // rebuilds them for the new project.
+  const ghBox = h('div', null);
+  const trustLine = h('p', { class: 'hint', role: 'status' });
+  let ghPickers = [];
+  const paintGh = async () => {
+    const wsId = workspaceIdForPath(workspace.value.trim());
+    ghPickers = [];
+    if (!ghRoles.length) { ghBox.replaceChildren(); trustLine.textContent = ''; return; }
+    ghBox.replaceChildren(h('p', { class: 'hint' }, 'GitHub connections, one per role that touches GitHub:'));
+    for (const role of ghRoles) {
+      const field = connectionSelectField({ workspaceId: wsId, selected: pending?.bindings?.find((b) => b.role === role)?.connection_id || '', label: `GitHub connection · role ${role}`, required: true });
+      ghPickers.push({ role, field });
+      ghBox.appendChild(field.root);
+    }
+    if (wsId == null) {
+      trustLine.textContent = 'Pick a known project folder to see its connections and trust grant.';
+      return;
+    }
+    const grant = await loadTrustGrant(w.id, review.revision, wsId);
+    if (!grant) trustLine.textContent = `No trust grant for revision ${review.revision} in this project. A run with scripts or GitHub steps will be rejected until you grant trust for this revision.`;
+    else {
+      const ids = (grant.connection_ids || []).map(connectionSummary).join(', ') || 'none';
+      trustLine.textContent = `Trust grant for revision ${review.revision}: approved connections ${ids}; scripts ${grant.script_trust ? 'approved' : 'not approved'}.`;
+    }
+  };
+  workspace.addEventListener('change', () => void paintGh());
+  const grantBtn = h('button', { type: 'button', class: 'btn btn-sm', hidden: true }, 'Grant trust for this revision');
+  grantBtn.addEventListener('click', async () => {
+    const wsId = workspaceIdForPath(workspace.value.trim());
+    if (wsId == null) { status.textContent = 'Pick a known project folder first.'; return; }
+    const ids = [...new Set(ghPickers.map((p) => p.field.value()).filter(Boolean))];
+    const res = await act(grantBtn, () => grantTrustForRevision(w.id, review.revision, wsId, ids, operations.length > 0), 'Trust granted for this revision. Starting the run again.');
+    if (!res) return;
+    grantBtn.hidden = true;
+    void paintGh();
+    form.requestSubmit();
+  });
   const form = h('form', { class: 'form-grid' }, h('h2', null, 'Start ', w.name),
     h('label', { class: 'field' }, h('span', null, 'Workspace'), workspace),
     operations.length ? h('div', null, h('p', null, `Revision ${review.revision}: approve these exact local operations for this run. They run as your OS user; the workspace is not a sandbox.`),
       h('pre', null, JSON.stringify(operations, null, 2))) : null,
+    ghBox, trustLine, grantBtn,
     h('label', { class: 'field' }, h('span', null, 'Inputs (JSON object)'), inputs), status,
     h('div', { class: 'form-actions' }, h('button', { type: 'button', class: 'btn', onclick: () => dialog.close() }, 'Close'), start));
+  void paintGh();
   form.addEventListener('submit', (e) => {
     e.preventDefault();
     if (connection !== auth.generation || !form.isConnected || !dialog.open) return;
@@ -128,13 +172,16 @@ export function workflowStartForm(w) {
         try { value = JSON.parse(inputs.value); } catch { throw new ApiError(400, 'BAD_INPUTS', 'Inputs must be a JSON object.'); }
         if (!value || Array.isArray(value) || typeof value !== 'object') throw new ApiError(400, 'BAD_INPUTS', 'Inputs must be a JSON object.');
         const folder = workspace.value.trim();
+        const bindings = ghPickers.map((p) => ({ role: p.role, connection_id: p.field.value() })).filter((b) => b.connection_id);
         workflowStarts.set(w.id, { workspace: folder, inputs: value, request_id: crypto.randomUUID(),
-          ...(operations.length ? { script_trust: { workspace: folder, revision: review.revision, definition: review.definition } } : {}) });
+          ...(operations.length ? { script_trust: { workspace: folder, revision: review.revision, definition: review.definition } } : {}),
+          ...(bindings.length ? { bindings, connection_ids: [...new Set(bindings.map((b) => b.connection_id))] } : {}) });
       }
       const body = workflowStarts.get(w.id);
       if (body.script_trust) workspace.readOnly = inputs.readOnly = true;
       status.textContent = body.script_trust ? `Request ${body.request_id}: retries keep the approved workspace, inputs and scripts.`
         : `Request ${body.request_id}: a retry resubmits the original workspace and inputs, not later edits.`;
+      const TRUST_CODES = ['SCRIPT_TRUST_REQUIRED', 'CONNECTION_NOT_GRANTED', 'CONNECTION_MISSING', 'CONNECTION_REVOKED'];
       try {
         const result = await api('POST', `/api/workflows/${enc(w.id)}/runs`, body);
         if (connection !== auth.generation) return;
@@ -144,7 +191,13 @@ export function workflowStartForm(w) {
         location.hash = `#/workflow-run/${enc(result.run.id)}`;
         return result;
       } catch (err) {
-        if (connection === auth.generation && [400, 404, 409].includes(err.status)) { workflowStarts.delete(w.id); workspace.readOnly = inputs.readOnly = false; status.textContent = 'Request rejected. Review inputs before submitting again.'; }
+        if (connection === auth.generation && [400, 404, 409].includes(err.status) && !TRUST_CODES.includes(err.code)) { workflowStarts.delete(w.id); workspace.readOnly = inputs.readOnly = false; status.textContent = 'Request rejected. Review inputs before submitting again.'; }
+        if (connection === auth.generation && TRUST_CODES.includes(err.code)) {
+          // Keep the pending request: the operator grants trust for
+          // this revision, then the same request retries unchanged.
+          status.textContent = `${err.message} Grant trust for this revision, then start again — the workspace, inputs and connections stay as entered.`;
+          grantBtn.hidden = false;
+        }
         throw err;
       }
     });
@@ -195,6 +248,22 @@ export async function loadWorkflowRun(id) {
   }
 }
 
+// Role bindings: role -> agent -> GitHub connection. A run blocked
+// on its connection offers the rebind that resumes it.
+export function runBindingsCard(r) {
+  const bindings = r.bindings || [];
+  if (!bindings.length) return null;
+  void loadConnections(null);
+  const needsGh = (role) => flattenSteps(r.definition?.steps || []).some((s) => (s.role || s.agent) === role && s.connection_kind === 'github');
+  const blocked = r.status === 'blocked' && /CONNECTION_/.test(r.error || '');
+  return h('article', { class: 'card panel' }, h('h2', null, 'Role bindings'),
+    h('ul', { class: 'stack' }, bindings.map((b) => h('li', null,
+      h('strong', null, b.role), ' → ', agentChip(b.agent_id, agentById(b.agent_id)?.name || b.agent_id),
+      b.connection_id ? [' via ', h('span', null, connectionSummary(b.connection_id))] : needsGh(b.role) ? ' · no GitHub connection' : '',
+      blocked && needsGh(b.role) ? [' ', h('button', { type: 'button', class: 'btn btn-sm', onclick: () => openBindConnectionDialog(r, b.role, () => loadWorkflowRun(r.id)) }, 'Bind a connection')] : null))),
+    blocked ? h('p', { class: 'hint hint-warn' }, r.error) : null);
+}
+
 export function renderWorkflowRun() {
   if (route.view !== 'workflow-run') return;
   const state = workflowRunPage;
@@ -231,6 +300,7 @@ export function renderWorkflowRun() {
           r.workspace ? h('p', { class: 'mono' }, r.workspace) : null,
           runTelemetry(r) ? h('p', null, 'Recorded telemetry: ', runTelemetry(r)) : null]),
         r.error ? h('p', { class: 'hint hint-warn' }, r.error) : null) : state.error ? null : loadingEl(),
+      r ? runBindingsCard(r) : null,
       r ? h('div', { class: 'run-workbench' },
         workflowDag(r.definition, r, { selected: selectedStep(r.id), onSelect: select }), stepInspector(r, selectedStep(r.id), rerender)) : null,
       r ? h('article', { class: 'card panel' }, h('h2', null, 'Steps'), h('div', { class: 'table-scroll' }, stepsTable(r)),
@@ -2076,6 +2146,19 @@ export function agentForm(base, isNew) {
       : h('p', { class: 'hint' }, 'The library is empty. ', h('a', { href: '#/addons' }, 'Add an add-on'), ' first.'));
   const mcpOffField = h('label', { class: 'field' }, lbl('Your MCP servers this agent shouldn’t get', 'comma-separated'),
     h('input', { name: 'mcp_off', value: (v.mcp_off || []).join(', '), autocomplete: 'off', spellcheck: 'false', placeholder: 'For example: github, playwright' }));
+  // GitHub connections are scoped to the agent's home project: no
+  // project, no grants. The field loads the agent's current grants
+  // after the form paints; saves sync them via the grant endpoints.
+  const ghWs = workspaceIdForPath(wsPath(v.project));
+  const ghField = ghWs ? connectionCheckboxField({ workspaceId: ghWs, selected: [], label: 'GitHub connections' }) : null;
+  f.ghConnections = ghField;
+  if (ghField && !isNew) {
+    api('GET', `/api/agents/${enc(v.id)}/connections`)
+      .then((d) => ghField.setSelected((d.connections || []).map((c) => c.id)))
+      .catch(() => {});
+  }
+  const ghSection = ghField ? ghField.root
+    : h('p', { class: 'hint' }, 'GitHub connections are granted per project. Give this agent a home project above, save, then grant its GitHub connections here.');
   const remoteCapNote = h('p', { class: 'hint', hidden: true },
     'Remote OpenCode servers run with their own tools and remote folders. Set per-project remote folders on each Project page; deliverables transfer through Krino automatically.');
   const syncRuntimeUi = () => {
@@ -2119,7 +2202,8 @@ export function agentForm(base, isNew) {
       remoteCapNote,
       dirsWrap,
       addonsField,
-      mcpOffField),
+      mcpOffField,
+      ghSection),
   );
   syncRuntimeUi();
   const status = h('span', { class: 'ae-dirty', 'aria-live': 'polite' });
@@ -2159,7 +2243,32 @@ export function collectAgent(f, base) {
     allowed_dirs: directoryLines(val('allowed_dirs')),
     // Add-ons missing from the library stay attached; this form can't show them.
     addons: [...$$('input[name="addons"]:checked', f).map((i) => i.value), ...(base?.addons || []).filter((id) => !known.has(id))],
+    // GitHub connections, when the form showed them (agent has a home project).
+    connections: f.ghConnections ? f.ghConnections.value() : null,
   };
+}
+
+// Sync an agent's GitHub grants to exactly the wanted set, after the
+// agent itself saved. Failures are surfaced, never silent.
+async function syncAgentConnections(agentId, wanted) {
+  if (!Array.isArray(wanted)) return;
+  let current = [];
+  try {
+    current = (await api('GET', `/api/agents/${enc(agentId)}/connections`)).connections?.map((c) => c.id) || [];
+  } catch (err) {
+    toast('Couldn\u2019t read the agent\u2019s GitHub grants: ' + err.message, 'error', err.code);
+    return;
+  }
+  const want = new Set(wanted);
+  for (const id of current) {
+    if (!want.has(id)) await api('DELETE', `/api/agents/${enc(agentId)}/connections/${enc(id)}`).catch(() => {});
+  }
+  for (const id of want) {
+    if (!current.includes(id)) {
+      await api('POST', `/api/agents/${enc(agentId)}/connections`, { connection_id: id })
+        .catch((err) => toast('Couldn\u2019t grant that GitHub connection: ' + err.message, 'error', err.code));
+    }
+  }
 }
 
 export const sameList = (a, b) => JSON.stringify([...(a || [])].map(String).sort()) === JSON.stringify([...(b || [])].map(String).sort());
@@ -2206,6 +2315,8 @@ export async function saveAgent(f, base, isNew, btn) {
   const res = await act(btn, () => api('POST', isNew ? '/api/agents' : `/api/agents/${enc(base.id)}`, body),
     (r) => (isNew ? `${r.agent?.name || v.name} is on your roster` : `${r.agent?.name || v.name} saved`));
   if (!res) return;
+  // The agent saved: sync its GitHub grants before navigating on.
+  await syncAgentConnections(res.agent?.id || base?.id, v.connections);
   ap.dirty = false;
   if (isNew) {
     if (res.agent?.id) location.hash = `#/agents/${enc(res.agent.id)}`;

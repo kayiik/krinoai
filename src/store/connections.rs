@@ -787,6 +787,18 @@ impl Store {
         Ok(rows)
     }
 
+    /// The agent's granted connections as public JSON (never secrets).
+    pub fn agent_connections_json(&self, agent_id: &str) -> Result<Vec<Value>> {
+        let rows = self.agent_connections(agent_id)?;
+        let db = self.db();
+        rows.iter()
+            .map(|row| {
+                let flags = Self::secret_flags_in(&db, &row.id)?;
+                Ok(row.to_public_json(&flags))
+            })
+            .collect()
+    }
+
     pub fn connection_agent_ids(&self, connection_id: &str) -> Result<Vec<String>> {
         let db = self.db();
         let mut st = db.prepare(

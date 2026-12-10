@@ -8,6 +8,7 @@ import { connectPendingSends, setupComposers, showWithdrawnInboxDrafts } from '.
 import { resetStepInspector } from './ui/modules/workflows.js';
 import { renderConn, renderCounts, renderDatalist, renderGlossary, renderIdentity, renderNav, renderProjectScope, setProject, setupKeys, setupPalette, setupProjectScope, setupRail, updateTitle } from './ui/modules/shell.js';
 import { enterAgentPage, enterProject, enterSettings, leaveAgentPage, leaveProject, leaveSettings, leaveWorkflowRun, loadAddons, loadProjects, loadWorkflowRun, renderAddonsPage, renderAgentPage, renderAgentsPage, renderProject, renderProjectsPage, renderSettings, renderWorkflowRun, renderWorkflowsPage, retireWorkflowForms, setupAddonDialog, setupAgentsPage, setupDialogs, setupProjects, setupSettings, workflowEditor } from './ui/modules/views.js';
+import { renderConnectionsPage } from './ui/modules/connections.js';
 import { renderAgents, renderBoard, renderEarlierConversations, renderTaskDialog, renderWork, setupNewWork, setupSideForms, setupTabs, staleConversationDirectory } from './ui/modules/work.js';
 import { isOnboardingPending, renderOnboarding, renderSetupBanner } from './ui/modules/onboarding.js';
 
@@ -47,6 +48,7 @@ function render() {
     case 'addons': renderAddonsPage(); break;
     case 'workflows': renderWorkflowsPage(); break;
     case 'workflow-run': renderWorkflowRun(); break;
+    case 'connections': renderConnectionsPage(); break;
     case 'inbox': renderInbox(); break;
     case 'missions': renderMissions(); break;
     case 'settings': renderSettings(); break;
@@ -126,6 +128,7 @@ function renderMissions() {
 
 const VIEW_IDS = {
   home: '#view-session', session: '#view-session', agents: '#view-agents', agent: '#view-agent',
+  connections: '#view-connections',
   projects: '#view-projects', project: '#view-project', addons: '#view-addons',
   workflows: '#view-workflows', 'workflow-run': '#view-workflow-run',
   inbox: '#view-inbox', missions: '#view-missions', settings: '#view-settings', glossary: '#view-glossary',
@@ -259,6 +262,10 @@ function parseRoute() {
   if (m) return { view: 'project', id: safeDecode(m[1]) };
   m = hash.match(/^#\/settings(?:\/(personalization|models|clis|defaults|advanced))?\/?$/);
   if (m) return { view: 'settings', tab: m[1] || 'personalization' };
+  // GitHub OAuth returns to #/connections?code=…&state=… (the query
+  // lands inside the fragment); accept it as the connections route.
+  m = hash.match(/^#\/connections(?:\?[^#]*)?\/?$/);
+  if (m) return { view: 'connections' };
   for (const view of ['agents', 'projects', 'addons', 'workflows', 'inbox', 'missions', 'glossary']) {
     if (new RegExp(`^#/${view}/?$`).test(hash)) return { view };
   }
@@ -306,6 +313,10 @@ function applyRoute() {
       break;
     case 'workflows':
       renderWorkflowsPage();
+      if (prev !== route.view) window.scrollTo(0, 0);
+      break;
+    case 'connections':
+      renderConnectionsPage();
       if (prev !== route.view) window.scrollTo(0, 0);
       break;
     case 'session':

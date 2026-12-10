@@ -134,6 +134,7 @@
       <button type="button" role="tab" id="st-clis" aria-controls="sp-clis" data-tab="clis">CLIs</button>
       <button type="button" role="tab" id="st-defaults" aria-controls="sp-defaults" data-tab="defaults">Defaults</button>
       <button type="button" role="tab" id="st-advanced" aria-controls="sp-advanced" data-tab="advanced">Advanced</button>
+      <a class="tab-link" href="#/connections">Connections</a>
     </div>
 
     <div class="tab-body settings-panel" role="tabpanel" id="sp-personalization" aria-labelledby="st-personalization">
@@ -342,6 +343,10 @@
     </div>
     <div id="workflow-blueprints" class="need-actions"></div>
     <div id="workflows-list" class="stack"></div>
+  </div>
+
+  <div id="view-connections" class="page" hidden>
+    <div id="connections-list" class="stack" aria-live="polite"></div>
   </div>
 
   <div id="view-workflow-run" class="page" hidden>
