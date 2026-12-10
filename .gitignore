@@ -5,3 +5,4 @@
 /ui/dev/screens/
 __pycache__/
 *.pyc
+gate/.state/
