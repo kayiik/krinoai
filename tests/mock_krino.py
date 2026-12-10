@@ -27,11 +27,11 @@ from urllib.parse import urlparse
 
 QUESTION_SET = "qs_Mock123"
 TOOLS = [
-    "state", "start_session", "create_tasks", "claim_task", "update_task", "complete_task",
-    "handoff_task", "claim", "release", "send_mail", "read_mail", "add_knowledge", "search_knowledge",
+    "state", "start_session", "delegate", "take_mission", "update", "report",
+    "handoff", "claim", "release", "message", "messages", "remember", "recall",
     "create_session", "list_sessions", "get_session", "get_session_output", "delete_session",
     "set_attention", "clear_attention", "list_schedules", "set_schedule", "remove_schedule",
-    "get_workflow", "update_workflow", "publish_questions", "read_answers", "settle_questions",
+    "get_workflow", "update_progress", "publish_questions", "read_answers", "settle_questions",
     "withdraw_question",
     # Mock-only helpers.
     "echo", "fail",
@@ -90,10 +90,10 @@ class MockKrino:
                                      "Stop now and end your turn; the operator's answers will resume you.")
         if name == "read_answers":
             return self._text(token, f"{args.get('setId')}: q1: PostgresDB\nq2 (own words): Call it Gamma-Ray")
-        if name == "create_tasks":
-            created = [{"id": 100 + i, "code": f"T-{100 + i}"} for i, _ in enumerate(args.get("tasks") or [])]
+        if name == "delegate":
+            created = [{"id": 100 + i, "code": f"T-{100 + i}"} for i, _ in enumerate(args.get("missions") or [])]
             return self._json(token, {"created": created})
-        if name in ("complete_task", "update_task", "send_mail", "release", "clear_attention", "set_attention"):
+        if name in ("report", "update", "message", "release", "clear_attention", "set_attention"):
             return self._json(token, {"ok": True, "tool": name})
         if name == "claim":
             scope = args.get("scope")
@@ -101,7 +101,7 @@ class MockKrino:
             if holder == token:
                 return self._json(token, {"ok": True, "scope": scope})
             return self._json(token, {"ok": False, "held_by": holder})
-        if name == "read_mail":
+        if name == "messages":
             return self._json(token, {"mail": [{"id": 1, "from": "someone", "subject": "heads-up", "body": "hi"}]})
         if name == "create_session":
             if args.get("schedule"):
@@ -117,7 +117,7 @@ class MockKrino:
         if name == "remove_schedule":
             removed = self.schedules.pop(args.get("id"), None) is not None
             return self._json(token, {"ok": True, "removed": removed})
-        if name == "update_workflow":
+        if name == "update_progress":
             state = self.workflows.setdefault(token, {"revision": 0, "workflow": None, "mutations": {}})
             mutation = args.get("mutationId")
             if mutation in state["mutations"]:
@@ -406,19 +406,19 @@ class SelfTest:
                     "steps": [{"id": "s1", "phaseId": "p1", "title": "Plan it", "state": "working"}],
                     "currentStepId": "s1", "skillsUsed": []}
         self.mock.tasks[token] = {"id": 5, "code": "T-5", "title": "Wire it", "brief": "Do it.\n" + fake_line([[
-            {"call": "update_workflow", "args": {"expectedRevision": 0, "mutationId": "m1", "workflow": workflow}},
+            {"call": "update_progress", "args": {"expectedRevision": 0, "mutationId": "m1", "workflow": workflow}},
             {"say": "WF1 error=$LAST_ERROR revision=$LAST.revision"},
-            {"call": "update_workflow", "args": {"expectedRevision": 0, "mutationId": "m1", "workflow": workflow}},
+            {"call": "update_progress", "args": {"expectedRevision": 0, "mutationId": "m1", "workflow": workflow}},
             {"say": "WF2 error=$LAST_ERROR revision=$LAST.revision"},
-            {"call": "update_workflow", "args": {"expectedRevision": 0, "mutationId": "m2", "workflow": workflow}},
+            {"call": "update_progress", "args": {"expectedRevision": 0, "mutationId": "m2", "workflow": workflow}},
             {"say": "WF3 error=$LAST_ERROR"},
         ]])}
         prompt = "Task T-5: Wire it (the brief has the script)"
         run = self.run(session, prompt, self.config(token))
         check.that(run.returncode == 0, f"exit code {run.returncode}")
         self.shape(check, run, prompt)
-        flags = [t[1] for t in run.tools() if t[0] == "krino-update_workflow"]
-        check.that(flags == [True, True, False], f"update_workflow successes {flags}")
+        flags = [t[1] for t in run.tools() if t[0] == "krino-update_progress"]
+        check.that(flags == [True, True, False], f"update_progress successes {flags}")
         says = run.says()
         for expected in ("WF1 error=false revision=1", "WF2 error=false revision=1", "WF3 error=true"):
             check.that(expected in says, f"missing say {expected!r}: {says}")
@@ -429,13 +429,13 @@ class SelfTest:
         self.mock.tasks[token] = {"id": 6, "title": "Plain task", "brief": "No script here"}
         run = self.run(session, "Do the plain task", self.config(token))
         check.that(run.returncode == 0, f"task default exit code {run.returncode}")
-        completes = self.mock.calls_of(token, "complete_task")
-        check.that(completes == [{"result": "fake: done Plain task"}], f"default complete_task {completes}")
+        completes = self.mock.calls_of(token, "report")
+        check.that(completes == [{"result": "fake: done Plain task"}], f"default report {completes}")
         check.that("fake: done Plain task" in run.says(), f"default task say {run.says()}")
         token, session = "tok-default", str(uuid.uuid4())
         run = self.run(session, "Just chat", self.config(token))
         check.that(run.returncode == 0 and run.says() == ["fake: ok"], f"default say {run.says()}")
-        check.that(not self.mock.calls_of(token, "complete_task"), "complete_task called without a task")
+        check.that(not self.mock.calls_of(token, "report"), "report called without a task")
 
     def operator_message(self, check):
         token, session = "tok-msg", str(uuid.uuid4())
@@ -448,7 +448,7 @@ class SelfTest:
     def sse_and_placeholders(self, check):
         token, session = "tok-sse", str(uuid.uuid4())
         prompt = fake_line([[
-            {"call": "create_tasks", "args": {"tasks": [{"title": "A"}, {"title": "B", "depends_on": ["#1"]}]}},
+            {"call": "delegate", "args": {"missions": [{"title": "A"}, {"title": "B", "depends_on": ["#1"]}]}},
             {"call": "echo", "args": {"turn": "$TURN", "me": "$SESSION", "first": "$LAST.created.0",
                                       "text": "id $LAST.created.1.code!", "missing": "$LAST.nope",
                                       "empty": "", "accent": "\u00e9-$TURN", "dollar": "$5 and $"}},

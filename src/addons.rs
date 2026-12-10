@@ -831,12 +831,22 @@ mod tests {
 
     #[test]
     fn manifest_paths_stay_inside_the_add_on() {
+        // `inside` resolves against the host path syntax, so the absolute-path
+        // cases below use a Windows root on Windows and a Unix root elsewhere.
+        // Krino ships on Windows; the Linux run only proves the same
+        // containment rule under Unix syntax.
+        #[cfg(windows)]
         let root = Path::new("C:/lib/x");
+        #[cfg(not(windows))]
+        let root = Path::new("/lib/x");
         assert_eq!(inside(root, "./skills"), Some(root.join("skills")));
         assert_eq!(inside(root, "a/../b"), Some(root.join("b")));
         assert_eq!(inside(root, "../outside"), None);
         assert_eq!(inside(root, "a/../../outside"), None);
+        #[cfg(windows)]
         assert_eq!(inside(root, "C:/Windows"), None);
+        #[cfg(not(windows))]
+        assert_eq!(inside(root, "/etc"), None);
         let (_s, d) = crate::store::test_store();
         let outside = d.path().join("secrets");
         std::fs::create_dir_all(outside.join("leak")).unwrap();

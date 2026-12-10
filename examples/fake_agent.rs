@@ -1115,7 +1115,7 @@ impl Agent {
                     .map(value_text)
                     .unwrap_or_else(|| "task".to_string());
                 let result = format!("fake: done {title}");
-                self.call("complete_task", json!({ "result": result }), None);
+                self.call("report", json!({ "result": result }), None);
                 self.say(&result);
             }
             None => self.say("fake: ok"),

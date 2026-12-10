@@ -12,7 +12,14 @@ import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
-
+# Both tests drive scripts/package.ps1 through PowerShell. The script is a
+# Windows packaging script (it assumes `C:\tmp`, `krino.exe`, and Windows
+# path handling), so without a PowerShell on PATH there is nothing to
+# exercise here; the tests still run on Windows CI.
+@unittest.skipUnless(
+    shutil.which("pwsh") or shutil.which("powershell"),
+    "PowerShell is required to exercise scripts/package.ps1",
+)
 class PackageM4Tests(unittest.TestCase):
     def test_offline_build_restores_caller_context_on_every_exit(self):
         for outcome in ("success", "cargo_failure", "cwd_failure"):

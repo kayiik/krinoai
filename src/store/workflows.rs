@@ -801,13 +801,30 @@ mod tests {
         s.ensure_builtins("copilot", &d.path().join("assistant")).unwrap();
         let workspace = d.path().to_string_lossy().to_string();
 
+        // The sentinel check is about the marker text, not the drive letter,
+        // so the verifier paths use the host syntax, as
+        // `pr_driven_delivery_blueprint` itself does. On Linux a `C:\...`
+        // command is rejected as a non-absolute path before the sentinel
+        // check ever runs.
+        #[cfg(windows)]
+        let (marker_command, configured, setup_path) = (
+            r"C:\__KRINO_CONFIGURE_VERIFIER__\verifier.exe",
+            r"C:\configured\verifier.exe",
+            r"C:\Krino-Setup-Required\verifier.exe",
+        );
+        #[cfg(not(windows))]
+        let (marker_command, configured, setup_path) = (
+            "/__KRINO_CONFIGURE_VERIFIER__/verifier.exe",
+            "/configured/verifier.exe",
+            "/Krino-Setup-Required/verifier.exe",
+        );
         for (name, command, args) in [
-            ("legacy marker command", r"C:\__KRINO_CONFIGURE_VERIFIER__\verifier.exe", json!([])),
-            ("legacy marker argument", r"C:\configured\verifier.exe", json!(["__KRINO_CONFIGURE_VERIFIER__"])),
-            ("legacy setup path", r"C:\Krino-Setup-Required\verifier.exe", json!([])),
-            ("current marker command", r"C:\__KRINO_CONFIGURE_VERIFIER__\verifier.exe", json!([])),
-            ("current marker argument", r"C:\configured\verifier.exe", json!(["__KRINO_CONFIGURE_VERIFIER__"])),
-            ("current setup path", r"C:\Krino-Setup-Required\verifier.exe", json!([])),
+            ("legacy marker command", marker_command, json!([])),
+            ("legacy marker argument", configured, json!(["__KRINO_CONFIGURE_VERIFIER__"])),
+            ("legacy setup path", setup_path, json!([])),
+            ("current marker command", marker_command, json!([])),
+            ("current marker argument", configured, json!(["__KRINO_CONFIGURE_VERIFIER__"])),
+            ("current setup path", setup_path, json!([])),
         ] {
             let mut definition = pr_driven_delivery_blueprint(GENERAL).unwrap()["definition"].clone();
             let verifier = definition["steps"].as_array_mut().unwrap().iter_mut()

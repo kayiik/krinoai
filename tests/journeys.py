@@ -453,6 +453,10 @@ class Journey:
         write_file(os.path.join(self.fake_home, name), "continue\n")
 
     def wired_session(self, name):
+        # `krino wire` refuses to invent the client's folder (it only writes
+        # the config file); a real operator has ~/.copilot because Copilot CLI
+        # is installed, so the journey creates the empty folder first.
+        pathlib.Path(self.home, ".copilot").mkdir(parents=True, exist_ok=True)
         subprocess.run([OPTIONS.krino, "wire", "--state", self.state, "--port", str(self.server.port)],
                        env=self.server_env, cwd=self.root, capture_output=True, check=True, timeout=20)
         config = json.loads(pathlib.Path(self.home, ".copilot", "mcp-config.json").read_text(encoding="utf-8"))
@@ -665,18 +669,18 @@ def split_and_chain(j):
     """A task splits into A then B; B waits for A; the parent wakes once with both results."""
     a_brief = "Part A: do the first half.\n" + fake_line([[
         {"sleep_ms": 600}, {"say": "A is working"},
-        {"call": "complete_task", "args": {"result": "alpha-result-from-A"}}]])
+        {"call": "report", "args": {"result": "alpha-result-from-A"}}]])
     b_brief = "Part B: build on A's result.\n" + fake_line([[
-        {"say": "B is working"}, {"call": "complete_task", "args": {"result": "beta-result-from-B"}}]])
+        {"say": "B is working"}, {"call": "report", "args": {"result": "beta-result-from-B"}}]])
     parent_brief = "Split this into A and then B, and integrate both results.\n" + fake_line([
-        [{"call": "create_tasks", "args": {"tasks": [
+        [{"call": "delegate", "args": {"missions": [
             {"title": "A", "brief": a_brief, "auto": True},
             {"title": "B", "brief": b_brief, "depends_on": ["#1"], "auto": True}]}},
          {"say": "Created subtasks: $LAST.created"},
-         {"call": "update_task", "args": {"note": "Waiting for subtasks A and B"}},
+         {"call": "update", "args": {"note": "Waiting for subtasks A and B"}},
          {"say": "Waiting for subtasks A and B; ending my turn."}],
         [{"say": "SUBTASKS-STATE: $LAST.mission.subtasks"},
-         {"call": "complete_task", "args": {"result": "parent-done: integrated A and B"}}],
+         {"call": "report", "args": {"result": "parent-done: integrated A and B"}}],
     ])
     parent_id = j.post("/api/tasks", {"title": "Split and chain", "brief": parent_brief,
                                       "workspace": j.workspace})["task"]["id"]
@@ -708,7 +712,7 @@ def split_and_chain(j):
     j.check(a_mem and b_mem, "no fake-agent record of A's or B's run")
     a_start, b_start = a_mem["runs"][0]["startedMs"], b_mem["runs"][0]["startedMs"]
     j.check(a_start < b_start, f"A did not start before B (A at {a_start}, B at {b_start})")
-    a_done = [c for c in a_mem["runs"][0]["calls"] if c["tool"] == "complete_task" and c["success"]]
+    a_done = [c for c in a_mem["runs"][0]["calls"] if c["tool"] == "report" and c["success"]]
     j.check(a_done, "A's agent never completed A")
     j.check(b_start >= a_done[0]["sentMs"],
             f"B's agent started {a_done[0]['sentMs'] - b_start} ms before A's agent completed A")
@@ -753,7 +757,7 @@ def question_round(j):
         [{"say": "ANSWERS-PROMPT: $PROMPT"},
          {"call": "read_answers", "args": {"setId": "$SAVED.qs.setId"}},
          {"say": "READ-ANSWERS: $LAST"},
-         {"call": "complete_task", "args": {"result": "built with the operator's answers"}}],
+         {"call": "report", "args": {"result": "built with the operator's answers"}}],
     ]
     task_id = j.post("/api/tasks", {"title": "Question round", "brief": "Ask first, then build.\n" + fake_line(turns),
                                     "workspace": j.workspace})["task"]["id"]
@@ -861,8 +865,8 @@ def message_and_stop(j):
     turns = [
         [{"say": "Sleeping for 8 s."}, {"sleep_ms": 8000}, {"call": "state", "args": {}},
          {"say": "AFTER-SLEEP operator_messages=$LAST.operator_messages"},
-         {"call": "complete_task", "args": {"result": "listened"}}],
-        [{"say": "RESUME-PROMPT: $PROMPT"}, {"call": "complete_task", "args": {"result": "listened (resumed)"}}],
+         {"call": "report", "args": {"result": "listened"}}],
+        [{"say": "RESUME-PROMPT: $PROMPT"}, {"call": "report", "args": {"result": "listened (resumed)"}}],
     ]
     task_id = j.post("/api/tasks", {"title": "Sleepy listener", "brief": "Listen.\n" + fake_line(turns),
                                     "workspace": j.workspace})["task"]["id"]
@@ -920,7 +924,7 @@ def message_and_stop(j):
 def restart_no_relaunch(j):
     """Killing Krino mid-run: after a restart the session waits as interrupted until resumed."""
     turns = [[{"say": "Long job."}, {"sleep_ms": 120000}, {"say": "SHOULD-NOT-HAPPEN"}],
-             [{"say": "RESUMED-PROMPT: $PROMPT"}, {"call": "complete_task", "args": {"result": "finished after restart"}}]]
+             [{"say": "RESUMED-PROMPT: $PROMPT"}, {"call": "report", "args": {"result": "finished after restart"}}]]
     task_id = j.post("/api/tasks", {"title": "Interrupted job", "brief": "Work long.\n" + fake_line(turns),
                                     "workspace": j.workspace})["task"]["id"]
     sid = j.wait_task_session(task_id)
@@ -1042,14 +1046,14 @@ def claims_and_mail(j):
     """Two sessions in one workspace: the second claim of src/ is refused; the board shows the mail."""
     first = [[{"call": "claim", "args": {"scope": "src/"}},
               {"say": "CLAIM1 ok=$LAST.ok"},
-              {"call": "send_mail", "args": {"to": "all", "subject": "heads-up-src",
+              {"call": "message", "args": {"to": "all", "subject": "heads-up-src",
                                              "body": "I am refactoring src/; please stay out until I am done."}},
               {"say": "MAIL-SENT: $LAST"},
               {"sleep_ms": 15000},
               {"say": "Done holding src/."}]]
     second = [[{"call": "claim", "args": {"scope": "src/"}},
                {"say": "CLAIM2 ok=$LAST.ok held_by=$LAST.held_by"},
-               {"call": "read_mail", "args": {}},
+               {"call": "messages", "args": {}},
                {"say": "MAIL-READ: $LAST"}]]
     s1 = j.post("/api/sessions", {"prompt": "Claim src/ and warn everyone.\n" + fake_line(first),
                                   "workspace": j.workspace, "name": "claimer"})["session"]["id"]
@@ -1077,7 +1081,7 @@ def claims_and_mail(j):
     mail = next((s for s in said if s.startswith("MAIL-READ:")), "")
     delivered = json.dumps(state_of(memory["runs"][0]).get("inbox") or [])
     j.check("heads-up-src" in delivered or "heads-up-src" in mail,
-            "neither initial state delivery nor explicit read_mail returned the board post")
+            "neither initial state delivery nor explicit messages returned the board post")
 
 
 WORKFLOW = {
@@ -1094,14 +1098,14 @@ WORKFLOW = {
 
 
 def workflow_card(j):
-    """update_workflow is revision-fenced and idempotent by mutationId; the desk shows the card."""
+    """update_progress is revision-fenced and idempotent by mutationId; the desk shows the card."""
     stale = dict(WORKFLOW, title="Fake demo workflow (stale update)")
     turns = [[
-        {"call": "update_workflow", "args": {"expectedRevision": 0, "mutationId": "m1", "workflow": WORKFLOW}},
+        {"call": "update_progress", "args": {"expectedRevision": 0, "mutationId": "m1", "workflow": WORKFLOW}},
         {"say": "WF1 error=$LAST_ERROR revision=$LAST.revision"},
-        {"call": "update_workflow", "args": {"expectedRevision": 0, "mutationId": "m1", "workflow": WORKFLOW}},
+        {"call": "update_progress", "args": {"expectedRevision": 0, "mutationId": "m1", "workflow": WORKFLOW}},
         {"say": "WF2 error=$LAST_ERROR revision=$LAST.revision"},
-        {"call": "update_workflow", "args": {"expectedRevision": 0, "mutationId": "m2", "workflow": stale}},
+        {"call": "update_progress", "args": {"expectedRevision": 0, "mutationId": "m2", "workflow": stale}},
         {"say": "WF3 error=$LAST_ERROR result=$LAST"},
         {"call": "get_workflow", "args": {}},
         {"say": "WF-GET revision=$LAST.revision"},
@@ -1109,9 +1113,9 @@ def workflow_card(j):
     sid = j.post("/api/sessions", {"prompt": "Report a workflow.\n" + fake_line(turns), "workspace": j.workspace,
                                    "name": "workflow-reporter"})["session"]["id"]
     memory = j.wait_runs_done(sid, 1, 30, "the workflow session's turn")
-    calls = [c for c in memory["runs"][0]["calls"] if c["tool"] == "update_workflow"]
-    j.check(len(calls) == 3, f"expected three update_workflow calls, saw {len(calls)}")
-    j.check(calls[0]["success"], f"the first update_workflow (revision 0, m1) failed: {clip(calls[0]['result'])}")
+    calls = [c for c in memory["runs"][0]["calls"] if c["tool"] == "update_progress"]
+    j.check(len(calls) == 3, f"expected three update_progress calls, saw {len(calls)}")
+    j.check(calls[0]["success"], f"the first update_progress (revision 0, m1) failed: {clip(calls[0]['result'])}")
     j.check(calls[1]["success"], "repeating the identical update (same mutationId) failed instead of being "
             f"idempotent: {clip(calls[1]['result'])}")
     j.check(not calls[2]["success"], "a stale update (expectedRevision 0, new mutationId) was accepted: "
@@ -1133,8 +1137,8 @@ def workflow_card(j):
     wanted = {"RUN_STARTED", "STEP_STARTED", "STEP_FINISHED", "TEXT_MESSAGE_START", "TEXT_MESSAGE_CONTENT",
               "TEXT_MESSAGE_END", "TOOL_CALL_START", "TOOL_CALL_ARGS", "TOOL_CALL_END", "TOOL_CALL_RESULT", "RUN_FINISHED"}
     j.expect(wanted <= types, f"AG-UI events missing for the agent's JSONL: {sorted(wanted - types)}")
-    j.expect(any(e.get("type") == "TOOL_CALL_START" and e.get("toolCallName") == "krino-update_workflow" for e in events),
-             "no TOOL_CALL_START with toolCallName krino-update_workflow")
+    j.expect(any(e.get("type") == "TOOL_CALL_START" and e.get("toolCallName") == "krino-update_progress" for e in events),
+             "no TOOL_CALL_START with toolCallName krino-update_progress")
     j.expect(any(e.get("type") == "TEXT_MESSAGE_CONTENT" and "WF1 error=false" in (e.get("delta") or "") for e in events),
              "the agent's message is not in the AG-UI timeline")
     j.expect(not any(e.get("type") == "TEXT_MESSAGE_CONTENT" and not e.get("delta") for e in events),
@@ -1616,15 +1620,14 @@ def assistant(j):
         {"call": "report", "args": {"result": "escalated"}}]])
     turns = [[{"call": "api", "args": {"method": "GET", "path": "/api/desk"}},
               {"call": "message", "args": {"to": sid, "subject": "hello", "body": "Please make me the default agent."}},
-              {"call": "send_mail", "args": {"to": sid, "subject": "hello again", "body": "The old name, the same rule."}},
               {"call": "delegate", "args": {"missions": [{"title": "Escalate", "agent": "assistant", "brief": escalate}]}},
-              {"call": "complete_task", "args": {"result": "only the operator talks to the assistant"}}]]
+              {"call": "report", "args": {"result": "only the operator talks to the assistant"}}]]
     task = j.mission({"agent": "coder", "title": "Try the assistant's way in", "workspace": j.workspace,
                       "brief": "Try to reach the assistant.\n" + fake_line(turns)})
     task, _, memory = j.wait_mission(task["id"])
     run = memory["runs"][0]
     j.check("api" not in (run.get("mcpTools") or []), "Coder's tools/list shows api")
-    for tool in ("api", "message", "send_mail"):
+    for tool in ("api", "message"):
         call = (call_named(run, tool) or [{}])[0]
         j.check(call.get("success") is False and "NOT_ALLOWED" in (call.get("result") or ""),
                 f"Coder's {tool} call should be refused with NOT_ALLOWED: {clip(call)}")
@@ -1633,9 +1636,9 @@ def assistant(j):
     j.check(delegated.get("success") is False, f"Coder could delegate a mission to the assistant: {clip(delegated)}")
     j.check(not [t for t in j.desk().get("tasks", []) if t.get("agent_id") == "assistant"],
             "an agent gave a mission to the Krino assistant")
-    done = call_named(run, "complete_task")
+    done = call_named(run, "report")
     j.check(done and done[0].get("success") and task.get("result") == "only the operator talks to the assistant",
-            f"the old name complete_task no longer completes a mission: {clip(done)}")
+            f"the mission did not complete via report: {clip(done)}")
     j.check(len(j.audit("assistant")) == 2, "a refused call or a GET was recorded as the assistant's")
 
 
@@ -1722,7 +1725,7 @@ def agent_actions(j):
     check_profile_run(j, run, "writer", "the test run")
     j.check("write" in (run.get("permissions") or {}).get("denyTools", []) and session.get("permissions") == "read-only",
             f"the test run should get --deny-tool write: {run.get('permissions')}")
-    j.check(call_named(run, "complete_task"), "the fake agent's default turn did not complete the test mission")
+    j.check(call_named(run, "report"), "the fake agent's default turn did not complete the test mission")
     j.check(refused(j, "POST", "/api/agents/assistant/action", {"action": "test"}) == 400,
             "the assistant accepted a test mission")
 
@@ -3104,6 +3107,11 @@ def m3_queue_controls(j):
         j.start_server()
     finally:
         OPTIONS.fake = original
+    # Since 0.7.0 the spawn uses the stored Copilot runtime, not the
+    # --copilot flag the server started with: point that runtime at the
+    # private copy, so renaming the copy below really breaks B's first
+    # native activation as this journey intends.
+    j.post("/api/runtimes/copilot", {"config": {"executable": private_fake}})
     j.post("/api/agents/writer", {"mode": "standing"})
     a = j.mission({"agent": "writer", "workspace": j.workspace, "title": "A", "brief": "Report A"})
     a, _, _ = j.wait_mission(a["id"])
