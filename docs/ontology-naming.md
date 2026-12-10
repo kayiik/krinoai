@@ -91,3 +91,59 @@ per-project RoleBindings arrive in a later slice. `events` is an
 append-only log, not a bus; subscriptions and dedup arrive later.
 `routines` start tasks, never workflows. `schedules` is the legacy
 interval-only mechanism.
+
+## Slice 3.4: step schema v2
+
+Definitions carry `version: 1 | 2`, absent meaning 1. Version 1 keeps
+the current kinds and accepts no v2-only fields; version 2 uses kind
+`task` with a `role` and rejects kind `mission`. Stored v1 definitions
+keep running unmodified — "new definitions must use role" means
+definitions declaring version 2. There is no warning channel in the
+API, so v1 acceptance is silent.
+
+- `task` is the ontology's task kind: `role` (agent id or name, bound
+  at run start by exact id or case-insensitive name; missing or
+  ambiguous blocks the step, never falls back), `title`, `brief`,
+  `done_when`, plus the mission's `permissions`, `isolation`, `stance`,
+  `extra_addons`, `model`, `tool`, `routes`, `default_route`. The
+  agent-dependent checks definition time could not run run at
+  materialisation instead.
+- Common step fields (all kinds, both versions): `name` (display-only),
+  `failure_policy` (`fail_run` default, `pause_for_operator`,
+  `compensate_and_stop`), `retry_limit` (0–10 retries after the first
+  attempt, default 0; rejected on gates and parallel joins),
+  `compensation` (`{action}` declaration, a description only until
+  slice 3.5 records it), `input_schema` / `output_schema` (v2 only).
+  `WorkflowDef` also takes `input_schema` (v2 only).
+- Gate `gate_policy`: `{when, evaluator, route_back_to}`. Only `when:
+  always` is enforced; `conditional`, `rule` and `trust` are rejected
+  until slice 3.7. `evaluator` is `runtime`, `independent_reviewer`,
+  `operator`, or `{"role": "<name>"}`; the producing role can never
+  hold the evaluator role on the same step. `route_back_to` replaces
+  `send_back_targets`; when both are present they must agree, and the
+  effective list is `gate_policy.route_back_to ?? send_back_targets`.
+  `artifact_input` is a label until the artifact registry (slice 3.9).
+- `constraints.not_same_agent_as` names a step key. Static identity
+  (same agent id on two missions, same role string on two tasks) is
+  rejected at definition time; cross-kind pairs defer to run time
+  (slice 3.10).
+- JSON Schema is validated with `serde_json` only — no new crate. The
+  supported subset is bool schemas; `type` (incl. `integer`),
+  `properties`, `required`, `additionalProperties`, `items`,
+  `prefixItems`, `enum`, `const`, numeric bounds, `minLength` /
+  `maxLength` / `minItems` / `maxItems`, `allOf` / `anyOf` / `oneOf` /
+  `not`; `title`, `description`, `format`, `$schema`, `default` and
+  `examples` are ignored. `pattern` is rejected (this build has no
+  regex engine) and `$ref` is rejected (inline the schema); any other
+  keyword is rejected as unsupported.
+- Run inputs are validated at run start against the definition's
+  `input_schema` and against the `input_schema` of every root step
+  (a root step's input is the run inputs). A step's output is validated
+  against its `output_schema` when the step settles successfully; a
+  mismatch fails the step like a native failure (in 3.4: step failed,
+  run failed; slice 3.5 routes it through the failure policy).
+- The PR-Driven Delivery blueprint is migrated to v2 (`task` steps
+  with roles, gates with `gate_policy`), and keeps running through the
+  task bridge. The editor emits version 2 when any task step exists
+  (or the workflow is already v2) and strips `gate_policy` from gates
+  when saving version 1.

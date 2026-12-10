@@ -475,6 +475,35 @@ fn definition_steps<'a>(steps: &'a [WorkflowStep], out: &mut BTreeMap<&'a str, &
     }
 }
 
+/// Slice 3.4: typed I/O at run start. The run's `inputs` must satisfy
+/// the definition's `input_schema` and the `input_schema` of every root
+/// step (a step with no prerequisites takes the run inputs as its
+/// input). Steps with prerequisites are checked at materialisation
+/// (slice 3.6), when their upstream outputs exist.
+pub(crate) fn validate_workflow_inputs(definition: &WorkflowDef, inputs: &Value) -> Result<()> {
+    if let Some(schema) = &definition.input_schema {
+        super::workflows::validate_against_schema(inputs, schema).map_err(|error| {
+            bad(format!("inputs do not satisfy the workflow input_schema: {error}"))
+        })?;
+    }
+    let mut definitions = BTreeMap::new();
+    definition_steps(&definition.steps, &mut definitions);
+    for step in definitions.values() {
+        if !step.depends_on.is_empty() {
+            continue;
+        }
+        if let Some(schema) = &step.input_schema {
+            super::workflows::validate_against_schema(inputs, schema).map_err(|error| {
+                bad(format!(
+                    "inputs do not satisfy step {} input_schema: {error}",
+                    step.key
+                ))
+            })?;
+        }
+    }
+    Ok(())
+}
+
 fn ancestor_keys(definitions: &BTreeMap<&str, &WorkflowStep>, key: &str) -> BTreeSet<String> {
     let mut ancestors = BTreeSet::new();
     let mut pending = definitions[key].depends_on.clone();
@@ -505,12 +534,156 @@ fn insert_step_in(
     let kind = match step.kind {
         StepKind::Script { .. } => "script",
         StepKind::Mission { .. } => "mission",
+        StepKind::Task { .. } => "task",
         StepKind::Parallel { .. } => "parallel",
         StepKind::Gate { .. } => "gate",
     };
     c.execute("INSERT INTO workflow_step_runs(run_id,step_key,kind,generation,attempt,status,task_id,decision_id,note,created_at,updated_at,revises_task_id)
         VALUES(?1,?2,?3,?4,?5,'waiting',NULL,NULL,?6,?7,?7,?8)", params![run,step.key,kind,generation,attempt,note,now,revises_task_id])?;
     Ok(())
+}
+
+/// Slice 3.4 bridge: resolve a task step's role to an agent at run
+/// start, by exact id or case-insensitive name. A role that matches no
+/// agent, matches more than one, or resolves to an archived or
+/// assistant agent blocks the step (ontology p.24: the run waits, it
+/// does not fail and never falls back to an unqualified agent). Real
+/// RoleBindings arrive in slice 3.10; until then the role name is the
+/// binding.
+fn resolve_workflow_role_in(c: &Connection, role: &str) -> Result<AgentRow> {
+    let role = role.trim();
+    let mut st = c.prepare(
+        "SELECT DISTINCT id FROM agents WHERE id=?1 COLLATE BINARY OR name=?1 COLLATE NOCASE ORDER BY id LIMIT 2",
+    )?;
+    let ids = st
+        .query_map([role], |r| r.get::<_, String>(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let id = match ids.as_slice() {
+        [] => return Err(not_found(format!("No agent satisfies role \"{role}\""))),
+        [id] => id.clone(),
+        _ => {
+            return Err(bad(format!(
+                "Role \"{role}\" matches more than one agent; rename the agents or the role"
+            )))
+        }
+    };
+    let agent = Store::agent_in(c, &id)?;
+    if agent.archived || agent.is_assistant() {
+        return Err(bad(format!(
+            "Role \"{role}\" resolves to an archived or assistant agent"
+        )));
+    }
+    Ok(agent)
+}
+
+/// The outcome of materialising one agent step.
+enum StepMaterialise {
+    Created(i64),
+    /// The step cannot create its mission/task for a fixable reason
+    /// (400/404): block the step with this reason, do not fail the run.
+    Blocked(String),
+}
+
+/// Materialise one agent step (a `mission` with a named agent, or a
+/// `task` with a role already resolved to an agent id) as a `tasks` row.
+/// The two kinds create the same task row; the task kind only differs
+/// in how its agent was chosen. A partial mission is never retained:
+/// creation runs under a savepoint.
+#[allow(clippy::too_many_arguments)]
+fn materialise_task_step_in(
+    c: &Connection,
+    run: &WorkflowRunRow,
+    row: &WorkflowStepRunRow,
+    step: &WorkflowStep,
+    key: &str,
+    definitions: &BTreeMap<&str, &WorkflowStep>,
+    rows: &BTreeMap<String, WorkflowStepRunRow>,
+    upstream: &HashMap<String, StepOutput>,
+    agent: String,
+    title: &str,
+    brief: &str,
+    done_when: &str,
+    permissions: &Option<String>,
+    isolation: &Option<String>,
+    model: &Option<String>,
+    tool: &Option<String>,
+    stance: &Option<String>,
+    extra_addons: &[String],
+    now: i64,
+) -> Result<StepMaterialise> {
+    let workspace: String = c.query_row(
+        "SELECT path FROM workspaces WHERE id=?1",
+        [run.workspace_id],
+        |r| r.get(0),
+    )?;
+    let mut brief = render_step_template(brief, &run.inputs, upstream);
+    brief.push_str(&route_brief(step));
+    let ancestors = ancestor_keys(definitions, key);
+    brief.push_str(&refs_block(rows, &ancestors));
+    brief.push_str(&operator_decisions_block(&rows, &ancestors));
+    if let Some(note) = &row.note {
+        brief.push_str("\n\nOperator feedback:\n");
+        brief.push_str(note);
+    }
+    c.execute_batch("SAVEPOINT workflow_materialize")?;
+    let created = Store::create_tasks_in(
+        c,
+        &[NewTask {
+            workspace,
+            title: render_step_template(title, &run.inputs, upstream),
+            brief,
+            done_when: Some(render_step_template(done_when, &run.inputs, upstream)),
+            agent_id: Some(agent),
+            permissions: permissions.clone(),
+            isolation: isolation.clone(),
+            model: model.clone(),
+            tool: tool.clone(),
+            stance: stance.clone(),
+            extra_addons: extra_addons.to_vec(),
+            // Slice 3.3: a reworked step revises the task the previous
+            // generation bound; the feedback is already in the brief
+            // (note).
+            revises_task_id: row.revises_task_id,
+            priority: "p2".into(),
+            auto: true,
+            created_by: "system".into(),
+            origin: Some("workflow".into()),
+            depends_on: ancestor_keys(definitions, key)
+                .iter()
+                .filter_map(|key| rows[key].task_id.map(DepRef::Id))
+                .collect(),
+            ..Default::default()
+        }],
+    );
+    let task = match created {
+        Ok(ids) => {
+            c.execute_batch("RELEASE workflow_materialize")?;
+            ids[0]
+        }
+        Err(error)
+            if matches!(
+                (error.status, error.code.as_str()),
+                (400, "BAD_REQUEST") | (404, "NOT_FOUND")
+            ) =>
+        {
+            // Keep settled upstream work, but never retain a partial mission.
+            c.execute_batch("ROLLBACK TO workflow_materialize; RELEASE workflow_materialize")?;
+            return Ok(StepMaterialise::Blocked(format!(
+                "Step {key} cannot create its mission: {error}"
+            )));
+        }
+        Err(error) => return Err(error),
+    };
+    c.execute(
+        "UPDATE tasks SET workflow_step_run_id=?2 WHERE id=?1",
+        params![task, row.id],
+    )?;
+    Store::inherit_authorized_work_in(c, "workflow", &run.id, "task", &task.to_string())?;
+    c.execute(
+        "UPDATE workflow_step_runs SET status='running',task_id=?2,updated_at=?3 WHERE id=?1",
+        params![row.id, task, now],
+    )?;
+    Ok(StepMaterialise::Created(task))
 }
 
 fn outputs(rows: &BTreeMap<String, WorkflowStepRunRow>) -> HashMap<String, StepOutput> {
@@ -686,6 +859,32 @@ fn advance_run_in(
             match completion {
                 Some(OccurrenceDecision::AutomaticSuccess) => {
                     let task = Store::task_in(c, task)?;
+                    // Slice 3.4: typed I/O — a step that declares an
+                    // output_schema must produce output satisfying it.
+                    // The task result is text; a result that parses as
+                    // JSON validates as that value, otherwise as the raw
+                    // string. A mismatch fails the step exactly like a
+                    // native failure (slice 3.5 routes it through the
+                    // step's failure policy).
+                    if let Some(schema) = &definitions[row.step_key.as_str()].output_schema {
+                        let result = task.result.as_deref().ok_or_else(|| {
+                            internal("Workflow success needs a result")
+                        })?;
+                        let output: Value = serde_json::from_str(result)
+                            .unwrap_or_else(|_| Value::String(result.to_owned()));
+                        if let Err(error) =
+                            super::workflows::validate_against_schema(&output, schema)
+                        {
+                            c.execute("UPDATE workflow_step_runs SET status='failed',updated_at=?2,completed_at=?2 WHERE id=?1",
+                                params![row.id,now])?;
+                            blocker = Some(("failed", format!(
+                                "Step {} output does not satisfy its output_schema: {error}",
+                                row.step_key
+                            )));
+                            changed = true;
+                            break;
+                        }
+                    }
                     // Route only a fully settled, accepted attempt; an unmatched label releases nothing.
                     if let Err(reason) = route_selection(definitions[row.step_key.as_str()], task.route.as_deref(), &definitions, &members) {
                         c.execute("UPDATE workflow_step_runs SET status='failed',updated_at=?2,completed_at=?2 WHERE id=?1",
@@ -783,58 +982,58 @@ fn advance_run_in(
                         isolation,
                         model, tool, stance, extra_addons, ..
                     } => {
-                        let workspace: String = c.query_row(
-                            "SELECT path FROM workspaces WHERE id=?1",
-                            [run.workspace_id],
-                            |r| r.get(0),
-                        )?;
-                        let mut brief = render_step_template(brief, &run.inputs, &upstream);
-                        brief.push_str(&route_brief(step));
-                        let ancestors = ancestor_keys(&definitions, key);
-                        brief.push_str(&refs_block(&rows, &ancestors));
-                        brief.push_str(&operator_decisions_block(&rows, &ancestors));
-                        if let Some(note) = &row.note {
-                            brief.push_str("\n\nOperator feedback:\n");
-                            brief.push_str(note);
+                        match materialise_task_step_in(
+                            c, run, row, step, key, &definitions, &rows, &upstream,
+                            agent.clone(), title, brief, done_when, permissions,
+                            isolation, model, tool, stance, extra_addons, now,
+                        )? {
+                            StepMaterialise::Created(_) => {}
+                            StepMaterialise::Blocked(reason) => {
+                                if row.status != "blocked" {
+                                    c.execute("UPDATE workflow_step_runs SET status='blocked',updated_at=?2 WHERE id=?1",
+                                        params![row.id,now])?;
+                                    changed = true;
+                                }
+                                blocker = Some(("blocked", reason));
+                                break;
+                            }
                         }
-                        c.execute_batch("SAVEPOINT workflow_materialize")?;
-                        let created = Store::create_tasks_in(
-                            c,
-                            &[NewTask {
-                                workspace,
-                                title: render_step_template(title, &run.inputs, &upstream),
-                                brief,
-                                done_when: Some(render_step_template(
-                                    done_when,
-                                    &run.inputs,
-                                    &upstream,
-                                )),
-                                agent_id: Some(agent.clone()),
-                                permissions: permissions.clone(),
-                                isolation: isolation.clone(),
-                                model: model.clone(),
-                                tool: tool.clone(),
-                                stance: stance.clone(),
-                                extra_addons: extra_addons.clone(),
-                                // Slice 3.3: a reworked step revises the
-                                // task the previous generation bound; the
-                                // feedback is already in the brief (note).
-                                revises_task_id: row.revises_task_id,
-                                priority: "p2".into(),
-                                auto: true,
-                                created_by: "system".into(),
-                                origin: Some("workflow".into()),
-                                depends_on: ancestor_keys(&definitions, key)
-                                    .iter()
-                                    .filter_map(|key| rows[key].task_id.map(DepRef::Id))
-                                    .collect(),
-                                ..Default::default()
-                            }],
-                        );
-                        let task = match created {
-                            Ok(ids) => {
-                                c.execute_batch("RELEASE workflow_materialize")?;
-                                ids[0]
+                    }
+                    StepKind::Task {
+                        role,
+                        title,
+                        brief,
+                        done_when,
+                        permissions,
+                        isolation,
+                        model, tool, stance, extra_addons, ..
+                    } => {
+                        // Slice 3.4 bridge: the role binds here, at run
+                        // start, by agent name. The agent-dependent
+                        // checks definition time could not run (no agent
+                        // was named) run now; a failure blocks the step
+                        // like any other unmet prerequisite.
+                        let created = (|| {
+                            let agent = resolve_workflow_role_in(c, role)?;
+                            Store::composed_agent_in(c, &agent, stance.as_deref(), extra_addons)?;
+                            if let Some(tool) = tool { check_tool(tool)?; }
+                            parse_model_spec_with(model.as_deref(), &Store::tier_names_in(c))?;
+                            materialise_task_step_in(
+                                c, run, row, step, key, &definitions, &rows, &upstream,
+                                agent.id, title, brief, done_when, permissions,
+                                isolation, model, tool, stance, extra_addons, now,
+                            )
+                        })();
+                        match created {
+                            Ok(StepMaterialise::Created(_)) => {}
+                            Ok(StepMaterialise::Blocked(reason)) => {
+                                if row.status != "blocked" {
+                                    c.execute("UPDATE workflow_step_runs SET status='blocked',updated_at=?2 WHERE id=?1",
+                                        params![row.id,now])?;
+                                    changed = true;
+                                }
+                                blocker = Some(("blocked", reason));
+                                break;
                             }
                             Err(error)
                                 if matches!(
@@ -842,8 +1041,6 @@ fn advance_run_in(
                                     (400, "BAD_REQUEST") | (404, "NOT_FOUND")
                                 ) =>
                             {
-                                // Keep settled upstream work, but never retain a partial mission.
-                                c.execute_batch("ROLLBACK TO workflow_materialize; RELEASE workflow_materialize")?;
                                 if row.status != "blocked" {
                                     c.execute("UPDATE workflow_step_runs SET status='blocked',updated_at=?2 WHERE id=?1",
                                         params![row.id,now])?;
@@ -851,19 +1048,12 @@ fn advance_run_in(
                                 }
                                 blocker = Some((
                                     "blocked",
-                                    format!("Step {key} cannot create its mission: {error}"),
+                                    format!("Step {key} cannot bind its role: {error}"),
                                 ));
                                 break;
                             }
                             Err(error) => return Err(error),
-                        };
-                        c.execute(
-                            "UPDATE tasks SET workflow_step_run_id=?2 WHERE id=?1",
-                            params![task, row.id],
-                        )?;
-                        Store::inherit_authorized_work_in(c,"workflow",&run.id,"task",&task.to_string())?;
-                        c.execute("UPDATE workflow_step_runs SET status='running',task_id=?2,updated_at=?3 WHERE id=?1",
-                            params![row.id,task,now])?;
+                        }
                     }
                     StepKind::Parallel { .. } => set_step_done(c, row, "", now)?,
                     StepKind::Gate { .. } => {
@@ -1253,6 +1443,7 @@ impl Store {
             }
             let trust = check(c, &workflow)?;
             if !inputs.is_object() { return Err(bad("inputs must be an object")); }
+            validate_workflow_inputs(&workflow.definition, inputs)?;
             if workflow.definition.has_scripts() {
                 if trust != Some(json!({"revision":workflow.revision,"definition":workflow.definition,"workspace":workspace})) {
                     return Err(conflict("SCRIPT_TRUST_REQUIRED","Approve the exact local script definition, revision and workspace for this run"));
@@ -1345,9 +1536,13 @@ impl Store {
             }
             let mut definitions = BTreeMap::new();
             definition_steps(&run.definition.steps, &mut definitions);
-            let StepKind::Gate { send_back_targets, routes, default_route, .. } = &definitions[step_key].kind else {
+            let StepKind::Gate { routes, default_route, .. } = &definitions[step_key].kind else {
                 return Err(bad("The step is not a gate"));
             };
+            let send_back_targets = definitions[step_key]
+                .kind
+                .gate_route_back_to()
+                .unwrap_or_default();
             let (action_name, action_note) = match &action {
                 GateAction::Approve { note, .. } => ("approve", note.as_deref()),
                 GateAction::SendBack { note, .. } => ("send_back", note.as_deref()),
@@ -1688,7 +1883,6 @@ impl Store {
             for row in rows.values().filter(|row| row.status == "gate") {
                 let StepKind::Gate {
                     prompt,
-                    send_back_targets,
                     routes,
                     default_route,
                     ..
@@ -1696,6 +1890,10 @@ impl Store {
                 else {
                     continue;
                 };
+                let send_back_targets = definitions[row.step_key.as_str()]
+                    .kind
+                    .gate_route_back_to()
+                    .unwrap_or_default();
                 let ancestors = ancestor_keys(&definitions, &row.step_key);
                 let upstream = outputs(&rows)
                     .into_iter()
@@ -1849,6 +2047,12 @@ mod tests {
                 default_route: vec![],
             },
             depends_on: vec![],
+            name: None,
+            failure_policy: None,
+            retry_limit: None,
+            compensation: None,
+            input_schema: None,
+            output_schema: None,
         };
         assert!(super::route_brief(&simple).contains("When you finish, report one of these routes: review."));
         let special = WorkflowStep {
@@ -1865,6 +2069,12 @@ mod tests {
                 default_route: vec![],
             },
             depends_on: vec![],
+            name: None,
+            failure_policy: None,
+            retry_limit: None,
+            compensation: None,
+            input_schema: None,
+            output_schema: None,
         };
         let prompt = super::route_brief(&special);
         assert!(prompt.contains(r#""lane\u2028one""#));
@@ -1884,6 +2094,12 @@ mod tests {
                 default_route: vec![],
             },
             depends_on: vec![],
+            name: None,
+            failure_policy: None,
+            retry_limit: None,
+            compensation: None,
+            input_schema: None,
+            output_schema: None,
         };
         let prompt = super::route_brief(&comma);
         assert!(prompt.contains(r#""red, blue""#));
@@ -1904,6 +2120,12 @@ mod tests {
                 default_route: vec![],
             },
             depends_on: vec![],
+            name: None,
+            failure_policy: None,
+            retry_limit: None,
+            compensation: None,
+            input_schema: None,
+            output_schema: None,
         };
         let prompt = super::route_brief(&whitespace);
         assert!(prompt.contains(r#"" green ""#));
@@ -1919,6 +2141,8 @@ mod tests {
             kind: StepKind::Gate {
                 prompt: "Choose".into(),
                 send_back_targets: vec![],
+                gate_policy: None,
+                artifact_input: None,
                 routes: [
                     ("lane\u{2028}one".into(), vec!["a".into()]),
                     (r"lane\u2028one".into(), vec!["b".into()]),
@@ -1926,6 +2150,12 @@ mod tests {
                 default_route: vec![],
             },
             depends_on: vec![],
+            name: None,
+            failure_policy: None,
+            retry_limit: None,
+            compensation: None,
+            input_schema: None,
+            output_schema: None,
         };
         let prompt = super::route_brief(&step);
         assert!(prompt.contains(r#""lane\u2028one""#));
@@ -1942,6 +2172,8 @@ mod tests {
             kind: StepKind::Gate {
                 prompt: "Choose".into(),
                 send_back_targets: vec![],
+                gate_policy: None,
+                artifact_input: None,
                 routes: [
                     ("lane\u{2028}one".into(), vec!["a".into()]),
                     (r"lane\u2028one".into(), vec!["b".into()]),
@@ -1949,6 +2181,12 @@ mod tests {
                 default_route: vec![],
             },
             depends_on: vec![],
+            name: None,
+            failure_policy: None,
+            retry_limit: None,
+            compensation: None,
+            input_schema: None,
+            output_schema: None,
         };
         let a = WorkflowStep {
             key: "a".into(),
@@ -1957,6 +2195,12 @@ mod tests {
                 cwd_subdir: None, routes: BTreeMap::new(), default_route: vec![],
             },
             depends_on: vec!["router".into()],
+            name: None,
+            failure_policy: None,
+            retry_limit: None,
+            compensation: None,
+            input_schema: None,
+            output_schema: None,
         };
         let b = WorkflowStep {
             key: "b".into(),
@@ -1965,6 +2209,12 @@ mod tests {
                 cwd_subdir: None, routes: BTreeMap::new(), default_route: vec![],
             },
             depends_on: vec!["router".into()],
+            name: None,
+            failure_policy: None,
+            retry_limit: None,
+            compensation: None,
+            input_schema: None,
+            output_schema: None,
         };
         let definitions = BTreeMap::from([("router", &router), ("a", &a), ("b", &b)]);
         let members = BTreeMap::<String, BTreeSet<String>>::new();
@@ -1987,6 +2237,11 @@ mod tests {
     fn gate(key: &str, deps: &[&str], targets: &[&str]) -> Value {
         json!({"key":key,"kind":"gate","prompt":"Review {{steps.spec.summary}}",
             "send_back_targets":targets,"depends_on":deps})
+    }
+
+    fn task(key: &str, deps: &[&str]) -> Value {
+        json!({"key":key,"kind":"task","role":"writer","title":key,
+            "brief":"Input {{inputs.topic}}","done_when":"Verified","depends_on":deps})
     }
 
     fn fixture() -> (Db, tempfile::TempDir, WorkflowRow) {
@@ -4355,5 +4610,140 @@ mod tests {
         s.advance_workflow_runs(40).unwrap();
         assert_eq!(step(&s, &run.id, "spec")["status"], "done");
         assert_eq!(step(&s, &run.id, "spec")["ref_preview"]["size_bytes"], 7);
+    }
+
+    // Slice 3.4: the v2 task kind materialises through role resolution.
+    #[test]
+    fn v2_task_step_materialises_with_role_agent() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let def = s
+            .create_workflow(
+                &json!({"name":"Typed","definition":{"version":2,"steps":[task("spec", &[])]}}),
+                1,
+            )
+            .unwrap();
+        let run = start(&s, dir.path(), &def);
+        assert_eq!(run.status, "running");
+        let row = step(&s, &run.id, "spec");
+        let task_id = row["task_id"].as_i64().unwrap();
+        assert_eq!(s.task(task_id).unwrap().agent_id.as_deref(), Some("writer"));
+        finish(&s, &run.id, "spec", "Done");
+        assert_eq!(step(&s, &run.id, "spec")["status"], "done");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "completed");
+    }
+
+    #[test]
+    fn v2_task_step_with_unresolvable_role_blocks_the_run() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let mut ghost = task("spec", &[]);
+        ghost["role"] = json!("ghost");
+        let def = s
+            .create_workflow(
+                &json!({"name":"Typed","definition":{"version":2,"steps":[ghost]}}),
+                1,
+            )
+            .unwrap();
+        let run = start(&s, dir.path(), &def);
+        assert_eq!(run.status, "blocked");
+        let row = step(&s, &run.id, "spec");
+        assert_eq!(row["status"], "blocked");
+        assert!(row["task_id"].is_null());
+        let blocker = s.workflow_run(&run.id).unwrap()["error"].as_str().unwrap().to_owned();
+        assert!(blocker.contains("ghost"), "{blocker}");
+    }
+
+    #[test]
+    fn run_start_validates_inputs_against_schemas() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let mut spec = task("spec", &[]);
+        spec["input_schema"] = json!({"type":"object","required":["topic"],
+            "properties":{"topic":{"type":"string","minLength":1}}});
+        let def = s
+            .create_workflow(
+                &json!({"name":"Typed","definition":{
+                    "version":2,
+                    "input_schema":{"type":"object","required":["topic"]},
+                    "steps":[spec]}}),
+                1,
+            )
+            .unwrap();
+        let err = s
+            .start_workflow_run(&def.id, dir.path().to_str().unwrap(), &json!({}), "req-bad", 10)
+            .unwrap_err();
+        assert_eq!(err.status, 400);
+        let err = s
+            .start_workflow_run(&def.id, dir.path().to_str().unwrap(), &json!({"topic":""}), "req-empty", 10)
+            .unwrap_err();
+        assert_eq!(err.status, 400);
+        let run = s
+            .start_workflow_run(&def.id, dir.path().to_str().unwrap(), &json!({"topic":"x"}), "req-ok", 10)
+            .unwrap();
+        assert_eq!(run.status, "running");
+    }
+
+    #[test]
+    fn output_schema_mismatch_fails_the_step_and_run() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let mut spec = task("spec", &[]);
+        spec["output_schema"] = json!({"type":"object","required":["verdict"]});
+        let def = s
+            .create_workflow(
+                &json!({"name":"Typed","definition":{"version":2,"steps":[spec]}}),
+                1,
+            )
+            .unwrap();
+        let run = start(&s, dir.path(), &def);
+        finish(&s, &run.id, "spec", "plain text, not JSON");
+        assert_eq!(step(&s, &run.id, "spec")["status"], "failed");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "failed");
+
+        let run = s
+            .start_workflow_run(&def.id, dir.path().to_str().unwrap(),
+                &json!({"topic":"x"}), "req-2", 10)
+            .unwrap();
+        finish(&s, &run.id, "spec", "{\"verdict\": \"pass\"}");
+        assert_eq!(step(&s, &run.id, "spec")["status"], "done");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "completed");
+    }
+
+    #[test]
+    fn gate_policy_route_back_to_supplies_send_back_targets() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let def = s
+            .create_workflow(
+                &json!({"name":"Typed","definition":{"version":2,"steps":[
+                    task("spec", &[]),
+                    {"key":"g","kind":"gate","prompt":"Review {{steps.spec.summary}}",
+                     "depends_on":["spec"],
+                     "gate_policy":{"evaluator":"operator","route_back_to":["spec"]}},
+                    task("ship", &["g"]) ]}}),
+                1,
+            )
+            .unwrap();
+        let run = start(&s, dir.path(), &def);
+        finish(&s, &run.id, "spec", "Ready");
+        assert_eq!(step(&s, &run.id, "g")["status"], "gate");
+        // A target outside the policy is rejected even though it is an
+        // upstream ancestor in the graph.
+        let decision = step(&s, &run.id, "g")["decision_id"].as_str().unwrap().to_owned();
+        let err = s
+            .decide_workflow_gate(&run.id, "g", &decision,
+                GateAction::SendBack { target_step: "ship".into(), note: None, override_attempt_limit: false }, 40)
+            .unwrap_err();
+        assert_eq!(err.status, 400);
+        s.decide_workflow_gate(&run.id, "g", &decision,
+            GateAction::SendBack { target_step: "spec".into(), note: None, override_attempt_limit: false }, 40)
+            .unwrap();
+        assert_eq!(step(&s, &run.id, "spec")["generation"], 2);
     }
 }

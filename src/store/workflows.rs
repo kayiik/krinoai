@@ -5,6 +5,19 @@
 //! a `WorkflowStep` is a slot in that template and does no work itself.
 //! `max_attempts` is a send-back budget (how many revising tasks one step
 //! may get), not a retry limit.
+//!
+//! Slice 3.4 (step schema v2): `WorkflowDef.version` is 1 or 2. Version 1
+//! is the kinds that shipped (`mission`, `script`, `parallel`, `gate`) and
+//! stays accepted so stored definitions keep running unmodified. Version 2
+//! is the typed schema: `task` replaces `mission` (a `role`, not a named
+//! agent), steps may declare JSON Schema `input_schema`/`output_schema`, a
+//! `gate_policy` and `constraints`, and every kind carries a
+//! `failure_policy` plus (for executing steps) a `retry_limit`.
+//! The engine executes the new kinds in slice 3.6; slice 3.4 is
+//! definition + validation, except for the `task` bridge in
+//! `workflow_runs.rs` that materialises a task step like a mission so the
+//! migrated PR blueprint keeps running (roles resolve to agents by name
+//! there; real RoleBindings arrive in slice 3.10).
 #![allow(dead_code)] // Consumed by the subsequent workflow runtime and operator API tasks.
 
 use super::*;
@@ -32,9 +45,45 @@ pub struct WorkflowDef {
     /// policy (later slice). See docs/ontology-naming.md.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_attempts: Option<u32>,
+    /// Schema version: 1 is the shipped kinds (`mission`, `script`,
+    /// `parallel`, `gate`); 2 is the typed schema (`task` with a role,
+    /// JSON Schema I/O, `gate_policy`, `constraints`). Absent means 1.
+    /// A version 1 definition is accepted as stored; a version 2
+    /// definition must use the new kinds (see `check_step_versions`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u32>,
+    /// JSON Schema the run's `inputs` object must satisfy, when present.
+    /// Checked at run start (slice 3.4); per-step input schemas are
+    /// checked for root steps there too, and at materialisation in 3.6.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_schema: Option<Value>,
 }
 
 pub const DEFAULT_MAX_ATTEMPTS: u32 = 10;
+
+/// What a step does when its retries are exhausted (ontology p.25).
+/// The default is `fail_run`, which is the behaviour every step had
+/// before this field existed.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FailurePolicy {
+    #[default]
+    FailRun,
+    PauseForOperator,
+    CompensateAndStop,
+}
+
+/// A declared compensating action for a step (slice 3.5). The declaration
+/// is the record: slice 3.5 runs no external call for it, it only records
+/// whether the declaration exists. A step with no declaration has no
+/// compensation, and a `compensate_and_stop` run escalates for it.
+/// Authors declare a no-op action (for example "read-only; nothing to
+/// undo") on effect-free steps so they do not force an escalation.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CompensationDecl {
+    pub action: String,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkflowStep {
@@ -43,6 +92,117 @@ pub struct WorkflowStep {
     pub kind: StepKind,
     #[serde(default)]
     pub depends_on: Vec<String>,
+    /// Display name. Accepted in both versions; display-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Per-step failure policy (slice 3.5). Default `fail_run`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_policy: Option<FailurePolicy>,
+    /// Transient retries after the first attempt (slice 3.5). Default 0:
+    /// the first failure exhausts the step, as before. Only executing
+    /// steps (`task`, `mission`, `script`) may declare one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_limit: Option<u32>,
+    /// Declared compensating action (slice 3.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compensation: Option<CompensationDecl>,
+    /// JSON Schema for the step's input (v2 only). Checked at run start
+    /// for root steps and at materialisation in slice 3.6.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_schema: Option<Value>,
+    /// JSON Schema for the step's output (v2 only). Checked when the step
+    /// settles; a mismatch fails the step through its failure policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<Value>,
+}
+
+impl WorkflowStep {
+    pub fn effective_failure_policy(&self) -> FailurePolicy {
+        self.failure_policy.unwrap_or_default()
+    }
+
+    pub fn effective_retry_limit(&self) -> u32 {
+        self.retry_limit.unwrap_or(0)
+    }
+}
+
+/// When a gate is required (ontology p.18). Only `always` is enforced in
+/// slice 3.4: a gate step always waits for a decision, and a task step's
+/// gate always applies. `conditional`, `rule` and `trust` are accepted
+/// nowhere yet — validation rejects them until slice 3.7 evaluates them.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GateWhen {
+    #[default]
+    Always,
+    Conditional,
+    Rule,
+    Trust,
+}
+
+/// Who evaluates a gate: the runtime (a deterministic expression), the
+/// operator, or an independent reviewer. The bare `independent_reviewer`
+/// value names the generic reviewer role; `{"role": "<name>"}` names the
+/// reviewing role explicitly, so the schema can forbid the producing role
+/// from holding it (ontology p.23).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BuiltinEvaluator {
+    Runtime,
+    IndependentReviewer,
+    Operator,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum GateEvaluator {
+    Builtin(BuiltinEvaluator),
+    ReviewerRole {
+        role: String,
+    },
+}
+
+impl GateEvaluator {
+    /// The role that evaluates, when the evaluator is a role at all.
+    /// The runtime and the operator are not roles, so they never collide
+    /// with a producing role.
+    pub fn evaluator_role(&self) -> Option<&str> {
+        match self {
+            GateEvaluator::Builtin(BuiltinEvaluator::IndependentReviewer) => {
+                Some("independent_reviewer")
+            }
+            GateEvaluator::Builtin(_) => None,
+            GateEvaluator::ReviewerRole { role } => Some(role),
+        }
+    }
+}
+
+/// A first-class gate policy (ontology p.18): when the gate is required,
+/// who evaluates it, and which steps a request-changes decision may route
+/// back to. `route_back_to` is `None` when the policy does not restate
+/// the targets — for a gate step the deprecated `send_back_targets`
+/// field then still supplies them.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GatePolicy {
+    #[serde(default)]
+    pub when: GateWhen,
+    pub evaluator: GateEvaluator,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_back_to: Option<Vec<String>>,
+}
+
+/// Separation-of-duties constraints on a task step (ontology p.16).
+/// `not_same_agent_as` names a step key; the agent bound to that step
+/// must differ from the agent bound to this one. Checked against step
+/// keys at definition time; the binding itself is checked at run time
+/// (slice 3.10), except when both steps are statically bound to the same
+/// agent or role, which validation rejects outright.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TaskConstraints {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_same_agent_as: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -83,15 +243,57 @@ pub enum StepKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         default_route: Vec<String>,
     },
+    /// Slice 3.4: the version 2 task kind. `role` is a role name, not a
+    /// named agent: it resolves to an agent at run start (slice 3.10
+    /// introduces RoleBindings; until then the bridge in
+    /// `workflow_runs.rs` resolves the role by agent name). The
+    /// execution fields mirror `Mission` so a task step materialises
+    /// exactly like one today; typed I/O (`input_schema` /
+    /// `output_schema`) lives on `WorkflowStep`, shared by every kind.
+    Task {
+        role: String,
+        title: String,
+        brief: String,
+        done_when: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        permissions: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        isolation: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stance: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        extra_addons: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gate_policy: Option<GatePolicy>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        constraints: Option<TaskConstraints>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        routes: BTreeMap<String, Vec<String>>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        default_route: Vec<String>,
+    },
     Parallel {
         steps: Vec<WorkflowStep>,
     },
     Gate {
         prompt: String,
-        /// Ontology `route_back_to`: the steps this gate may route back to
-        /// on request-changes (SendBack). A target must be declared here
-        /// and be a strict upstream ancestor; see `decide_workflow_gate`.
+        /// Deprecated alias for `gate_policy.route_back_to`: the steps
+        /// this gate may route back to on request-changes (SendBack).
+        /// A target must be declared here (or in the policy) and be a
+        /// strict upstream ancestor; see `decide_workflow_gate`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         send_back_targets: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gate_policy: Option<GatePolicy>,
+        /// The exact artifact version this gate decides on (slice 3.9
+        /// gives it a registry to check against; until then it is a
+        /// nonempty label).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        artifact_input: Option<String>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         routes: BTreeMap<String, Vec<String>>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -122,14 +324,35 @@ impl StepKind {
         match self {
             StepKind::Script { routes, default_route, .. }
                 | StepKind::Mission { routes, default_route, .. }
+                | StepKind::Task { routes, default_route, .. }
                 | StepKind::Gate { routes, default_route, .. }
                 if !routes.is_empty() || !default_route.is_empty() => Some((routes, default_route)),
+            _ => None,
+        }
+    }
+
+    /// The steps a gate may route back to on request-changes: the
+    /// `gate_policy` restatement when the policy declares one, else the
+    /// deprecated `send_back_targets` alias. `None` for non-gate steps.
+    pub fn gate_route_back_to(&self) -> Option<&[String]> {
+        match self {
+            StepKind::Gate { gate_policy, send_back_targets, .. } => Some(
+                gate_policy
+                    .as_ref()
+                    .and_then(|policy| policy.route_back_to.as_deref())
+                    .unwrap_or(send_back_targets),
+            ),
             _ => None,
         }
     }
 }
 
 impl WorkflowDef {
+    /// The schema version of this definition; absent means 1.
+    pub fn version(&self) -> u32 {
+        self.version.unwrap_or(1)
+    }
+
     pub fn attempt_limit(&self) -> i64 {
         self.max_attempts.unwrap_or(DEFAULT_MAX_ATTEMPTS).into()
     }
@@ -216,11 +439,412 @@ fn nonempty(text: &str, field: &str) -> Result<()> {
     Ok(())
 }
 
+/// The JSON Schema subset Krino understands, checked with serde_json
+/// only. There is no regex engine in this build, so `pattern` is
+/// rejected rather than silently unenforced; `$ref` is rejected too —
+/// schemas must be inline. Unknown keywords are rejected so a schema
+/// that looks valid but means something else cannot slip through.
+pub(crate) fn validate_json_schema(schema: &Value) -> Result<()> {
+    match schema {
+        Value::Bool(_) => Ok(()),
+        Value::Object(map) => {
+            for (key, value) in map {
+                match key.as_str() {
+                    "type" => {
+                        let types = match value {
+                            Value::String(s) => vec![s.as_str()],
+                            Value::Array(items) => items
+                                .iter()
+                                .map(|v| {
+                                    v.as_str().ok_or_else(|| {
+                                        bad("JSON Schema \"type\" entries must be strings")
+                                    })
+                                })
+                                .collect::<Result<Vec<_>>>()?,
+                            _ => {
+                                return Err(bad(
+                                    "JSON Schema \"type\" must be a string or an array of strings",
+                                ))
+                            }
+                        };
+                        for name in types {
+                            if !matches!(
+                                name,
+                                "null" | "boolean"
+                                    | "object"
+                                    | "array"
+                                    | "number"
+                                    | "string"
+                                    | "integer"
+                            ) {
+                                return Err(bad(format!(
+                                    "JSON Schema \"type\" has unknown type \"{name}\""
+                                )));
+                            }
+                        }
+                    }
+                    "properties" => {
+                        let props = value.as_object().ok_or_else(|| {
+                            bad("JSON Schema \"properties\" must be an object")
+                        })?;
+                        for subschema in props.values() {
+                            validate_json_schema(subschema)?;
+                        }
+                    }
+                    "required" => {
+                        let required = value.as_array().ok_or_else(|| {
+                            bad("JSON Schema \"required\" must be an array of strings")
+                        })?;
+                        if required.iter().any(|v| !v.is_string()) {
+                            return Err(bad(
+                                "JSON Schema \"required\" must be an array of strings",
+                            ));
+                        }
+                    }
+                    "additionalProperties" => match value {
+                        Value::Bool(_) => {}
+                        schema => validate_json_schema(schema)?,
+                    },
+                    "items" => match value {
+                        Value::Array(items) => {
+                            for subschema in items {
+                                validate_json_schema(subschema)?;
+                            }
+                        }
+                        schema => validate_json_schema(schema)?,
+                    },
+                    "prefixItems" => {
+                        let items = value.as_array().ok_or_else(|| {
+                            bad("JSON Schema \"prefixItems\" must be an array of schemas")
+                        })?;
+                        for subschema in items {
+                            validate_json_schema(subschema)?;
+                        }
+                    }
+                    "enum" => {
+                        if !value
+                            .as_array()
+                            .is_some_and(|items| !items.is_empty())
+                        {
+                            return Err(bad("JSON Schema \"enum\" must be a nonempty array"));
+                        }
+                    }
+                    "const" | "default" | "examples" => {}
+                    "minimum" | "maximum" | "exclusiveMinimum"
+                    | "exclusiveMaximum" => {
+                        if !value.is_number() {
+                            return Err(bad(format!(
+                                "JSON Schema \"{key}\" must be a number"
+                            )));
+                        }
+                    }
+                    "minLength" | "maxLength" | "minItems" | "maxItems" => {
+                        if !value.as_u64().is_some() {
+                            return Err(bad(format!(
+                                "JSON Schema \"{key}\" must be a non-negative integer"
+                            )));
+                        }
+                    }
+                    "allOf" | "anyOf" | "oneOf" => {
+                        let schemas = value.as_array().ok_or_else(|| {
+                            bad(format!("JSON Schema \"{key}\" must be an array of schemas"))
+                        })?;
+                        if schemas.is_empty() {
+                            return Err(bad(format!(
+                                "JSON Schema \"{key}\" must be a nonempty array"
+                            )));
+                        }
+                        for subschema in schemas {
+                            validate_json_schema(subschema)?;
+                        }
+                    }
+                    "not" => validate_json_schema(value)?,
+                    "title" | "description" | "format" | "$schema" => {
+                        if !value.is_string() {
+                            return Err(bad(format!(
+                                "JSON Schema \"{key}\" must be a string"
+                            )));
+                        }
+                    }
+                    "pattern" => {
+                        return Err(bad(
+                            "JSON Schema \"pattern\" is not supported: this build has no regex engine",
+                        ))
+                    }
+                    "$ref" => {
+                        return Err(bad(
+                            "JSON Schema \"$ref\" is not supported: inline the schema",
+                        ))
+                    }
+                    other => {
+                        return Err(bad(format!(
+                            "JSON Schema keyword \"{other}\" is not supported"
+                        )))
+                    }
+                }
+            }
+            Ok(())
+        }
+        _ => Err(bad("A JSON Schema must be an object or a boolean")),
+    }
+}
+
+fn schema_type_matches(value: &Value, name: &str) -> bool {
+    match name {
+        "null" => value.is_null(),
+        "boolean" => value.is_boolean(),
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "number" => value.is_number(),
+        "string" => value.is_string(),
+        "integer" => value.as_i64().is_some()
+            || value.as_u64().is_some()
+            || value.as_f64().is_some_and(|n| n.fract() == 0.0),
+        _ => false,
+    }
+}
+
+/// Validate one JSON value against a structurally valid schema
+/// (check it with `validate_json_schema` first). The error names the
+/// failing path, so a run-start or step-output rejection says what did
+/// not match. Schemas that fail structural validation fail here too,
+/// rather than passing silently.
+pub(crate) fn validate_against_schema(value: &Value, schema: &Value) -> Result<()> {
+    validate_against_schema_at(value, schema, "$")
+}
+
+fn validate_against_schema_at(value: &Value, schema: &Value, path: &str) -> Result<()> {
+    match schema {
+        Value::Bool(true) => Ok(()),
+        Value::Bool(false) => Err(bad(format!("{path}: value is forbidden by a false schema"))),
+        Value::Object(map) => {
+            if let Some(expected) = map.get("type") {
+                let names: Vec<&str> = match expected {
+                    Value::String(s) => vec![s.as_str()],
+                    Value::Array(items) => items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect(),
+                    _ => {
+                        return Err(bad(format!(
+                            "{path}: schema \"type\" is not a string or an array of strings"
+                        )))
+                    }
+                };
+                if names.is_empty() || !names.iter().any(|name| schema_type_matches(value, name)) {
+                    return Err(bad(format!(
+                        "{path}: expected type {}",
+                        names.join(" or ")
+                    )));
+                }
+            }
+            if let Some(expected) = map.get("const") {
+                if value != expected {
+                    return Err(bad(format!("{path}: value does not equal the required constant")));
+                }
+            }
+            if let Some(items) = map.get("enum").and_then(Value::as_array) {
+                if !items.contains(value) {
+                    return Err(bad(format!("{path}: value is not one of the allowed values")));
+                }
+            }
+            if let Some(object) = value.as_object() {
+                if let Some(required) = map.get("required").and_then(Value::as_array) {
+                    for key in required.iter().filter_map(Value::as_str) {
+                        if !object.contains_key(key) {
+                            return Err(bad(format!("{path}: missing required property \"{key}\"")));
+                        }
+                    }
+                }
+                if let Some(properties) = map.get("properties").and_then(Value::as_object) {
+                    for (key, subschema) in properties {
+                        if let Some(field) = object.get(key) {
+                            validate_against_schema_at(field, subschema, &format!("{path}.{key}"))?;
+                        }
+                    }
+                }
+                match map.get("additionalProperties") {
+                    Some(Value::Bool(false)) => {
+                        let known: BTreeSet<&str> = map
+                            .get("properties")
+                            .and_then(Value::as_object)
+                            .map(|props| props.keys().map(String::as_str).collect())
+                            .unwrap_or_default();
+                        if let Some(extra) = object.keys().find(|key| !known.contains(key.as_str())) {
+                            return Err(bad(format!(
+                                "{path}: additional property \"{extra}\" is not allowed"
+                            )));
+                        }
+                    }
+                    Some(subschema @ Value::Object(_)) => {
+                        let known: BTreeSet<&str> = map
+                            .get("properties")
+                            .and_then(Value::as_object)
+                            .map(|props| props.keys().map(String::as_str).collect())
+                            .unwrap_or_default();
+                        for (key, field) in object {
+                            if !known.contains(key.as_str()) {
+                                validate_against_schema_at(
+                                    field,
+                                    subschema,
+                                    &format!("{path}.{key}"),
+                                )?;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(items) = value.as_array() {
+                if let Some(prefix) = map.get("prefixItems").and_then(Value::as_array) {
+                    for (index, subschema) in prefix.iter().enumerate() {
+                        if let Some(field) = items.get(index) {
+                            validate_against_schema_at(field, subschema, &format!("{path}[{index}]"))?;
+                        }
+                    }
+                }
+                match map.get("items") {
+                    Some(Value::Array(schemas)) => {
+                        for (index, subschema) in schemas.iter().enumerate() {
+                            if let Some(field) = items.get(index) {
+                                validate_against_schema_at(field, subschema, &format!("{path}[{index}]"))?;
+                            }
+                        }
+                    }
+                    Some(subschema @ Value::Object(_)) | Some(subschema @ Value::Bool(_)) => {
+                        let start = map
+                            .get("prefixItems")
+                            .and_then(Value::as_array)
+                            .map(Vec::len)
+                            .unwrap_or(0);
+                        for (index, field) in items.iter().enumerate().skip(start) {
+                            validate_against_schema_at(field, subschema, &format!("{path}[{index}]"))?;
+                        }
+                    }
+                    _ => {}
+                }
+                if let Some(min) = map.get("minItems").and_then(Value::as_u64) {
+                    if (items.len() as u64) < min {
+                        return Err(bad(format!("{path}: array has fewer than {min} items")));
+                    }
+                }
+                if let Some(max) = map.get("maxItems").and_then(Value::as_u64) {
+                    if (items.len() as u64) > max {
+                        return Err(bad(format!("{path}: array has more than {max} items")));
+                    }
+                }
+            }
+            if let Some(text) = value.as_str() {
+                let len = text.chars().count() as u64;
+                if let Some(min) = map.get("minLength").and_then(Value::as_u64) {
+                    if len < min {
+                        return Err(bad(format!("{path}: string is shorter than {min} characters")));
+                    }
+                }
+                if let Some(max) = map.get("maxLength").and_then(Value::as_u64) {
+                    if len > max {
+                        return Err(bad(format!("{path}: string is longer than {max} characters")));
+                    }
+                }
+            }
+            if let Some(number) = value.as_f64() {
+                if let Some(min) = map.get("minimum").and_then(Value::as_f64) {
+                    if number < min {
+                        return Err(bad(format!("{path}: number is less than {min}")));
+                    }
+                }
+                if let Some(max) = map.get("maximum").and_then(Value::as_f64) {
+                    if number > max {
+                        return Err(bad(format!("{path}: number is greater than {max}")));
+                    }
+                }
+                if let Some(min) = map.get("exclusiveMinimum").and_then(Value::as_f64) {
+                    if number <= min {
+                        return Err(bad(format!("{path}: number is not greater than {min}")));
+                    }
+                }
+                if let Some(max) = map.get("exclusiveMaximum").and_then(Value::as_f64) {
+                    if number >= max {
+                        return Err(bad(format!("{path}: number is not less than {max}")));
+                    }
+                }
+            }
+            for key in ["allOf", "anyOf", "oneOf"] {
+                if let Some(schemas) = map.get(key).and_then(Value::as_array) {
+                    let mut passed = 0;
+                    let mut first_error = None;
+                    for subschema in schemas {
+                        match validate_against_schema_at(value, subschema, path) {
+                            Ok(()) => passed += 1,
+                            Err(error) => first_error = Some(error),
+                        }
+                    }
+                    let ok = match key {
+                        "allOf" => passed == schemas.len(),
+                        "anyOf" => passed >= 1,
+                        "oneOf" => passed == 1,
+                        _ => unreachable!(),
+                    };
+                    if !ok {
+                        return Err(first_error.unwrap_or_else(|| {
+                            bad(format!("{path}: value does not satisfy \"{key}\""))
+                        }));
+                    }
+                }
+            }
+            if let Some(subschema) = map.get("not") {
+                if validate_against_schema_at(value, subschema, path).is_ok() {
+                    return Err(bad(format!("{path}: value matches the forbidden \"not\" schema")));
+                }
+            }
+            Ok(())
+        }
+        _ => Err(bad("A JSON Schema must be an object or a boolean")),
+    }
+}
+
+/// Validate one gate policy. `producing_role` is the role that produced
+/// the gated output, when the policy sits on the producing step itself
+/// (a task step): the evaluator role must differ from it (ontology
+/// p.23). A standalone gate step has no producing role of its own, so
+/// that check does not apply there; the producer separation for a gate
+/// waits on `artifact_input` naming a step (slice 3.9).
+fn check_gate_policy(policy: &GatePolicy, producing_role: Option<&str>) -> Result<()> {
+    if policy.when != GateWhen::Always {
+        let name = match policy.when {
+            GateWhen::Always => "always",
+            GateWhen::Conditional => "conditional",
+            GateWhen::Rule => "rule",
+            GateWhen::Trust => "trust",
+        };
+        return Err(bad(format!(
+            "Gate policy \"when\" is \"{name}\", which is not implemented until slice 3.7; only \"always\" is enforced"
+        )));
+    }
+    if let GateEvaluator::ReviewerRole { role } = &policy.evaluator {
+        nonempty(role, "gate_policy.evaluator.role")?;
+    }
+    if let Some(producer) = producing_role {
+        if policy.evaluator.evaluator_role() == Some(producer) {
+            return Err(bad(
+                "The producing role cannot also hold the evaluator role on the same step",
+            ));
+        }
+    }
+    if let Some(targets) = &policy.route_back_to {
+        if targets.iter().any(|target| target.trim().is_empty()) {
+            return Err(bad("gate_policy.route_back_to entries must be nonempty step keys"));
+        }
+    }
+    Ok(())
+}
+
 fn normalize_steps(
     c: &Connection,
     steps: &mut [WorkflowStep],
     inherited: &[String],
     graph: &mut Graph,
+    version: u32,
 ) -> Result<()> {
     if steps.is_empty() {
         return Err(bad("A workflow or parallel group must contain steps"));
@@ -234,6 +858,54 @@ fn normalize_steps(
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
         {
             return Err(bad("Step keys must match [a-z0-9_-]{1..48}"));
+        }
+        // Slice 3.4: version 1 is the shipped kinds, accepted as stored;
+        // version 2 is the typed schema. A version 1 definition may not
+        // use the new kinds or fields, and a version 2 definition may not
+        // use `mission` with a named agent — new definitions use `task`
+        // with a role.
+        if version == 1 {
+            if matches!(step.kind, StepKind::Task { .. }) {
+                return Err(bad(
+                    "Step kind \"task\" requires workflow version 2; version 1 uses \"mission\" with a named agent",
+                ));
+            }
+            if step.input_schema.is_some() || step.output_schema.is_some() {
+                return Err(bad(
+                    "Step input_schema/output_schema require workflow version 2",
+                ));
+            }
+            if matches!(&step.kind, StepKind::Gate { gate_policy: Some(_), .. }) {
+                return Err(bad(
+                    "Gate gate_policy requires workflow version 2; version 1 uses send_back_targets",
+                ));
+            }
+        } else if matches!(step.kind, StepKind::Mission { .. }) {
+            return Err(bad(
+                "Step kind \"mission\" is version 1; version 2 uses kind \"task\" with a role",
+            ));
+        }
+        if let Some(name) = &step.name {
+            if name.trim().is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
+                return Err(bad("Step name must be 1..=128 characters without control characters"));
+            }
+        }
+        if let Some(limit) = step.retry_limit {
+            if limit > 10 {
+                return Err(bad("retry_limit must be 0..=10"));
+            }
+            if matches!(step.kind, StepKind::Gate { .. } | StepKind::Parallel { .. }) {
+                return Err(bad("retry_limit applies only to task, mission and script steps"));
+            }
+        }
+        if let Some(compensation) = &step.compensation {
+            nonempty(&compensation.action, "compensation.action")?;
+        }
+        for schema in [step.input_schema.as_ref(), step.output_schema.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            validate_json_schema(schema)?;
         }
         step.depends_on.extend_from_slice(inherited);
         match &mut step.kind {
@@ -287,14 +959,86 @@ fn normalize_steps(
                     return Err(bad("isolation must be worktree"));
                 }
             }
+            StepKind::Task {
+                role,
+                title,
+                brief,
+                done_when,
+                permissions,
+                isolation,
+                model,
+                tool,
+                gate_policy,
+                constraints,
+                ..
+            } => {
+                // A role is a free-text requirement, not a named agent:
+                // it resolves to an agent at run start (slice 3.10), so
+                // definition time checks only the name itself. The agent
+                // overlays are checked the same way as for a mission,
+                // except the agent-dependent composition check, which
+                // waits for the binding at materialisation.
+                if role.trim().is_empty() || role.len() > 128 || role.chars().any(char::is_control) {
+                    return Err(bad("role must be 1..=128 characters without control characters"));
+                }
+                *role = role.trim().to_owned();
+                nonempty(title, "title")?;
+                nonempty(brief, "brief")?;
+                nonempty(done_when, "done_when")?;
+                *title = title.trim().to_owned();
+                *done_when = done_when.trim().to_owned();
+                if let Some(permissions) = permissions {
+                    check_permissions(permissions)?;
+                }
+                if isolation.as_deref().is_some_and(|s| s != "worktree") {
+                    return Err(bad("isolation must be worktree"));
+                }
+                if let Some(tool) = tool { check_tool(tool)?; }
+                parse_model_spec_with(model.as_deref(), &Store::tier_names_in(c))?;
+                if let Some(policy) = gate_policy {
+                    check_gate_policy(policy, Some(role))?;
+                    if let Some(targets) = &mut policy.route_back_to {
+                        targets.sort();
+                        targets.dedup();
+                    }
+                }
+                if let Some(constraints) = constraints {
+                    if let Some(target) = &constraints.not_same_agent_as {
+                        if target.trim().is_empty() {
+                            return Err(bad("constraints.not_same_agent_as must be a nonempty step key"));
+                        }
+                    }
+                }
+            }
             StepKind::Gate {
                 prompt,
                 send_back_targets,
+                gate_policy,
+                artifact_input,
                 ..
             } => {
                 nonempty(prompt, "prompt")?;
                 send_back_targets.sort();
                 send_back_targets.dedup();
+                if let Some(policy) = gate_policy {
+                    check_gate_policy(policy, None)?;
+                    if let Some(targets) = &mut policy.route_back_to {
+                        targets.sort();
+                        targets.dedup();
+                        // The deprecated alias and the policy restatement
+                        // must agree when both are given; the policy wins
+                        // only by being the same list.
+                        if !send_back_targets.is_empty() && send_back_targets != targets {
+                            return Err(bad(
+                                "gate_policy.route_back_to disagrees with send_back_targets; restate one list",
+                            ));
+                        }
+                    }
+                }
+                if let Some(input) = artifact_input {
+                    nonempty(input, "artifact_input")?;
+                    *artifact_input = Some(input.trim().to_owned());
+                }
             }
             StepKind::Parallel { steps } => {
                 let children: BTreeSet<_> = steps.iter().map(|s| s.key.clone()).collect();
@@ -306,12 +1050,13 @@ fn normalize_steps(
                     .filter(|key| !children.contains(*key))
                     .cloned()
                     .collect();
-                normalize_steps(c, steps, &entry, graph)?;
+                normalize_steps(c, steps, &entry, graph, version)?;
                 step.depends_on.extend(children);
             }
         }
         if let StepKind::Script { routes, default_route, .. }
             | StepKind::Mission { routes, default_route, .. }
+            | StepKind::Task { routes, default_route, .. }
             | StepKind::Gate { routes, default_route, .. } = &mut step.kind {
             for targets in routes.values_mut().chain([default_route]) {
                 targets.sort();
@@ -403,7 +1148,13 @@ pub(crate) fn route_target_issue<'a>(
     (!depends_on.any(|d| d == router)).then_some("it is not an immediate successor of the routing step")
 }
 
-fn validate_references(steps: &[WorkflowStep], ancestors: &Graph, graph: &Graph, members: &Graph) -> Result<()> {
+fn validate_references(
+    steps: &[WorkflowStep],
+    ancestors: &Graph,
+    graph: &Graph,
+    members: &Graph,
+    definitions: &BTreeMap<&str, &WorkflowStep>,
+) -> Result<()> {
     for step in steps {
         let upstream = &ancestors[&step.key];
         if let Some((routes, default_route)) = step.kind.routing() {
@@ -428,19 +1179,72 @@ fn validate_references(steps: &[WorkflowStep], ancestors: &Graph, graph: &Graph,
                 brief,
                 done_when,
                 ..
+            }
+            | StepKind::Task {
+                title,
+                brief,
+                done_when,
+                ..
             } => {
                 for text in [title, brief, done_when] {
                     validate_placeholders(text, upstream)?;
                 }
+                if let StepKind::Task { gate_policy, constraints, .. } = &step.kind {
+                    if let Some(policy) = gate_policy {
+                        if let Some(targets) = &policy.route_back_to {
+                            if targets.iter().any(|key| !upstream.contains(key)) {
+                                return Err(bad(
+                                    "Task gate_policy.route_back_to targets must be strict upstream ancestors",
+                                ));
+                            }
+                        }
+                    }
+                    if let Some(target) = constraints
+                        .as_ref()
+                        .and_then(|constraints| constraints.not_same_agent_as.as_deref())
+                    {
+                        let other = definitions.get(target).ok_or_else(|| {
+                            bad(format!(
+                                "constraints.not_same_agent_as names unknown step {target}"
+                            ))
+                        })?;
+                        if !matches!(other.kind, StepKind::Mission { .. } | StepKind::Task { .. }) {
+                            return Err(bad(
+                                "constraints.not_same_agent_as must name a mission or task step",
+                            ));
+                        }
+                        // Statically bound to the same agent or role: the
+                        // constraint is unsatisfiable by construction.
+                        // Cross-kind pairs bind at run time (slice 3.10).
+                        let same = match (&step.kind, &other.kind) {
+                            (
+                                StepKind::Mission { agent: a, .. },
+                                StepKind::Mission { agent: b, .. },
+                            ) => a == b,
+                            (
+                                StepKind::Task { role: a, .. },
+                                StepKind::Task { role: b, .. },
+                            ) => a == b,
+                            _ => false,
+                        };
+                        if same {
+                            return Err(bad(
+                                "constraints.not_same_agent_as names a step bound to the same agent or role",
+                            ));
+                        }
+                    }
+                }
             }
-            StepKind::Parallel { steps } => validate_references(steps, ancestors, graph, members)?,
+            StepKind::Parallel { steps } => {
+                validate_references(steps, ancestors, graph, members, definitions)?
+            }
             StepKind::Gate {
                 prompt,
-                send_back_targets,
                 ..
             } => {
                 validate_placeholders(prompt, upstream)?;
-                if send_back_targets.iter().any(|key| !upstream.contains(key)) {
+                let targets = step.kind.gate_route_back_to().unwrap_or(&[]);
+                if targets.iter().any(|key| !upstream.contains(key)) {
                     return Err(bad(
                         "Gate send-back targets must be strict upstream ancestors",
                     ));
@@ -451,17 +1255,39 @@ fn validate_references(steps: &[WorkflowStep], ancestors: &Graph, graph: &Graph,
     Ok(())
 }
 
+/// Every step in a definition, nested parallel children included, by key.
+fn all_steps<'a>(steps: &'a [WorkflowStep], out: &mut BTreeMap<&'a str, &'a WorkflowStep>) {
+    for step in steps {
+        out.insert(&step.key, step);
+        if let StepKind::Parallel { steps } = &step.kind {
+            all_steps(steps, out);
+        }
+    }
+}
+
 pub fn validate_workflow_def(c: &Connection, def: &Value) -> Result<WorkflowDef> {
     let mut def: WorkflowDef = serde_json::from_value(def.clone())?;
     if def.max_attempts.is_some_and(|n| !(1..=50).contains(&n)) {
         return Err(bad("max_attempts must be 1..=50"));
     }
+    if def.version.is_some_and(|v| v != 1 && v != 2) {
+        return Err(bad("version must be 1 or 2"));
+    }
+    if def.version() == 1 && def.input_schema.is_some() {
+        return Err(bad("Workflow input_schema requires workflow version 2"));
+    }
+    if let Some(schema) = &def.input_schema {
+        validate_json_schema(schema)?;
+    }
+    let version = def.version();
     let mut graph = Graph::new();
-    normalize_steps(c, &mut def.steps, &[], &mut graph)?;
+    normalize_steps(c, &mut def.steps, &[], &mut graph, version)?;
     let ancestors = upstream_steps(&graph)?;
     let mut members = Graph::new();
     group_members(&def.steps, &mut members);
-    validate_references(&def.steps, &ancestors, &graph, &members)?;
+    let mut definitions = BTreeMap::new();
+    all_steps(&def.steps, &mut definitions);
+    validate_references(&def.steps, &ancestors, &graph, &members, &definitions)?;
     Ok(def)
 }
 
@@ -680,8 +1506,24 @@ mod tests {
             "brief":"Do the work","done_when":"Verified","depends_on":deps})
     }
 
+    fn task(key: &str, deps: &[&str]) -> Value {
+        json!({"key":key,"kind":"task","role":"writer","title":"Do it",
+            "brief":"Do the work","done_when":"Verified","depends_on":deps})
+    }
+
+    fn v2(steps: Value) -> Value {
+        json!({"version":2,"steps":steps})
+    }
+
     fn gate(key: &str, deps: &[&str], targets: &[&str]) -> Value {
         json!({"key":key,"kind":"gate","prompt":"Review {{steps.spec.summary}}",
+            "send_back_targets":targets,"depends_on":deps})
+    }
+
+    // The shared gate helper's prompt references the spec step; these
+    // tests do not always have one, so they use a plain prompt.
+    fn plain_gate(key: &str, deps: &[&str], targets: &[&str]) -> Value {
+        json!({"key":key,"kind":"gate","prompt":"Review",
             "send_back_targets":targets,"depends_on":deps})
     }
 
@@ -719,9 +1561,9 @@ mod tests {
         let steps = delivery["definition"]["steps"].as_array().unwrap();
         let clarify = &steps[0];
         assert_eq!(clarify["model"], "tier:frontier");
-        assert_eq!(clarify["agent"], "analyst");
+        assert_eq!(clarify["role"], "analyst");
         assert_eq!(clarify["extra_addons"], json!([GENERAL]));
-        assert_eq!(steps[2]["kind"], "mission");
+        assert_eq!(steps[2]["kind"], "task");
         assert_eq!(steps[2]["isolation"], "worktree");
         assert_eq!(steps[2]["model"], "tier:workhorse");
         assert_eq!(steps[3]["kind"], "gate");
@@ -1116,5 +1958,280 @@ mod tests {
             .is_err());
         assert_eq!(reopened.workflow(&row.id).unwrap().revision, 2);
         assert!(reopened.archive_workflow(&row.id, 2, 30).unwrap().archived);
+    }
+
+    // Slice 3.4: step schema v2.
+    #[test]
+    fn v2_task_step_validates_and_stores_its_role() {
+        let (s, _dir) = fixture();
+        let row = s
+            .create_workflow(
+                &json!({"name":"Typed","definition":v2(json!([task("spec", &[])]))}),
+                1,
+            )
+            .unwrap();
+        assert_eq!(row.definition.version(), 2);
+        let stored = serde_json::to_value(&row.definition).unwrap();
+        assert_eq!(stored["steps"][0]["kind"], "task");
+        assert_eq!(stored["steps"][0]["role"], "writer");
+        assert!(stored["steps"][0].get("agent").is_none());
+        // A version 2 definition round-trips through validation unchanged.
+        assert_eq!(validate_workflow_def(&s.db(), &stored).unwrap(), row.definition);
+    }
+
+    #[test]
+    fn v1_rejects_task_kind_and_v2_only_fields() {
+        let (s, _dir) = fixture();
+        // No version field means version 1.
+        assert_bad(&s, json!({"steps":[task("a", &[])]}));
+        let mut with_schema = task("a", &[]);
+        with_schema["input_schema"] = json!({"type":"object"});
+        assert_bad(&s, json!({"steps":[with_schema]}));
+        let mut with_output = task("a", &[]);
+        with_output["output_schema"] = json!({"type":"object"});
+        assert_bad(&s, json!({"steps":[with_output]}));
+        let mut gate_policy = plain_gate("g", &["a"], &["a"]);
+        gate_policy["gate_policy"] = json!({"evaluator":"operator","route_back_to":["a"]});
+        assert_bad(&s, json!({"steps":[mission("a", &[]), gate_policy]}));
+        assert_bad(&s, json!({"input_schema":{"type":"object"},"steps":[mission("a", &[])]}));
+        // The old v1 blueprint shape still validates: stored version 1
+        // definitions keep running unmodified.
+        let old = json!({"steps":[
+            mission("clarify", &[]),
+            plain_gate("scope-gate", &["clarify"], &["clarify"]),
+            mission("implement", &["scope-gate"]),
+        ]});
+        validate_workflow_def(&s.db(), &old).unwrap();
+    }
+
+    #[test]
+    fn v2_rejects_mission_kind_and_bad_versions() {
+        let (s, _dir) = fixture();
+        assert_bad(&s, v2(json!([mission("a", &[])])));
+        assert_bad(&s, json!({"version":0,"steps":[task("a", &[])]}));
+        assert_bad(&s, json!({"version":3,"steps":[task("a", &[])]}));
+        assert_bad(&s, json!({"version":"2","steps":[task("a", &[])]}));
+    }
+
+    #[test]
+    fn v2_task_role_gate_policy_and_constraints() {
+        let (s, _dir) = fixture();
+        for role in ["", " ", "bad\nrole", &"r".repeat(129)] {
+            let mut step = task("a", &[]);
+            step["role"] = json!(role);
+            assert_bad(&s, v2(json!([step])));
+        }
+        // Only the always case is enforced; the other whens wait for 3.7.
+        for when in ["conditional", "rule", "trust"] {
+            let mut step = task("a", &[]);
+            step["gate_policy"] = json!({"when":when,"evaluator":"operator"});
+            assert_bad(&s, v2(json!([step])));
+        }
+        // The producing role cannot hold the evaluator role.
+        let mut step = task("a", &[]);
+        step["role"] = json!("independent_reviewer");
+        step["gate_policy"] = json!({"evaluator":"independent_reviewer"});
+        assert_bad(&s, v2(json!([step])));
+        let mut step = task("a", &[]);
+        step["role"] = json!("writer");
+        step["gate_policy"] = json!({"evaluator":{"role":"writer"}});
+        assert_bad(&s, v2(json!([step])));
+        // Runtime and operator evaluators are not roles, so they never
+        // collide; a named reviewer role that differs is fine.
+        for evaluator in [json!("runtime"), json!("operator"), json!({"role":"reviewer"})] {
+            let mut step = task("a", &[]);
+            step["gate_policy"] = json!({"evaluator":evaluator});
+            validate_workflow_def(&s.db(), &v2(json!([step]))).unwrap();
+        }
+        // A gate_policy route_back_to must name strict upstream ancestors.
+        let mut step = task("b", &["a"]);
+        step["gate_policy"] = json!({"evaluator":"operator","route_back_to":["b"]});
+        assert_bad(&s, v2(json!([task("a", &[]), step])));
+        let mut step = task("b", &["a"]);
+        step["gate_policy"] = json!({"evaluator":"operator","route_back_to":["a"]});
+        validate_workflow_def(&s.db(), &v2(json!([task("a", &[]), step]))).unwrap();
+        // Constraints: unknown step, non-task target, and a statically
+        // identical binding are all rejected.
+        let mut step = task("b", &["a"]);
+        step["constraints"] = json!({"not_same_agent_as":"missing"});
+        assert_bad(&s, v2(json!([task("a", &[]), step])));
+        let mut step = task("b", &["a"]);
+        step["constraints"] = json!({"not_same_agent_as":"g"});
+        assert_bad(&s, v2(json!([task("a", &[]), plain_gate("g", &["a"], &[]), step])));
+        let mut step = task("b", &["a"]);
+        step["constraints"] = json!({"not_same_agent_as":"a"});
+        assert_bad(&s, v2(json!([task("a", &[]), step])));
+        let mut step = task("b", &["a"]);
+        step["role"] = json!("coder");
+        step["constraints"] = json!({"not_same_agent_as":"a"});
+        validate_workflow_def(&s.db(), &v2(json!([task("a", &[]), step]))).unwrap();
+        // Constraints live on task steps: a mission step cannot carry
+        // one (unknown field), and the static same-binding check runs
+        // on task pairs above.
+        let mut second = mission("b", &["a"]);
+        second["constraints"] = json!({"not_same_agent_as":"a"});
+        assert_bad(&s, json!({"steps":[mission("a", &[]), second]}));
+    }
+
+    #[test]
+    fn v2_gate_policy_alias_must_agree_with_send_back_targets() {
+        let (s, _dir) = fixture();
+        let mut gate = plain_gate("g", &["a"], &["a"]);
+        gate["gate_policy"] = json!({"evaluator":"operator","route_back_to":["a"]});
+        validate_workflow_def(&s.db(), &v2(json!([task("a", &[]), gate]))).unwrap();
+        let mut gate = plain_gate("g", &["a"], &["a"]);
+        gate["gate_policy"] = json!({"evaluator":"operator","route_back_to":[]});
+        assert_bad(&s, v2(json!([task("a", &[]), gate])));
+        // Policy alone supplies the targets; the alias may be omitted.
+        let policy_only = json!({"key":"g","kind":"gate","prompt":"Review",
+            "depends_on":["a"],"gate_policy":{"evaluator":"runtime","route_back_to":["a"]}});
+        validate_workflow_def(&s.db(), &v2(json!([task("a", &[]), policy_only]))).unwrap();
+        // Targets must still be strict upstream ancestors either way.
+        let mut gate = plain_gate("g", &["a"], &["missing"]);
+        gate["gate_policy"] = json!({"evaluator":"operator","route_back_to":["missing"]});
+        assert_bad(&s, v2(json!([task("a", &[]), gate])));
+        // artifact_input is a label until the artifact registry (3.9).
+        let mut gate = plain_gate("g", &["a"], &[]);
+        gate["artifact_input"] = json!(" ");
+        assert_bad(&s, v2(json!([task("a", &[]), gate])));
+        let mut gate = plain_gate("g", &["a"], &[]);
+        gate["artifact_input"] = json!("spec-report v3");
+        validate_workflow_def(&s.db(), &v2(json!([task("a", &[]), gate]))).unwrap();
+    }
+
+    #[test]
+    fn failure_policy_retry_limit_and_compensation_validation() {
+        let (s, _dir) = fixture();
+        for policy in ["fail_run", "pause_for_operator", "compensate_and_stop"] {
+            for step in [task("a", &[]), mission("a", &[])] {
+                let mut step = step;
+                step["failure_policy"] = json!(policy);
+                let def = if step["kind"] == "mission" {
+                    json!({"steps":[step]})
+                } else {
+                    v2(json!([step]))
+                };
+                validate_workflow_def(&s.db(), &def).unwrap();
+            }
+            let mut script = json!({"key":"a","kind":"script","command":"/bin/true"});
+            script["failure_policy"] = json!(policy);
+            validate_workflow_def(&s.db(), &v2(json!([script]))).unwrap();
+            let mut gate = plain_gate("a", &[], &[]);
+            gate["failure_policy"] = json!(policy);
+            validate_workflow_def(&s.db(), &v2(json!([gate]))).unwrap();
+        }
+        let mut step = task("a", &[]);
+        step["failure_policy"] = json!("retry_forever");
+        assert_bad(&s, v2(json!([step])));
+        for limit in [0, 1, 10] {
+            let mut step = task("a", &[]);
+            step["retry_limit"] = json!(limit);
+            validate_workflow_def(&s.db(), &v2(json!([step]))).unwrap();
+        }
+        let mut step = task("a", &[]);
+        step["retry_limit"] = json!(11);
+        assert_bad(&s, v2(json!([step])));
+        for kind in ["gate", "parallel"] {
+            let mut step = if kind == "gate" {
+                plain_gate("a", &[], &[])
+            } else {
+                json!({"key":"a","kind":"parallel","steps":[task("b", &[])]})
+            };
+            step["retry_limit"] = json!(1);
+            assert_bad(&s, v2(json!([step])));
+        }
+        let mut step = task("a", &[]);
+        step["compensation"] = json!({"action":" "});
+        assert_bad(&s, v2(json!([step])));
+        let mut step = task("a", &[]);
+        step["compensation"] = json!({"action":"roll back the deploy"});
+        validate_workflow_def(&s.db(), &v2(json!([step]))).unwrap();
+        let mut step = task("a", &[]);
+        step["name"] = json!(" ");
+        assert_bad(&s, v2(json!([step])));
+        let mut step = task("a", &[]);
+        step["name"] = json!("Clarify scope");
+        validate_workflow_def(&s.db(), &v2(json!([step]))).unwrap();
+    }
+
+    #[test]
+    fn json_schema_subset_validation() {
+        // Structural validation.
+        for schema in [
+            json!(true),
+            json!(false),
+            json!({"type":"object","properties":{"topic":{"type":"string"}},"required":["topic"],"additionalProperties":false}),
+            json!({"type":["string","null"],"minLength":1,"maxLength":10}),
+            json!({"allOf":[{"type":"object"},{"required":["a"]}]}),
+            json!({"anyOf":[{"type":"string"},{"type":"integer"}]}),
+            json!({"not":{"type":"null"}}),
+            json!({"enum":["a","b"],"const":"a"}),
+            json!({"items":{"type":"integer"},"minItems":1,"maxItems":3}),
+            json!({"prefixItems":[{"type":"string"}],"items":{"type":"number"}}),
+        ] {
+            validate_json_schema(&schema).unwrap();
+        }
+        for schema in [
+            json!("object"),
+            json!(42),
+            json!({"type":"str"}),
+            json!({"type":42}),
+            json!({"properties":{"a":42}}),
+            json!({"required":"a"}),
+            json!({"required":[1]}),
+            json!({"enum":[]}),
+            json!({"minimum":"1"}),
+            json!({"minLength":-1}),
+            json!({"minLength":1.5}),
+            json!({"$ref":"#/definitions/x"}),
+            json!({"pattern":"^a+$"}),
+            json!({"unknownKeyword":true}),
+            json!({"allOf":[]}),
+            json!({"items":42}),
+        ] {
+            validate_json_schema(&schema).unwrap_err();
+        }
+        // Instance validation.
+        let schema = json!({"type":"object","properties":{
+            "topic":{"type":"string","minLength":1},
+            "count":{"type":"integer","minimum":1,"maximum":5},
+            "tags":{"type":"array","items":{"type":"string"},"maxItems":2}},
+            "required":["topic"],"additionalProperties":false});
+        validate_against_schema(&json!({"topic":"x","count":2,"tags":["a"]}), &schema).unwrap();
+        for value in [
+            json!({"count":2}),
+            json!({"topic":""}),
+            json!({"topic":"x","count":0}),
+            json!({"topic":"x","count":6}),
+            json!({"topic":"x","count":1.5}),
+            json!({"topic":"x","extra":1}),
+            json!({"topic":"x","tags":["a","b","c"]}),
+            json!({"topic":"x","tags":[1]}),
+            json!("not an object"),
+        ] {
+            validate_against_schema(&value, &schema).unwrap_err();
+        }
+        validate_against_schema(&json!("a"), &json!({"enum":["a","b"]})).unwrap();
+        validate_against_schema(&json!("c"), &json!({"enum":["a","b"]})).unwrap_err();
+        validate_against_schema(&json!(3), &json!({"oneOf":[{"type":"integer"},{"minimum":2}]})).unwrap_err();
+        validate_against_schema(&json!(1), &json!({"oneOf":[{"type":"integer"},{"minimum":2}]})).unwrap();
+        validate_against_schema(&json!(null), &json!(false)).unwrap_err();
+        validate_against_schema(&json!(null), &json!(true)).unwrap();
+    }
+
+    #[test]
+    fn migrated_pr_blueprint_is_v2_and_old_blueprint_still_validates() {
+        let (s, d) = test_store();
+        s.ensure_builtins("copilot", &d.path().join("assistant")).unwrap();
+        let blueprint = pr_driven_delivery_blueprint(GENERAL).unwrap();
+        assert_eq!(blueprint["definition"]["version"], 2);
+        let created = s.create_workflow(&blueprint, 1).unwrap();
+        assert_eq!(created.definition.version(), 2);
+        let steps = blueprint["definition"]["steps"].as_array().unwrap();
+        assert_eq!(steps[0]["kind"], "task");
+        assert_eq!(steps[0]["role"], "analyst");
+        assert_eq!(steps[1]["gate_policy"]["route_back_to"], json!(["clarify"]));
+        assert!(steps[1].get("send_back_targets").is_none());
+        assert_eq!(steps[6]["gate_policy"]["route_back_to"], json!(["implement", "local-test"]));
     }
 }

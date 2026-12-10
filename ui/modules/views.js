@@ -25,6 +25,7 @@ export function workflowGraph(definition, run = null) {
       h('h3', null, s.key, ' ', h('span', { class: 'badge' }, s.kind)),
       h('p', { class: 'hint' }, 'Depends on: ', (s.depends_on || []).join(', ') || 'none'),
       s.kind === 'mission' ? h('p', null, s.title, ' · ', agentChip(s.agent, agentById(s.agent)?.name || s.agent)) : null,
+      s.kind === 'task' ? h('p', null, s.title, ' · role ', h('strong', null, s.role || 'none')) : null,
       s.kind === 'gate' ? h('p', { class: 'pre' }, s.prompt) : null,
       attempts.map((a) => h('div', { class: `workflow-attempt status-${a.status}` },
         h('strong', null, `Attempt ${a.attempt} · ${a.status}`),
@@ -263,6 +264,18 @@ export async function workflowEditor(workflow = null) {
   const description = field('Description', w?.description, true);
   const maxAttempts = field('Maximum attempts (1–50)', String(w?.definition?.max_attempts ?? 10));
   const val = (node) => $('input, textarea, select', node).value;
+  // Slice 3.4: failure policy is a common step field; retry limit is
+  // not offered on gates or parallel joins (the server rejects it there).
+  const failurePolicyField = (s) => h('label', { class: 'field' }, h('span', null, 'Failure policy'),
+    h('select', null, ['fail_run', 'pause_for_operator', 'compensate_and_stop'].map((p) =>
+      h('option', { value: p, selected: p === (s.failure_policy || 'fail_run') }, p.replace(/_/g, ' ')))));
+  const retryField = (s) => field('Retry limit (0–10)', String(s.retry_limit ?? 0));
+  const readFailurePolicy = (node) => { const v = val(node); return v && v !== 'fail_run' ? { failure_policy: v } : {}; };
+  const readRetryLimit = (node) => {
+    const n = Number(val(node));
+    if (!Number.isInteger(n) || n < 0 || n > 10) throw new Error('Retry limit must be an integer from 0 to 10.');
+    return n ? { retry_limit: n } : {};
+  };
   // Step keys are global across the whole editor, nested steps included; every pick-list offers the keys as typed now.
   const keyInputs = new Set();
   const pickers = new Set();
@@ -384,22 +397,63 @@ export async function workflowEditor(workflow = null) {
         const args = field('Arguments (JSON array of strings)', JSON.stringify(s.args || []), true);
         const timeout = field('Timeout seconds', String(s.timeout_seconds ?? 30));
         const cwd = field('Working subfolder', s.cwd_subdir || '');
+        const policy = failurePolicyField(s);
+        const retry = retryField(s);
         const routing = routeFields(s, keyInput);
-        row.append(command, args, timeout, cwd, ...routing.nodes);
+        row.append(command, args, timeout, cwd, policy, retry, ...routing.nodes);
         entry.read = () => {
-          const { cwd_subdir: _cwd, routes: _routes, default_route: _default, ...rest } = s;
+          const { cwd_subdir: _cwd, routes: _routes, default_route: _default, failure_policy: _fp, retry_limit: _rl, ...rest } = s;
           let argv;
           try { argv = JSON.parse(val(args)); } catch { throw new Error('Arguments must be a JSON array of strings.'); }
           if (!Array.isArray(argv) || !argv.every((a) => typeof a === 'string')) throw new Error('Arguments must be a JSON array of strings.');
           if (argv.some((a) => a.includes('\0'))) throw new Error('Arguments cannot contain NUL characters.');
           return { ...rest, ...base(), command: val(command), args: argv,
-            timeout_seconds: Number(val(timeout)), ...(val(cwd).trim() ? { cwd_subdir: val(cwd).trim() } : {}), ...routing.read() };
+            timeout_seconds: Number(val(timeout)), ...(val(cwd).trim() ? { cwd_subdir: val(cwd).trim() } : {}), ...readFailurePolicy(policy), ...readRetryLimit(retry), ...routing.read() };
         };
       } else if (s.kind === 'gate') {
         const prompt = field('Prompt', s.prompt || '', true);
         const targets = keyPicker('Send back to', s.send_back_targets || [], keyInput);
-        row.append(prompt, targets.root);
-        entry.read = () => ({ ...base(), prompt: val(prompt), send_back_targets: targets.value });
+        const evaluator = h('label', { class: 'field' }, h('span', null, 'Gate evaluator'),
+          h('select', null, ['operator', 'independent_reviewer', 'runtime'].map((e) =>
+            h('option', { value: e, selected: e === (typeof s.gate_policy?.evaluator === 'string' ? s.gate_policy.evaluator : 'operator') }, e.replace(/_/g, ' ')))));
+        const policy = failurePolicyField(s);
+        row.append(prompt, targets.root, evaluator, policy);
+        entry.read = () => {
+          // A role-named evaluator ({role: ...}) has no select option
+          // here; keep it rather than silently replacing it.
+          const existing = s.gate_policy?.evaluator;
+          return { ...base(), prompt: val(prompt), send_back_targets: targets.value,
+            gate_policy: { evaluator: typeof existing === 'object' ? existing : val(evaluator), route_back_to: targets.value },
+            ...readFailurePolicy(policy) };
+        };
+      } else if (s.kind === 'task') {
+        const role = field('Role (agent name)', s.role || '');
+        const title = field('Title', s.title || '');
+        const brief = field('Brief', s.brief || '', true);
+        const done = field('Done when', s.done_when || '');
+        const permissions = h('select', { 'aria-label': 'Permissions' },
+          ['', 'guarded', 'read-only', 'autopilot'].map((p) => h('option', { value: p, selected: p === (s.permissions || '') }, p || 'Agent default')));
+        const isolation = h('input', { type: 'checkbox', checked: s.isolation === 'worktree' });
+        const stance = field('Stance', s.stance || '', true);
+        const addons = field('Extra add-ons (comma-separated ids)', (s.extra_addons || []).join(', '));
+        // No agent is bound at edit time: the role resolves by name when
+        // the run starts, so the model picker has no agent model to offer.
+        const model = modelPicker({ value: s.model || '', agentModel: '', runtimeId: '' });
+        const policy = failurePolicyField(s);
+        const retry = retryField(s);
+        const routing = routeFields(s, keyInput);
+        row.append(role, title, brief, done,
+          h('label', { class: 'field' }, h('span', null, 'Permissions'), permissions),
+          h('label', { class: 'check' }, isolation, 'Own worktree'), stance, addons,
+          h('div', { class: 'field' }, h('span', null, 'Model'), model), policy, retry, ...routing.nodes);
+        entry.read = () => {
+          if (model.incomplete) throw new Error(`Enter a model ID for step "${keyInput.value.trim()}", or choose another model.`);
+          const { stance: _stance, extra_addons: _addons, model: _model, routes: _routes, default_route: _default, permissions: _permissions, isolation: _isolation, failure_policy: _fp, retry_limit: _rl, ...rest } = s;
+          return { ...rest, ...base(), role: val(role).trim(), title: val(title), brief: val(brief), done_when: val(done),
+            ...(permissions.value ? { permissions: permissions.value } : {}), ...(isolation.checked ? { isolation: 'worktree' } : {}),
+            ...(val(stance).trim() ? { stance: val(stance).trim() } : {}), ...(stepKeys(val(addons)).length ? { extra_addons: stepKeys(val(addons)) } : {}),
+            ...(model.value ? { model: model.value } : {}), ...readFailurePolicy(policy), ...readRetryLimit(retry), ...routing.read() };
+        };
       } else {
         const agents = missionAgents();
         if (s.agent && !agents.some((a) => a.id === s.agent)) agents.push({ id: s.agent, name: `${s.agent} (unavailable)` });
@@ -417,18 +471,20 @@ export async function workflowEditor(workflow = null) {
           const picked = agentById(agent.value);
           model.refresh({ agentModel: picked?.model || '', runtimeId: picked?.tool || '' });
         });
+        const policy = failurePolicyField(s);
+        const retry = retryField(s);
         const routing = routeFields(s, keyInput);
         row.append(h('label', { class: 'field' }, h('span', null, 'Agent'), agent), title, brief, done,
           h('label', { class: 'field' }, h('span', null, 'Permissions'), permissions),
           h('label', { class: 'check' }, isolation, 'Own worktree'), stance, addons,
-          h('div', { class: 'field' }, h('span', null, 'Model'), model), ...routing.nodes);
+          h('div', { class: 'field' }, h('span', null, 'Model'), model), policy, retry, ...routing.nodes);
         entry.read = () => {
           if (model.incomplete) throw new Error(`Enter a model ID for step "${keyInput.value.trim()}", or choose another model.`);
-          const { stance: _stance, extra_addons: _addons, model: _model, routes: _routes, default_route: _default, permissions: _permissions, isolation: _isolation, ...rest } = s;
+          const { stance: _stance, extra_addons: _addons, model: _model, routes: _routes, default_route: _default, permissions: _permissions, isolation: _isolation, failure_policy: _fp, retry_limit: _rl, ...rest } = s;
           return { ...rest, ...base(), agent: agent.value, title: val(title), brief: val(brief), done_when: val(done),
             ...(permissions.value ? { permissions: permissions.value } : {}), ...(isolation.checked ? { isolation: 'worktree' } : {}),
             ...(val(stance).trim() ? { stance: val(stance).trim() } : {}), ...(stepKeys(val(addons)).length ? { extra_addons: stepKeys(val(addons)) } : {}),
-            ...(model.value ? { model: model.value } : {}), ...routing.read() };
+            ...(model.value ? { model: model.value } : {}), ...readFailurePolicy(policy), ...readRetryLimit(retry), ...routing.read() };
         };
       }
       row.appendChild(h('button', { type: 'button', class: 'btn btn-xs', onclick: () => {
@@ -442,7 +498,7 @@ export async function workflowEditor(workflow = null) {
       list.appendChild(row);
       repaintPickers();
     };
-    const controls = h('div', { class: 'need-actions' }, ['mission', 'script', 'parallel', 'gate'].map((kind) =>
+    const controls = h('div', { class: 'need-actions' }, ['mission', 'task', 'script', 'parallel', 'gate'].map((kind) =>
       h('button', { type: 'button', class: 'btn btn-sm', onclick: () => insert(kind === 'script'
         ? { key: `script${serial++}`, kind, command: '', args: [], timeout_seconds: 30, depends_on: [] }
         : { key: `${kind}${serial++}`, kind, depends_on: [] }) }, `Add ${kind}`)));
@@ -464,7 +520,18 @@ export async function workflowEditor(workflow = null) {
       const limit = Number(val(maxAttempts));
       if (!Number.isInteger(limit) || limit < 1 || limit > 50) throw new Error('Maximum attempts must be an integer from 1 to 50.');
       const budget = limit === 10 && w?.definition?.max_attempts == null ? {} : { max_attempts: limit };
-      body = { name: val(name).trim(), description: val(description), definition: { ...budget, steps: steps.read() }, ...(w ? { revision: w.revision } : {}) };
+      const readSteps = steps.read();
+      const hasTask = (list) => list.some((s) => s.kind === 'task' || (s.steps && hasTask(s.steps)));
+      // Version 2 is required by any task step; a workflow already on
+      // version 2 stays there. Version 1 gates carry no gate_policy.
+      const version = hasTask(readSteps) || w?.definition?.version === 2 ? 2 : 1;
+      const clean = (list) => list.map((s) => {
+        const out = { ...s };
+        if (version === 1) delete out.gate_policy;
+        if (s.steps) out.steps = clean(s.steps);
+        return out;
+      });
+      body = { name: val(name).trim(), description: val(description), definition: { ...(version === 2 ? { version: 2 } : {}), ...budget, steps: clean(readSteps) }, ...(w ? { revision: w.revision } : {}) };
     }
     catch (err) { errors.textContent = err.message; return; }
     const result = await act(save, () => api('POST', w ? `/api/workflows/${enc(w.id)}` : '/api/workflows', body), 'Workflow saved', (err) => {

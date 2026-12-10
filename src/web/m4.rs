@@ -177,7 +177,11 @@ fn authority_in(
                         "permissions":permissions.as_ref().unwrap_or(&agent.permissions)}));
                 }
                 StepKind::Parallel { steps } => permissions(c, steps, out)?,
-                StepKind::Gate { .. } | StepKind::Script { .. } => {}
+                // A task step's agent is bound at run start (slice 3.4
+                // bridge; RoleBindings in 3.10), so there is no agent to
+                // bind an effective permission to here. Gates and scripts
+                // run as the operator or the local machine.
+                StepKind::Task { .. } | StepKind::Gate { .. } | StepKind::Script { .. } => {}
             }
         }
         Ok(())
@@ -255,7 +259,8 @@ pub(super) fn mutation_operation(app: &Shared, method: &str, path: &str, body: &
                 })
             }
             let step = find(&definition.steps,key).ok_or_else(||bad("Unknown gate step"))?;
-            let StepKind::Gate{send_back_targets,..} = &step.kind else { return Err(bad("The step is not a gate")); };
+            let StepKind::Gate{..} = &step.kind else { return Err(bad("The step is not a gate")); };
+            let send_back_targets = step.kind.gate_route_back_to().unwrap_or_default();
             let name = match action {
                 GateAction::Approve{route,note: _} => {
                     if let Some(route) = route { display.insert("route".into(),json!(route)); }

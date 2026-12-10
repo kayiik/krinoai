@@ -56,7 +56,10 @@ export function layoutDag(definition) {
       edges.push({ from, to: n, type: routed.length ? 'route' : 'dep', label: routed.join(', ') });
     }
     if (n.step.kind === 'gate') {
-      for (const target of n.step.send_back_targets || []) if (at.has(target)) edges.push({ from: n, to: at.get(target), type: 'send-back', label: 'send back' });
+      // A gate's send-back targets are its gate_policy route_back_to when
+      // one is declared; send_back_targets is the deprecated alias.
+      const targets = n.step.gate_policy?.route_back_to ?? n.step.send_back_targets ?? [];
+      for (const target of targets) if (at.has(target)) edges.push({ from: n, to: at.get(target), type: 'send-back', label: 'send back' });
     }
   }
   const layers = Math.max(0, ...nodes.map((n) => n.layer)) + 1;
@@ -70,11 +73,13 @@ const statusOf = (run, step) => (run ? latestAttempt(run, step.key)?.status || '
 
 // A gate's own status word is "gate"; shown as a status it would repeat its kind, so it reads as what it means.
 export const statusLabel = (status) => (status === 'gate' ? 'waiting for you' : String(status).replace(/_/g, ' '));
-export const KIND_LABEL = { mission: 'Mission', script: 'Script', gate: 'Gate', parallel: 'Parallel group' };
+export const KIND_LABEL = { mission: 'Mission', task: 'Task', script: 'Script', gate: 'Gate', parallel: 'Parallel group' };
 export const kindLabel = (kind) => KIND_LABEL[kind] || String(kind);
-// Who does the step: the agent for a mission, the operator for a gate.
+// Who does the step: the agent for a mission, the role for a task (the
+// agent binds by name when the run starts), the operator for a gate.
 export function stepWho(step) {
   if (step.kind === 'mission') return agentById(step.agent)?.name || step.agent || 'no agent';
+  if (step.kind === 'task') return step.role ? `role ${step.role}` : 'no role';
   if (step.kind === 'gate') return names().operator;
   if (step.kind === 'parallel') return `${(step.steps || []).length} step${(step.steps || []).length === 1 ? '' : 's'}`;
   return 'this computer';
@@ -125,7 +130,7 @@ export function workflowDag(definition, run, { selected = null, onSelect = () =>
   const nodeEls = order.map((n) => {
     const status = statusLabel(statusOf(run, n.step));
     const attempt = latestAttempt(run, n.key);
-    const model = n.step.kind === 'mission' ? n.step.model : null;
+    const model = n.step.kind === 'mission' || n.step.kind === 'task' ? n.step.model : null;
     const who = `${kindLabel(n.step.kind)} · ${stepWho(n.step)}`;
     const label = `${n.key}, ${who}, ${status}${attempt ? `, attempt ${attempt.attempt}` : ''}${model ? `, model ${model}` : ''}`;
     const el = svg('g', { class: `dag-node st-${String(statusOf(run, n.step)).replace(/\s+/g, '-')}${selected === n.key ? ' selected' : ''}`, role: 'button',
@@ -396,6 +401,18 @@ export function stepInspector(run, key, rerender, surface = 'page') {
   box.append(h('h2', null, step.key, ' ', h('span', { class: 'badge' }, step.kind)),
     h('p', { class: 'hint' }, run.id != null ? runNumber(run) != null ? `Run ${runNumber(run)}. ` : 'Workflow run. ' : 'Workflow definition. ',
       'Selecting a step only shows it; approvals and retries stay on their own controls.'));
+  if (step.kind === 'task') {
+    // A task binds its role to an agent by name when the run starts, so
+    // there is no agent preview here the way a mission step has one.
+    box.append(h('section', null, h('h3', null, 'Task definition'),
+      h('p', null, 'Role: ', h('strong', null, step.role || 'none'), ' · The agent binds by name when the run starts.'),
+      step.model ? h('p', null, 'Configured model or tier: ', h('span', { class: 'pill' }, step.model)) : null,
+      h('p', null, 'Failure policy: ', h('strong', null, step.failure_policy || 'fail_run'),
+        step.retry_limit != null ? ` · Retry limit: ${step.retry_limit}` : ''),
+      step.gate_policy ? h('p', null, 'Gate policy: evaluator ', h('strong', null, step.gate_policy.evaluator?.role || step.gate_policy.evaluator || 'none')) : null,
+      h('p', { class: 'hint' }, 'Typed I/O: ', step.input_schema ? 'input schema set' : 'no input schema',
+        ' · ', step.output_schema ? 'output schema set' : 'no output schema', '.')));
+  }
   if (step.kind === 'mission') {
     loadPreview(run, key, rerender, surface);
     box.append(h('section', null, h('h3', null, 'Definition preview'),
