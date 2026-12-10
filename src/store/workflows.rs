@@ -16,8 +16,10 @@
 //! The engine executes the new kinds in slice 3.6; slice 3.4 is
 //! definition + validation, except for the `task` bridge in
 //! `workflow_runs.rs` that materialises a task step like a mission so the
-//! migrated PR blueprint keeps running (roles resolve to agents by name
-//! there; real RoleBindings arrive in slice 3.10).
+//! migrated PR blueprint keeps running. Slice 3.10 records the role
+//! resolution as a RoleBinding at run start (roles resolve by agent
+//! name when no requirement is declared, and against the requirement
+//! when one is).
 #![allow(dead_code)] // Consumed by the subsequent workflow runtime and operator API tasks.
 
 use super::*;
@@ -125,11 +127,15 @@ pub struct LoopCondition {
 /// branch item as `{{inputs.item}}`; when absent the branch runs under
 /// a derived title and a brief naming its item. `retry_limit` and
 /// `failure_policy` override the split step's, which the branch
-/// otherwise inherits.
+/// otherwise inherits. `role_requirement` (slice 3.10) is the Role
+/// requirement the branch's agent must satisfy, resolved like any
+/// task role at run start.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct BranchDef {
     pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_requirement: Option<RoleRequirement>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -371,6 +377,53 @@ pub struct GatePolicy {
     pub rule: Option<Value>,
 }
 
+/// Slice 3.10: a Role is a first-class requirement — the skills,
+/// tools and permissions a step needs (ontology p.16/24) — resolved
+/// to a specific agent in a RoleBinding recorded per run. A Role is
+/// NOT a new table: the requirement object lives on the step, and
+/// the binding (run, role, agent, timestamp) lives in
+/// `run_role_bindings` with its history in
+/// `run_role_binding_history`. `connection_id` is recorded on the
+/// binding as a nullable column for the later Connection slice; no
+/// Connection objects exist yet.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RoleRequirement {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub permissions: Vec<String>,
+}
+
+impl RoleRequirement {
+    pub fn validate(&self) -> Result<()> {
+        for (field, values) in [
+            ("skills", &self.skills),
+            ("tools", &self.tools),
+            ("permissions", &self.permissions),
+        ] {
+            if values.len() > 20 {
+                return Err(bad(format!(
+                    "role_requirement.{field} holds at most 20 entries"
+                )));
+            }
+            for value in values {
+                if value.trim().is_empty()
+                    || value.len() > 128
+                    || value.chars().any(char::is_control)
+                {
+                    return Err(bad(format!(
+                        "role_requirement.{field} entries must be 1..=128 characters without control characters"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Separation-of-duties constraints on a task step (ontology p.16).
 /// `not_same_agent_as` names a step key; the agent bound to that step
 /// must differ from the agent bound to this one. Checked against step
@@ -424,13 +477,17 @@ pub enum StepKind {
     },
     /// Slice 3.4: the version 2 task kind. `role` is a role name, not a
     /// named agent: it resolves to an agent at run start (slice 3.10
-    /// introduces RoleBindings; until then the bridge in
-    /// `workflow_runs.rs` resolves the role by agent name). The
-    /// execution fields mirror `Mission` so a task step materialises
-    /// exactly like one today; typed I/O (`input_schema` /
+    /// records the resolution as a RoleBinding; the bridge in
+    /// `workflow_runs.rs` resolved the role by agent name until then).
+    /// `role_requirement` (slice 3.10) is the Role requirement the
+    /// bound agent must satisfy — skills, tools, permissions — when
+    /// present. The execution fields mirror `Mission` so a task step
+    /// materialises exactly like one today; typed I/O (`input_schema` /
     /// `output_schema`) lives on `WorkflowStep`, shared by every kind.
     Task {
         role: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role_requirement: Option<RoleRequirement>,
         title: String,
         brief: String,
         done_when: String,
@@ -1294,6 +1351,9 @@ fn check_branch_def(def: &BranchDef) -> Result<()> {
             "branch role must be 1..=128 characters without control characters",
         ));
     }
+    if let Some(requirement) = &def.role_requirement {
+        requirement.validate()?;
+    }
     for (field, value) in [
         ("title", &def.title),
         ("brief", &def.brief),
@@ -1488,6 +1548,7 @@ fn normalize_steps(
             }
             StepKind::Task {
                 role,
+                role_requirement,
                 title,
                 brief,
                 done_when,
@@ -1509,6 +1570,9 @@ fn normalize_steps(
                     return Err(bad("role must be 1..=128 characters without control characters"));
                 }
                 *role = role.trim().to_owned();
+                if let Some(requirement) = role_requirement {
+                    requirement.validate()?;
+                }
                 nonempty(title, "title")?;
                 nonempty(brief, "brief")?;
                 nonempty(done_when, "done_when")?;

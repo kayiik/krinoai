@@ -18,6 +18,7 @@ pub(super) fn routes() -> Router<Shared> {
         .route("/api/workflow-runs/{id}/pause", post(pause_workflow_run))
         .route("/api/workflow-runs/{id}/resume", post(resume_workflow_run))
         .route("/api/workflow-runs/{id}/cancel", post(cancel_workflow_run))
+        .route("/api/workflow-runs/{id}/bindings", post(rebind_workflow_role))
         .route("/api/events", post(emit_event))
         .route("/api/approvals", get(approvals))
         .route("/api/approvals/{id}", get(approval_receipt))
@@ -281,20 +282,25 @@ async fn start_workflow(
     bytes: Bytes,
 ) -> ApiResult {
     operator(&app, &h)?;
-    let input = body(&bytes, &["workspace", "inputs", "request_id", "script_trust"])?;
+    let input = body(&bytes, &["workspace", "inputs", "request_id", "script_trust", "mission_id"])?;
     let assistant = MUTATION_AUTHORITY.try_with(|_| ()).is_ok() || authority.is_some();
     let workspace = req_str(&input, "workspace")?.to_owned();
     let request_id = input["request_id"]
         .as_str()
         .ok_or_else(|| bad("request_id is required"))?
         .to_owned();
+    // Slice 3.10: a run may be started for a mission (a task id).
+    let mission_id = input.get("mission_id").and_then(Value::as_i64);
     blocking(move || {
-        let run = app.store.start_workflow_run_checked(
+        let run = app.store.start_workflow_run_with_trigger(
             &id,
             &workspace,
             &input["inputs"],
             &request_id,
             now_ms(),
+            "manual",
+            None,
+            mission_id,
             |c, row| {
                 if let Some(Extension(a)) = authority { a.check(c, &row.definition, row.revision)?; }
                 Ok(if assistant { None } else { input.get("script_trust").cloned() })
@@ -375,6 +381,30 @@ async fn cancel_workflow_run(
     blocking(move || {
         let run = app.store.cancel_workflow_run(&id, note.as_deref(), now_ms())?;
         Ok(Json(json!({"run":app.store.workflow_run(&run.id)?})))
+    })
+    .await
+}
+
+/// Slice 3.10: rebind a role mid-run (ontology p.24). Operator-only.
+/// The change is recorded in binding history; completed tasks keep
+/// the binding they actually ran under, pending tasks use the new
+/// one. A blocked run is resumed when its role binds.
+async fn rebind_workflow_role(
+    State(app): State<Shared>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    bytes: Bytes,
+) -> ApiResult {
+    operator(&app, &h)?;
+    let input = body(&bytes, &["role", "agent_id", "reason"])?;
+    let role = req_str(&input, "role")?.to_owned();
+    let agent_id = req_str(&input, "agent_id")?.to_owned();
+    let reason = input["reason"].as_str().map(str::to_owned);
+    blocking(move || {
+        let (binding, run) = app
+            .store
+            .rebind_workflow_role(&id, &role, &agent_id, "operator", reason.as_deref(), now_ms())?;
+        Ok(Json(json!({"binding":binding,"run":app.store.workflow_run(&run.id)?})))
     })
     .await
 }
@@ -894,6 +924,7 @@ mod tests {
             ("GET", "/api/workflow-runs"),
             ("GET", "/api/workflow-runs/missing"),
             ("POST", "/api/workflow-runs/missing/gates/review"),
+            ("POST", "/api/workflow-runs/missing/bindings"),
             ("GET", "/api/approvals"),
             ("POST", "/api/approvals/missing/decision"),
             ("POST", "/api/approvals/missing/revoke"),
@@ -1224,6 +1255,68 @@ mod tests {
         assert_eq!(error["error"]["code"], "RUN_TRANSITION_ILLEGAL");
         let (status, _) = request(&app, "POST", "/api/workflow-runs/missing/pause", json!({}), true).await;
         assert_eq!(status, 404);
+    }
+
+    // Slice 3.10: the rebind endpoint records history and resumes a
+    // run blocked on the rebound role.
+    #[tokio::test]
+    async fn workflow_run_bindings_endpoint_rebinds_and_resumes() {
+        let (app, dir) = fixture();
+        let created = ok(
+            &app,
+            "POST",
+            "/api/workflows",
+            json!({"name":"Rebind","definition":{"version":2,"steps":[
+                {"key":"spec","kind":"task","role":"nobody","title":"Spec","brief":"Write","done_when":"Done"}
+            ]}}),
+        )
+        .await;
+        let id = created["workflow"]["id"].as_str().unwrap().to_owned();
+        let started = ok(
+            &app,
+            "POST",
+            &format!("/api/workflows/{id}/runs"),
+            json!({"workspace":dir.path(),"inputs":{},"request_id":"req-rebind"}),
+        )
+        .await;
+        let run_id = started["run"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(started["run"]["status"], "blocked");
+        assert_eq!(started["run"]["bindings"], json!([]));
+        let rebound = ok(
+            &app,
+            "POST",
+            &format!("/api/workflow-runs/{run_id}/bindings"),
+            json!({"role":"nobody","agent_id":"writer","reason":"found a writer"}),
+        )
+        .await;
+        assert_eq!(rebound["binding"]["role"], "nobody");
+        assert_eq!(rebound["binding"]["agent_id"], "writer");
+        assert_eq!(rebound["binding"]["bound_by"], "operator");
+        assert_eq!(rebound["run"]["status"], "running");
+        assert_eq!(rebound["run"]["bindings"][0]["agent_id"], "writer");
+        // History is visible in the store.
+        let history = app.store.role_binding_history(&run_id).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].old_agent_id, None);
+        // An unknown role is a 400, and the endpoint needs operator auth.
+        let (status, _) = request(
+            &app,
+            "POST",
+            &format!("/api/workflow-runs/{run_id}/bindings"),
+            json!({"role":"stranger","agent_id":"writer"}),
+            true,
+        )
+        .await;
+        assert_eq!(status, 400);
+        let (status, _) = request(
+            &app,
+            "POST",
+            &format!("/api/workflow-runs/{run_id}/bindings"),
+            json!({"role":"nobody","agent_id":"coder"}),
+            false,
+        )
+        .await;
+        assert_eq!(status, 401);
     }
 
     #[tokio::test]

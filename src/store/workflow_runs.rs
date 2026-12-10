@@ -27,6 +27,13 @@ pub struct WorkflowRunRow {
     pub created_at: i64,
     pub updated_at: i64,
     pub completed_at: Option<i64>,
+    /// Slice 3.10: what started this run — manual | schedule | event |
+    /// workflow_completion.
+    pub trigger: String,
+    /// Slice 3.10: the run that started this one, if any.
+    pub parent_run_id: Option<String>,
+    /// Slice 3.10: the mission this run belongs to (a task id), if any.
+    pub mission_id: Option<i64>,
 }
 
 impl WorkflowRunRow {
@@ -35,7 +42,8 @@ impl WorkflowRunRow {
             "definition_revision":self.definition_revision,"definition":self.definition,
             "workspace_id":self.workspace_id,"request_id":self.request_id,"inputs":self.inputs,
             "status":self.status,"error":self.error,"created_at":rfc3339(self.created_at),
-            "updated_at":rfc3339(self.updated_at),"completed_at":opt_time(self.completed_at)})
+            "updated_at":rfc3339(self.updated_at),"completed_at":opt_time(self.completed_at),
+            "trigger":self.trigger,"parent_run_id":self.parent_run_id,"mission_id":self.mission_id})
     }
 }
 
@@ -435,7 +443,7 @@ pub fn render_step_template(
     rendered
 }
 
-const RUN_COLS: &str = "id,workflow_id,definition_revision,definition,workspace_id,request_id,inputs,status,error,created_at,updated_at,completed_at";
+const RUN_COLS: &str = "id,workflow_id,definition_revision,definition,workspace_id,request_id,inputs,status,error,created_at,updated_at,completed_at,trigger,parent_run_id,mission_id";
 const STEP_COLS: &str = "id,run_id,step_key,kind,generation,attempt,status,task_id,decision_id,note,output_summary,created_at,updated_at,completed_at,refs,route,revises_task_id,iteration,branch_key,parent_step_key,input,artifact_id,artifact_version";
 
 fn json_column<T: serde::de::DeserializeOwned>(r: &rusqlite::Row, i: usize) -> rusqlite::Result<T> {
@@ -458,6 +466,9 @@ fn run_row(r: &rusqlite::Row) -> rusqlite::Result<WorkflowRunRow> {
         created_at: r.get(9)?,
         updated_at: r.get(10)?,
         completed_at: r.get(11)?,
+        trigger: r.get(12)?,
+        parent_run_id: r.get(13)?,
+        mission_id: r.get(14)?,
     })
 }
 
@@ -633,37 +644,569 @@ fn insert_branch_row_in(
     Ok(())
 }
 
-/// Slice 3.4 bridge: resolve a task step's role to an agent at run
-/// start, by exact id or case-insensitive name. A role that matches no
-/// agent, matches more than one, or resolves to an archived or
-/// assistant agent blocks the step (ontology p.24: the run waits, it
-/// does not fail and never falls back to an unqualified agent). Real
-/// RoleBindings arrive in slice 3.10; until then the role name is the
-/// binding.
-fn resolve_workflow_role_in(c: &Connection, role: &str) -> Result<AgentRow> {
+/// Slice 3.10: one RoleBinding — the resolution of a role to a
+/// specific agent for a run (ontology p.24). The run stores a binding
+/// snapshot at run start; `connection_id` is nullable for the later
+/// Connection slice.
+#[derive(Clone, Debug, Serialize)]
+pub struct RoleBindingRow {
+    pub run_id: String,
+    pub role: String,
+    pub agent_id: String,
+    pub bound_at: String,
+    pub bound_by: String,
+    pub connection_id: Option<String>,
+}
+
+fn role_binding_row(r: &rusqlite::Row) -> rusqlite::Result<RoleBindingRow> {
+    Ok(RoleBindingRow {
+        run_id: r.get(0)?,
+        role: r.get(1)?,
+        agent_id: r.get(2)?,
+        bound_at: rfc3339(r.get(3)?),
+        bound_by: r.get(4)?,
+        connection_id: r.get(5)?,
+    })
+}
+
+/// Slice 3.10: one entry of a run's binding history — a mid-run
+/// change is never silent: timestamp, actor, reason, old and new
+/// agent. The initial snapshot is not history; only changes are.
+#[derive(Clone, Debug, Serialize)]
+pub struct RoleBindingHistoryRow {
+    pub id: i64,
+    pub run_id: String,
+    pub role: String,
+    pub old_agent_id: Option<String>,
+    pub new_agent_id: Option<String>,
+    pub actor: String,
+    pub reason: Option<String>,
+    pub at: String,
+}
+
+fn role_binding_history_row(r: &rusqlite::Row) -> rusqlite::Result<RoleBindingHistoryRow> {
+    Ok(RoleBindingHistoryRow {
+        id: r.get(0)?,
+        run_id: r.get(1)?,
+        role: r.get(2)?,
+        old_agent_id: r.get(3)?,
+        new_agent_id: r.get(4)?,
+        actor: r.get(5)?,
+        reason: r.get(6)?,
+        at: rfc3339(r.get(7)?),
+    })
+}
+
+/// Slice 3.10: does an agent satisfy a Role requirement? A skill is
+/// an attached add-on (by id or name, or one of the skills a pack
+/// lists in its contents) or a whole word in the agent's free-text
+/// role or its name; a tool must be the agent's tool; a permission
+/// must be the agent's permission string or one of its
+/// comma-separated tokens. Agents carry no skill list of their own,
+/// so the add-on match is the precise one and the free-text match
+/// is the fallback — both are deterministic.
+fn agent_satisfies_requirement_in(
+    c: &Connection,
+    agent: &AgentRow,
+    requirement: &super::workflows::RoleRequirement,
+) -> Result<bool> {
+    if !requirement.tools.is_empty() && !requirement.tools.iter().any(|t| t == &agent.tool) {
+        return Ok(false);
+    }
+    if !requirement.permissions.is_empty() {
+        let held: Vec<&str> = agent.permissions.split(',').map(str::trim).collect();
+        if !requirement
+            .permissions
+            .iter()
+            .all(|p| held.iter().any(|h| h == p))
+        {
+            return Ok(false);
+        }
+    }
+    if !requirement.skills.is_empty() {
+        let mut st = c.prepare(
+            "SELECT a.name,a.id,a.contents FROM agent_addons aa JOIN addons a ON a.id=aa.addon_id
+             WHERE aa.agent_id=?1",
+        )?;
+        let addon_names = st
+            .query_map([&agent.id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let words: Vec<String> = agent
+            .role
+            .split(|ch: char| !ch.is_ascii_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(|w| w.to_ascii_lowercase())
+            .collect();
+        for skill in &requirement.skills {
+            let wanted = skill.to_ascii_lowercase();
+            let by_addon = addon_names.iter().any(|(name, id, contents)| {
+                name.to_ascii_lowercase() == wanted
+                    || id.to_ascii_lowercase() == wanted
+                    || serde_json::from_str::<Value>(contents)
+                        .ok()
+                        .and_then(|v| v["skills"].as_array().cloned())
+                        .is_some_and(|skills| {
+                            skills.iter().any(|s| {
+                                s.as_str().is_some_and(|s| s.to_ascii_lowercase() == wanted)
+                            })
+                        })
+            });
+            let by_text =
+                words.iter().any(|w| w == &wanted) || agent.name.to_ascii_lowercase() == wanted;
+            if !by_addon && !by_text {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn binding_in(c: &Connection, run_id: &str, role: &str) -> Result<Option<RoleBindingRow>> {
+    Ok(c.query_row(
+        "SELECT run_id,role,agent_id,bound_at,bound_by,connection_id FROM run_role_bindings WHERE run_id=?1 AND role=?2",
+        params![run_id, role.trim()],
+        role_binding_row,
+    )
+    .optional()?)
+}
+
+/// Slice 3.10: resolve a role to an agent for a run, recording the
+/// RoleBinding. A binding already recorded for this run and role is
+/// the snapshot: it is returned as-is (after checking the agent
+/// still exists, is not archived and is not the Assistant), never
+/// silently re-resolved. Otherwise the role resolves by agent name
+/// first — the 3.4 bridge, kept so stored v2 definitions keep
+/// working — and, when no agent bears the name and a requirement is
+/// declared, by scanning for one agent that satisfies it. A named
+/// agent that fails the requirement does not fall back: the role is
+/// unbound. An agent named by `exclude_agent` (a
+/// `not_same_agent_as` target) is never chosen. An unbound role is
+/// an error (400/404): the caller blocks the step or the run, never
+/// substitutes an unqualified agent.
+fn resolve_role_binding_in(
+    c: &Connection,
+    run_id: &str,
+    role: &str,
+    requirement: Option<&super::workflows::RoleRequirement>,
+    exclude_agent: Option<&str>,
+    bound_by: &str,
+    now: i64,
+) -> Result<AgentRow> {
     let role = role.trim();
+    if let Some(binding) = binding_in(c, run_id, role)? {
+        if exclude_agent == Some(binding.agent_id.as_str()) {
+            return Err(bad(format!(
+                "Role \"{role}\" is bound to {}, which its not_same_agent_as step already uses",
+                binding.agent_id
+            )));
+        }
+        let agent = Store::agent_in(c, &binding.agent_id)?;
+        if agent.archived || agent.is_assistant() {
+            return Err(bad(format!(
+                "Role \"{role}\" is bound to an archived or assistant agent"
+            )));
+        }
+        return Ok(agent);
+    }
     let mut st = c.prepare(
         "SELECT DISTINCT id FROM agents WHERE id=?1 COLLATE BINARY OR name=?1 COLLATE NOCASE ORDER BY id LIMIT 2",
     )?;
     let ids = st
         .query_map([role], |r| r.get::<_, String>(0))?
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let id = match ids.as_slice() {
-        [] => return Err(not_found(format!("No agent satisfies role \"{role}\""))),
-        [id] => id.clone(),
+    drop(st);
+    let mut candidates: Vec<AgentRow> = match ids.as_slice() {
+        [] => vec![],
+        [id] => vec![Store::agent_in(c, id)?],
         _ => {
             return Err(bad(format!(
                 "Role \"{role}\" matches more than one agent; rename the agents or the role"
             )))
         }
     };
-    let agent = Store::agent_in(c, &id)?;
-    if agent.archived || agent.is_assistant() {
-        return Err(bad(format!(
-            "Role \"{role}\" resolves to an archived or assistant agent"
-        )));
+    if candidates.is_empty() {
+        // No agent bears the role name: a declared requirement may
+        // still identify one agent.
+        let Some(requirement) = requirement else {
+            return Err(not_found(format!("No agent satisfies role \"{role}\"")));
+        };
+        let mut st = c.prepare("SELECT id FROM agents WHERE archived=0 ORDER BY id")?;
+        let all = st
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(st);
+        for id in all {
+            let agent = Store::agent_in(c, &id)?;
+            if agent.is_assistant() || exclude_agent == Some(agent.id.as_str()) {
+                continue;
+            }
+            if agent_satisfies_requirement_in(c, &agent, requirement)? {
+                candidates.push(agent);
+            }
+        }
+    } else {
+        // A named agent must satisfy the requirement when one is
+        // declared; there is no fallback to an unqualified agent.
+        let agent = &candidates[0];
+        if agent.archived || agent.is_assistant() {
+            return Err(bad(format!(
+                "Role \"{role}\" resolves to an archived or assistant agent"
+            )));
+        }
+        if exclude_agent == Some(agent.id.as_str()) {
+            return Err(bad(format!(
+                "Role \"{role}\" resolves to {}, which its not_same_agent_as step already uses",
+                agent.id
+            )));
+        }
+        if let Some(requirement) = requirement {
+            if !agent_satisfies_requirement_in(c, agent, requirement)? {
+                return Err(bad(format!(
+                    "Role \"{role}\" resolves to {}, which does not satisfy its role_requirement",
+                    agent.id
+                )));
+            }
+        }
     }
+    let agent = match candidates.as_slice() {
+        [] => return Err(not_found(format!("No agent satisfies role \"{role}\""))),
+        [agent] => agent.clone(),
+        _ => {
+            return Err(bad(format!(
+                "Role \"{role}\" matches more than one agent; rename the agents or the role"
+            )))
+        }
+    };
+    c.execute(
+        "INSERT INTO run_role_bindings(run_id,role,agent_id,bound_at,bound_by,connection_id)
+         VALUES(?1,?2,?3,?4,?5,NULL)",
+        params![run_id, role, agent.id, now, bound_by],
+    )?;
+    Store::audit_in(
+        c,
+        bound_by,
+        "workflow.role_bound",
+        run_id,
+        &json!({"role":role,"agent_id":agent.id}).to_string(),
+    )?;
     Ok(agent)
+}
+
+/// Slice 3.10: the agent a step is already bound to — its role's
+/// binding, when one exists, else the agent of the task its current
+/// row bound. Used for `not_same_agent_as`: the step that must differ
+/// is the one already bound, whichever way it was bound.
+fn bound_agent_for_step_in(
+    c: &Connection,
+    run_id: &str,
+    definitions: &BTreeMap<&str, &WorkflowStep>,
+    step_key: &str,
+) -> Result<Option<String>> {
+    if let Some(step) = definitions.get(step_key) {
+        if let StepKind::Task { role, .. } = &step.kind {
+            if let Some(binding) = binding_in(c, run_id, role)? {
+                return Ok(Some(binding.agent_id));
+            }
+        }
+    }
+    let task: Option<Option<i64>> = c
+        .query_row(
+            "SELECT task_id FROM workflow_step_runs WHERE run_id=?1 AND step_key=?2
+             ORDER BY id DESC LIMIT 1",
+            params![run_id, step_key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match task.flatten() {
+        Some(task) => Ok(Store::task_in(c, task)?.agent_id),
+        None => Ok(None),
+    }
+}
+
+/// Slice 3.10: every role name a definition declares — task roles,
+/// split branch roles and gate evaluator roles. Used to validate a
+/// rebind: the operator binds an agent to a role the run actually
+/// has, or to one already bound.
+fn definition_role_names(definition: &WorkflowDef) -> BTreeSet<String> {
+    let mut definitions = BTreeMap::new();
+    definition_steps(&definition.steps, &mut definitions);
+    let mut roles = BTreeSet::new();
+    for step in definitions.values() {
+        match &step.kind {
+            StepKind::Task {
+                role,
+                gate_policy,
+                ..
+            } => {
+                roles.insert(role.clone());
+                if let Some(policy) = gate_policy {
+                    if let Some(evaluator) = policy.evaluator.evaluator_role() {
+                        roles.insert(evaluator.to_owned());
+                    }
+                }
+            }
+            StepKind::Split { .. } => {
+                for branch in step.kind.split_branches() {
+                    roles.insert(branch.role.clone());
+                }
+            }
+            StepKind::Gate { gate_policy, .. } => {
+                if let Some(policy) = gate_policy {
+                    if let Some(evaluator) = policy.evaluator.evaluator_role() {
+                        roles.insert(evaluator.to_owned());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    roles
+}
+
+/// Slice 3.10: one role that could not bind at run start — the role,
+/// the steps that need it, and why. The caller blocks the run and
+/// marks those steps blocked (a blocked step without a task is
+/// retryable pending work, exactly like a waiting one, so a resume
+/// after a rebind re-materialises it).
+struct UnboundRole {
+    role: String,
+    step_keys: Vec<String>,
+    reason: String,
+}
+
+/// Slice 3.10: bind every role in a run's definition at run start —
+/// the binding snapshot (ontology p.24). Task roles, split branch
+/// roles and gate evaluator roles all bind here, before the first
+/// task starts. A role that cannot bind is collected, not fatal:
+/// the caller blocks the run and notifies the operator. Exclusions
+/// (`not_same_agent_as`) apply between roles bound in this pass; a
+/// role whose exclusion target binds later is re-checked at
+/// materialisation, which is authoritative.
+fn bind_run_roles_in(c: &Connection, run: &WorkflowRunRow, now: i64) -> Result<Vec<UnboundRole>> {
+    let mut definitions = BTreeMap::new();
+    definition_steps(&run.definition.steps, &mut definitions);
+    let mut unbound = Vec::new();
+    for step in definitions.values() {
+        match &step.kind {
+            StepKind::Task {
+                role,
+                role_requirement,
+                constraints,
+                gate_policy,
+                ..
+            } => {
+                let exclude = constraints
+                    .as_ref()
+                    .and_then(|cs| cs.not_same_agent_as.as_deref())
+                    .and_then(|target| {
+                        bound_agent_for_step_in(c, &run.id, &definitions, target)
+                            .ok()
+                            .flatten()
+                    });
+                let agent = match resolve_role_binding_in(
+                    c,
+                    &run.id,
+                    role,
+                    role_requirement.as_ref(),
+                    exclude.as_deref(),
+                    "system",
+                    now,
+                ) {
+                    Ok(agent) => agent,
+                    Err(error) => {
+                        unbound.push(UnboundRole {
+                            role: role.clone(),
+                            step_keys: vec![step.key.clone()],
+                            reason: format!("role \"{role}\": {error}"),
+                        });
+                        continue;
+                    }
+                };
+                // The gate's evaluator role binds with the producer
+                // excluded (ontology p.23: the producing role cannot
+                // also hold the evaluator role on the same step).
+                if let Some(policy) = gate_policy {
+                    if let Some(evaluator_role) = policy.evaluator.evaluator_role() {
+                        if let Err(error) = resolve_role_binding_in(
+                            c,
+                            &run.id,
+                            evaluator_role,
+                            None,
+                            Some(&agent.id),
+                            "system",
+                            now,
+                        ) {
+                            unbound.push(UnboundRole {
+                                role: evaluator_role.to_owned(),
+                                step_keys: vec![step.key.clone()],
+                                reason: format!(
+                                    "evaluator role \"{evaluator_role}\" for step {}: {error}",
+                                    step.key
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+            StepKind::Split { .. } => {
+                for branch in step.kind.split_branches() {
+                    if let Err(error) = resolve_role_binding_in(
+                        c,
+                        &run.id,
+                        &branch.role,
+                        branch.role_requirement.as_ref(),
+                        None,
+                        "system",
+                        now,
+                    ) {
+                        unbound.push(UnboundRole {
+                            role: branch.role.clone(),
+                            step_keys: vec![step.key.clone()],
+                            reason: format!("branch role \"{}\": {error}", branch.role),
+                        });
+                    }
+                }
+            }
+            // A standalone gate's evaluator role is NOT bound here.
+            // Slice 3.7 resolves it at gate entry, not at run start:
+            // the gate step has not started yet, and the producer work
+            // proceeds first. A task step's own gate evaluator IS
+            // bound above, with the producer excluded — that is the
+            // materialisation-time check 3.7 established.
+            _ => {}
+        }
+    }
+    Ok(unbound)
+}
+
+impl Store {
+    /// Slice 3.10: the binding snapshot of a run, in role order.
+    pub fn role_bindings(&self, run_id: &str) -> Result<Vec<RoleBindingRow>> {
+        let c = self.db();
+        let mut st = c.prepare(
+            "SELECT run_id,role,agent_id,bound_at,bound_by,connection_id FROM run_role_bindings WHERE run_id=?1 ORDER BY role",
+        )?;
+        let rows = st
+            .query_map([run_id], role_binding_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Slice 3.10: a run's binding history, oldest first.
+    pub fn role_binding_history(&self, run_id: &str) -> Result<Vec<RoleBindingHistoryRow>> {
+        let c = self.db();
+        let mut st = c.prepare(
+            "SELECT id,run_id,role,old_agent_id,new_agent_id,actor,reason,at FROM run_role_binding_history WHERE run_id=?1 ORDER BY at,id",
+        )?;
+        let rows = st
+            .query_map([run_id], role_binding_history_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Slice 3.10: rebind a role mid-run. The change is recorded in
+    /// history (old and new agent, actor, reason); completed tasks
+    /// keep the binding they actually ran under — their task rows
+    /// already name their agent — while pending tasks use the new
+    /// binding, because materialisation reads the binding table.
+    /// A rebind to the agent a `not_same_agent_as` step already uses
+    /// is rejected. When the run was blocked on this role, it is
+    /// resumed so the next tick re-materialises with the new binding;
+    /// a resume that still cannot bind (another role is unbound)
+    /// leaves the run blocked, which the returned run shows.
+    pub fn rebind_workflow_role(
+        &self,
+        run_id: &str,
+        role: &str,
+        agent_id: &str,
+        actor: &str,
+        reason: Option<&str>,
+        now: i64,
+    ) -> Result<(RoleBindingRow, WorkflowRunRow)> {
+        let role = role.trim();
+        let was_blocked = self.tx(|c| {
+            let run = run_in(c, run_id)?;
+            if matches!(run.status.as_str(), "completed" | "failed" | "cancelled") {
+                return Err(conflict(
+                    "RUN_TERMINAL",
+                    format!("A {} run's roles cannot be rebound", run.status),
+                ));
+            }
+            let known = definition_role_names(&run.definition);
+            let old = binding_in(c, run_id, role)?;
+            if !known.contains(role) && old.is_none() {
+                return Err(bad(format!(
+                    "Role \"{role}\" is not declared by this run's definition"
+                )));
+            }
+            let agent = Store::agent_in(c, agent_id)?;
+            if agent.archived || agent.is_assistant() {
+                return Err(bad(
+                    "A role cannot bind to an archived or assistant agent",
+                ));
+            }
+            // A rebind must respect separation of duties: no step
+            // holding this role may name an agent its
+            // `not_same_agent_as` target already uses.
+            let mut definitions = BTreeMap::new();
+            definition_steps(&run.definition.steps, &mut definitions);
+            for step in definitions.values() {
+                if let StepKind::Task {
+                    role: step_role,
+                    constraints: Some(constraints),
+                    ..
+                } = &step.kind
+                {
+                    if step_role != role {
+                        continue;
+                    }
+                    if let Some(target) = &constraints.not_same_agent_as {
+                        let other = bound_agent_for_step_in(c, run_id, &definitions, target)?;
+                        if other.as_deref() == Some(agent.id.as_str()) {
+                            return Err(bad(format!(
+                                "Role \"{role}\" cannot bind to {}, which step {target} already uses",
+                                agent.id
+                            )));
+                        }
+                    }
+                }
+            }
+            c.execute(
+                "INSERT INTO run_role_binding_history(run_id,role,old_agent_id,new_agent_id,actor,reason,at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![run_id, role, old.as_ref().map(|b| &b.agent_id), agent.id, actor, reason, now],
+            )?;
+            c.execute(
+                "INSERT INTO run_role_bindings(run_id,role,agent_id,bound_at,bound_by,connection_id)
+                 VALUES(?1,?2,?3,?4,?5,NULL)
+                 ON CONFLICT(run_id,role) DO UPDATE SET agent_id=excluded.agent_id,bound_at=excluded.bound_at,bound_by=excluded.bound_by",
+                params![run_id, role, agent.id, now, actor],
+            )?;
+            Self::audit_in(
+                c,
+                actor,
+                "workflow.role_rebound",
+                run_id,
+                &json!({"role":role,"old_agent_id":old.as_ref().map(|b| &b.agent_id),"new_agent_id":agent.id,"reason":reason}).to_string(),
+            )?;
+            Ok(run.status == "blocked")
+        })?;
+        if was_blocked {
+            let _ = self.resume_workflow_run(run_id, now);
+        }
+        let bindings = self.role_bindings(run_id)?;
+        let binding = bindings
+            .into_iter()
+            .find(|b| b.role == role)
+            .ok_or_else(|| internal("Rebound role has no binding row"))?;
+        Ok((binding, self.workflow_run_row(run_id)?))
+    }
 }
 
 /// The outcome of materialising one agent step.
@@ -1541,6 +2084,7 @@ fn branch_step_for_row(
         key,
         kind: StepKind::Task {
             role: def.role.clone(),
+            role_requirement: def.role_requirement.clone(),
             title: def
                 .title
                 .clone()
@@ -2477,34 +3021,60 @@ fn advance_run_in(
                     }
                     StepKind::Task {
                         role,
+                        role_requirement,
                         title,
                         brief,
                         done_when,
                         permissions,
                         isolation,
-                        model, tool, stance, extra_addons, ..
+                        model, tool, stance, extra_addons, constraints, ..
                     } => {
-                        // Slice 3.4 bridge: the role binds here, at run
-                        // start, by agent name. The agent-dependent
-                        // checks definition time could not run (no agent
-                        // was named) run now; a failure blocks the step
-                        // like any other unmet prerequisite.
+                        // Slice 3.10: the role binds through the run's
+                        // RoleBinding — recorded at run start, or here
+                        // on first materialisation when the run started
+                        // before the binding existed (for example a
+                        // rebind after a block). A `not_same_agent_as`
+                        // target that is already bound excludes its
+                        // agent; the binding is authoritative at
+                        // materialisation, so a mid-run rebind changes
+                        // which agent a pending task gets. A failure
+                        // blocks the step like any other unmet
+                        // prerequisite.
                         let created = (|| {
-                            let agent = resolve_workflow_role_in(c, role)?;
+                            let exclude = constraints
+                                .as_ref()
+                                .and_then(|cs| cs.not_same_agent_as.as_deref())
+                                .and_then(|target| {
+                                    bound_agent_for_step_in(c, &run.id, &definitions, target)
+                                        .ok()
+                                        .flatten()
+                                });
+                            let agent = resolve_role_binding_in(
+                                c,
+                                &run.id,
+                                role,
+                                role_requirement.as_ref(),
+                                exclude.as_deref(),
+                                "system",
+                                now,
+                            )?;
                             // Slice 3.7: the producing agent can never
                             // be the evaluator (ontology p.23) — the
-                            // reviewer role must bind to a different
-                            // agent, at binding time. A role that
-                            // resolves to the same agent blocks the step;
-                            // there is no fallback.
+                            // reviewer role binds with the producer
+                            // excluded, so a role that resolves to the
+                            // same agent blocks the step; there is no
+                            // fallback.
                             if let StepKind::Task { gate_policy: Some(policy), .. } = &step.kind {
                                 if let Some(evaluator_role) = policy.evaluator.evaluator_role() {
-                                    let reviewer = resolve_workflow_role_in(c, evaluator_role)?;
-                                    if reviewer.id == agent.id {
-                                        return Err(bad(format!(
-                                            "its gate evaluator role \"{evaluator_role}\" resolves to the producing agent"
-                                        )));
-                                    }
+                                    resolve_role_binding_in(
+                                        c,
+                                        &run.id,
+                                        evaluator_role,
+                                        None,
+                                        Some(&agent.id),
+                                        "system",
+                                        now,
+                                    )?;
                                 }
                             }
                             Store::composed_agent_in(c, &agent, stance.as_deref(), extra_addons)?;
@@ -2955,6 +3525,7 @@ fn advance_run_in(
                     };
                     let StepKind::Task {
                         role,
+                        role_requirement,
                         title,
                         brief,
                         done_when,
@@ -2965,7 +3536,17 @@ fn advance_run_in(
                         continue;
                     };
                     let created = (|| {
-                        let agent = resolve_workflow_role_in(c, role)?;
+                        // Slice 3.10: a branch binds its role through
+                        // the run's RoleBinding, like any task step.
+                        let agent = resolve_role_binding_in(
+                            c,
+                            &run.id,
+                            role,
+                            role_requirement.as_ref(),
+                            None,
+                            "system",
+                            now,
+                        )?;
                         materialise_task_step_in(
                             c,
                             run,
@@ -3543,7 +4124,182 @@ impl Store {
                  WHERE newer.run_id=s.run_id AND newer.step_key=s.step_key AND newer.id>s.id)",
             [task], |r| r.get(0)).optional()?)
     }
+}
 
+/// Slice 3.10: the run-start transaction body, shared by the
+/// manual path and by trigger starts. Records the run's trigger,
+/// parent and mission (ontology p.17/24), inserts its step rows,
+/// binds every role in the definition (slice 3.10 snapshot), and
+/// only then advances. A role that cannot bind blocks the run
+/// before the first task starts and notifies the operator through
+/// the existing system channel — the run waits, it does not fail,
+/// and no unqualified agent is substituted.
+#[allow(clippy::too_many_arguments)]
+fn start_workflow_run_in(
+    c: &Connection,
+    root: &Path,
+    workflow_id: &str,
+    workspace: &str,
+    inputs: &Value,
+    request_id: &str,
+    now_ms: i64,
+    trigger: &str,
+    parent_run_id: Option<&str>,
+    mission_id: Option<i64>,
+    check: impl FnOnce(&Connection, &WorkflowRow) -> Result<Option<Value>>,
+) -> Result<WorkflowRunRow> {
+    if request_id.trim().is_empty() || request_id.chars().count() > 120 {
+        return Err(bad("request_id must contain 1..=120 characters"));
+    }
+    let trigger = match trigger {
+        "manual" | "schedule" | "event" | "workflow_completion" => trigger,
+        other => return Err(bad(format!("Unknown run trigger \"{other}\""))),
+    };
+    if let Some(parent) = parent_run_id {
+        run_in(c, parent)?;
+    }
+    if let Some(mission) = mission_id {
+        Store::task_in(c, mission)?;
+    }
+    if let Some(run) = c
+        .query_row(
+            &format!(
+                "SELECT {RUN_COLS} FROM workflow_runs WHERE workflow_id=?1 AND request_id=?2"
+            ),
+            params![workflow_id, request_id],
+            run_row,
+        )
+        .optional()?
+    {
+        return Ok(run);
+    }
+    let workflow = Store::workflow_in(c, workflow_id)?;
+    if workflow.archived {
+        return Err(conflict(
+            "WORKFLOW_ARCHIVED",
+            "Restore the workflow before starting a new run",
+        ));
+    }
+    if workflow.definition.needs_configuration() {
+        return Err(conflict(
+            "VERIFIER_CONFIGURATION_REQUIRED",
+            "Copy and edit the verifier step before starting this workflow; the configuration marker is still present",
+        ));
+    }
+    let trust = check(c, &workflow)?;
+    if !inputs.is_object() {
+        return Err(bad("inputs must be an object"));
+    }
+    validate_workflow_inputs(&workflow.definition, inputs)?;
+    if workflow.definition.has_scripts() {
+        if trust
+            != Some(json!({"revision":workflow.revision,"definition":workflow.definition,"workspace":workspace}))
+        {
+            return Err(conflict(
+                "SCRIPT_TRUST_REQUIRED",
+                "Approve the exact local script definition, revision and workspace for this run",
+            ));
+        }
+        if !local_absolute(Path::new(workspace)) {
+            return Err(bad("Approve the canonical local workspace path"));
+        }
+    }
+    let workspace_id = Store::workspace_id_in(c, workspace)?;
+    let id = new_uuid();
+    if workflow.definition.has_scripts() {
+        let stored: String = c.query_row(
+            "SELECT path FROM workspaces WHERE id=?1",
+            [workspace_id],
+            |r| r.get(0),
+        )?;
+        if Path::new(&stored) != Path::new(workspace) {
+            return Err(bad("Approve the canonical local workspace path"));
+        }
+        Store::audit_in(
+            c,
+            "operator",
+            "workflow.script_trust",
+            &id,
+            &json!({"workflow":workflow_id,"revision":workflow.revision,"workspace_id":workspace_id})
+                .to_string(),
+        )?;
+    }
+    c.execute(
+        "INSERT INTO workflow_runs(id,workflow_id,definition_revision,definition,workspace_id,request_id,inputs,status,created_at,updated_at,trigger,parent_run_id,mission_id)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,'pending',?8,?8,?9,?10,?11)",
+        params![id,workflow.id,workflow.revision,serde_json::to_string(&workflow.definition)?,workspace_id,request_id,inputs.to_string(),now_ms,trigger,parent_run_id,mission_id],
+    )?;
+    let mut definitions = BTreeMap::new();
+    definition_steps(&workflow.definition.steps, &mut definitions);
+    // Slice 3.6: loop body rows start at iteration 1 under their
+    // loop; every other row is a top-level row.
+    let mut parents = BTreeMap::new();
+    super::workflows::loop_body_parents(&workflow.definition.steps, &mut parents);
+    for step in definitions.values() {
+        insert_step_in(
+            c,
+            &id,
+            step,
+            1,
+            1,
+            None,
+            None,
+            1,
+            parents.get(step.key.as_str()).map(String::as_str),
+            None,
+            now_ms,
+        )?;
+    }
+    let run = run_in(c, &id)?;
+    let unbound = bind_run_roles_in(c, &run, now_ms)?;
+    if !unbound.is_empty() {
+        let reasons: Vec<&str> = unbound.iter().map(|u| u.reason.as_str()).collect();
+        let reason = format!("Unbound role(s): {}", reasons.join("; "));
+        persist_run_blocker_in(c, &run, "blocked", &reason, now_ms)?;
+        // The steps that need an unbound role are blocked, exactly
+        // as the old materialisation-time block marked them: a
+        // blocked step without a task is retryable, so a resume
+        // after a rebind re-materialises it. Other steps stay
+        // waiting.
+        for unbound_role in &unbound {
+            for key in &unbound_role.step_keys {
+                c.execute(
+                    "UPDATE workflow_step_runs SET status='blocked',updated_at=?2 WHERE run_id=?1 AND step_key=?3 AND status='waiting'",
+                    params![id, now_ms, key],
+                )?;
+            }
+        }
+        Store::audit_in(
+            c,
+            "system",
+            "workflow.role_unbound",
+            &id,
+            &json!({"roles":reasons}).to_string(),
+        )?;
+        Store::post_system_channel_in(
+            c,
+            workspace_id,
+            "Workflow run blocked: unbound role",
+            &format!(
+                "Run {id} of workflow {workflow_id} cannot start:\n{}",
+                reasons.join("\n")
+            ),
+            now_ms,
+        )?;
+    } else {
+        advance_run_in(c, &run, root, now_ms, false, &|_| false)?;
+    }
+    Store::audit_in(
+        c,
+        "operator",
+        "workflow.start",
+        &id,
+        &json!({"workflow_id":workflow_id,"request_id":request_id,"trigger":trigger,"parent_run_id":parent_run_id,"mission_id":mission_id}).to_string(),
+    )?;
+    run_in(c, &id)
+}
+
+impl Store {
     pub fn start_workflow_run(
         &self,
         workflow_id: &str,
@@ -3564,58 +4320,51 @@ impl Store {
         now_ms: i64,
         check: impl FnOnce(&Connection, &WorkflowRow) -> Result<Option<Value>>,
     ) -> Result<WorkflowRunRow> {
-        if request_id.trim().is_empty() || request_id.chars().count() > 120 {
-            return Err(bad("request_id must contain 1..=120 characters"));
-        }
+        self.start_workflow_run_with_trigger(
+            workflow_id,
+            workspace,
+            inputs,
+            request_id,
+            now_ms,
+            "manual",
+            None,
+            None,
+            check,
+        )
+    }
+
+    /// Slice 3.10: start a run with its trigger and parent recorded
+    /// (ontology p.17/24: no run starts anonymously). A trigger start
+    /// passes the same `check` the manual path uses; a child workflow
+    /// with script steps therefore still requires script trust, and
+    /// fails with SCRIPT_TRUST_REQUIRED until a later slice carries
+    /// trust through triggers.
+    pub(crate) fn start_workflow_run_with_trigger(
+        &self,
+        workflow_id: &str,
+        workspace: &str,
+        inputs: &Value,
+        request_id: &str,
+        now_ms: i64,
+        trigger: &str,
+        parent_run_id: Option<&str>,
+        mission_id: Option<i64>,
+        check: impl FnOnce(&Connection, &WorkflowRow) -> Result<Option<Value>>,
+    ) -> Result<WorkflowRunRow> {
         let row = self.tx(|c| {
-            if let Some(run) = c.query_row(
-                &format!("SELECT {RUN_COLS} FROM workflow_runs WHERE workflow_id=?1 AND request_id=?2"),
-                params![workflow_id,request_id], run_row).optional()? {
-                return Ok(run);
-            }
-            let workflow = Self::workflow_in(c, workflow_id)?;
-            if workflow.archived { return Err(conflict("WORKFLOW_ARCHIVED", "Restore the workflow before starting a new run")); }
-            if workflow.definition.needs_configuration() {
-                return Err(conflict(
-                    "VERIFIER_CONFIGURATION_REQUIRED",
-                    "Copy and edit the verifier step before starting this workflow; the configuration marker is still present",
-                ));
-            }
-            let trust = check(c, &workflow)?;
-            if !inputs.is_object() { return Err(bad("inputs must be an object")); }
-            validate_workflow_inputs(&workflow.definition, inputs)?;
-            if workflow.definition.has_scripts() {
-                if trust != Some(json!({"revision":workflow.revision,"definition":workflow.definition,"workspace":workspace})) {
-                    return Err(conflict("SCRIPT_TRUST_REQUIRED","Approve the exact local script definition, revision and workspace for this run"));
-                }
-                if !local_absolute(Path::new(workspace)) {
-                    return Err(bad("Approve the canonical local workspace path"));
-                }
-            }
-            let workspace_id = Self::workspace_id_in(c, workspace)?;
-            let id = new_uuid();
-            if workflow.definition.has_scripts() {
-                let stored: String = c.query_row("SELECT path FROM workspaces WHERE id=?1",[workspace_id],|r| r.get(0))?;
-                if Path::new(&stored) != Path::new(workspace) { return Err(bad("Approve the canonical local workspace path")); }
-                Self::audit_in(c,"operator","workflow.script_trust",&id,
-                    &json!({"workflow":workflow_id,"revision":workflow.revision,"workspace_id":workspace_id}).to_string())?;
-            }
-            c.execute("INSERT INTO workflow_runs(id,workflow_id,definition_revision,definition,workspace_id,request_id,inputs,status,created_at,updated_at)
-                VALUES(?1,?2,?3,?4,?5,?6,?7,'pending',?8,?8)",
-                params![id,workflow.id,workflow.revision,serde_json::to_string(&workflow.definition)?,workspace_id,request_id,inputs.to_string(),now_ms])?;
-            let mut definitions = BTreeMap::new();
-            definition_steps(&workflow.definition.steps, &mut definitions);
-            // Slice 3.6: loop body rows start at iteration 1 under their
-            // loop; every other row is a top-level row.
-            let mut parents = BTreeMap::new();
-            super::workflows::loop_body_parents(&workflow.definition.steps, &mut parents);
-            for step in definitions.values() {
-                insert_step_in(c, &id, step, 1, 1, None, None, 1,
-                    parents.get(step.key.as_str()).map(String::as_str), None, now_ms)?;
-            }
-            advance_run_in(c, &run_in(c, &id)?, &self.root, now_ms, false, &|_| false)?;
-            Self::audit_in(c, "operator", "workflow.start", &id, &json!({"workflow_id":workflow_id,"request_id":request_id}).to_string())?;
-            run_in(c, &id)
+            start_workflow_run_in(
+                c,
+                &self.root,
+                workflow_id,
+                workspace,
+                inputs,
+                request_id,
+                now_ms,
+                trigger,
+                parent_run_id,
+                mission_id,
+                check,
+            )
         })?;
         self.notify();
         Ok(row)
@@ -3897,7 +4646,38 @@ impl Store {
                     continue;
                 }
             };
-            match self.start_workflow_run(&trigger.workflow_id, &trigger.workspace, &inputs, &request_id, now) {
+            // Slice 3.10: the child records its parent and its
+            // trigger (ontology p.17/24). A workflow.completion event
+            // starts a child on `workflow_completion`; any other
+            // event starts it on `event`. The child inherits the
+            // parent run's mission when it has one — the same mission
+            // in the child's own project — and records its own
+            // project through the trigger's workspace.
+            let trigger_kind = if event_key == "workflow.completed" {
+                "workflow_completion"
+            } else {
+                "event"
+            };
+            let parent_run_id = payload
+                .get("run_id")
+                .and_then(Value::as_str)
+                .filter(|id| self.workflow_run_row(id).is_ok())
+                .map(str::to_owned);
+            let mission_id = parent_run_id
+                .as_deref()
+                .and_then(|id| self.workflow_run_row(id).ok())
+                .and_then(|run| run.mission_id);
+            match self.start_workflow_run_with_trigger(
+                &trigger.workflow_id,
+                &trigger.workspace,
+                &inputs,
+                &request_id,
+                now,
+                trigger_kind,
+                parent_run_id.as_deref(),
+                mission_id,
+                |_, _| Ok(None),
+            ) {
                 Ok(child) => {
                     for (artifact_id, version) in grants {
                         if let Err(error) =
@@ -5330,6 +6110,14 @@ impl Store {
 
     fn workflow_run_json_in(c: &Connection, row: &WorkflowRunRow) -> Result<Value> {
         let mut value = row.to_json();
+        // Slice 3.10: the run's binding snapshot travels with it.
+        let mut st = c.prepare(
+            "SELECT run_id,role,agent_id,bound_at,bound_by,connection_id FROM run_role_bindings WHERE run_id=?1 ORDER BY role",
+        )?;
+        let bindings = st
+            .query_map([&row.id], role_binding_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        value["bindings"] = json!(bindings);
         let rows = steps_in(c, &row.id)?;
         let mut steps = vec![];
         for step in &rows {
@@ -9373,6 +10161,9 @@ mod tests {
         let children = s.workflow_runs(Some(&child_def.id), None, 10).unwrap();
         assert_eq!(children.len(), 1);
         let child_id = children[0]["id"].as_str().unwrap().to_owned();
+        // Slice 3.10: the child records its parent and its trigger.
+        assert_eq!(children[0]["trigger"], "workflow_completion");
+        assert_eq!(children[0]["parent_run_id"], parent.id);
         let grants = s.artifact_grants_for_run(&child_id).unwrap();
         assert_eq!(grants.len(), 1);
         assert_eq!(grants[0].artifact_version, 1);
@@ -9387,6 +10178,316 @@ mod tests {
         // Reprocessing the event starts no duplicate child.
         assert_eq!(s.process_pending_triggers(60).unwrap(), 0);
         assert_eq!(s.workflow_runs(Some(&child_def.id), None, 10).unwrap().len(), 1);
+    }
+
+    // Slice 3.10: a task step with an explicit role and an optional
+    // role requirement, and the system-channel mail rows.
+    fn task_with_role(key: &str, deps: &[&str], role: &str, requirement: Option<Value>) -> Value {
+        let mut step = json!({"key":key,"kind":"task","role":role,"title":key,
+            "brief":"Input {{inputs.topic}}","done_when":"Verified","depends_on":deps});
+        if let Some(requirement) = requirement {
+            step["role_requirement"] = requirement;
+        }
+        step
+    }
+
+    fn task_agent(s: &Store, run: &str, key: &str) -> Option<String> {
+        let task_id = step(s, run, key)["task_id"].as_i64()?;
+        s.db()
+            .query_row("SELECT agent_id FROM tasks WHERE id=?1", [task_id], |r| {
+                r.get::<_, Option<String>>(0)
+            })
+            .ok()
+            .flatten()
+    }
+
+    fn system_mail(s: &Store) -> Vec<(String, String)> {
+        s.db()
+            .prepare("SELECT subject,body FROM mail ORDER BY id")
+            .unwrap()
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn roles_bind_at_run_start_and_record_the_snapshot() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let def = create_def(&s, v2def(json!([task("spec", &[])])));
+        let run = start_def(&s, dir.path(), &def, json!({}), "req-bind-1");
+        let bindings = s.role_bindings(&run.id).unwrap();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].role, "writer");
+        assert_eq!(bindings[0].agent_id, "writer");
+        assert_eq!(bindings[0].bound_by, "system");
+        assert_eq!(bindings[0].connection_id, None);
+        // The run advanced: the spec task names the bound agent.
+        assert_eq!(task_agent(&s, &run.id, "spec").as_deref(), Some("writer"));
+        assert!(s.role_binding_history(&run.id).unwrap().is_empty());
+        // The snapshot travels with the run JSON.
+        let run_json = s.workflow_run(&run.id).unwrap();
+        assert_eq!(run_json["trigger"], "manual");
+        assert_eq!(run_json["parent_run_id"], Value::Null);
+        assert_eq!(run_json["bindings"][0]["agent_id"], "writer");
+    }
+
+    #[test]
+    fn role_requirement_resolves_by_tools_permissions_and_skills() {
+        // No agent is named "researcher": the requirement alone
+        // identifies the analyst (copilot tool, read-only).
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let def = create_def(
+            &s,
+            v2def(json!([task_with_role(
+                "spec",
+                &[],
+                "researcher",
+                Some(json!({"tools":["copilot"],"permissions":["read-only"]}))
+            )])),
+        );
+        let run = start_def(&s, dir.path(), &def, json!({}), "req-req-1");
+        assert_eq!(s.role_bindings(&run.id).unwrap()[0].agent_id, "analyst");
+        // A skill matches the coder through its attached engineering
+        // pack (add-on id "engineering").
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let def = create_def(
+            &s,
+            v2def(json!([task_with_role(
+                "spec",
+                &[],
+                "helper",
+                Some(json!({"skills":["engineering"]}))
+            )])),
+        );
+        let run = start_def(&s, dir.path(), &def, json!({}), "req-req-2");
+        assert_eq!(s.role_bindings(&run.id).unwrap()[0].agent_id, "coder");
+        // A named agent that fails its requirement does not fall
+        // back: the role is unbound.
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let def = create_def(
+            &s,
+            v2def(json!([task_with_role(
+                "spec",
+                &[],
+                "writer",
+                Some(json!({"tools":["agency"]}))
+            )])),
+        );
+        let run = start_def(&s, dir.path(), &def, json!({}), "req-req-3");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "blocked");
+        assert!(s.role_bindings(&run.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn unbound_role_blocks_the_run_and_notifies_the_operator() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let def = create_def(
+            &s,
+            v2def(json!([task_with_role("spec", &[], "nobody", None)])),
+        );
+        let run = start_def(&s, dir.path(), &def, json!({}), "req-unbound-1");
+        let run_json = s.workflow_run(&run.id).unwrap();
+        assert_eq!(run_json["status"], "blocked");
+        assert!(
+            run_json["error"].as_str().unwrap().contains("nobody"),
+            "{}",
+            run_json["error"]
+        );
+        // No step materialised while the run waits.
+        assert_eq!(step(&s, &run.id, "spec")["task_id"], Value::Null);
+        // The operator is told, through the existing system channel.
+        let mail = system_mail(&s);
+        assert_eq!(mail.len(), 1);
+        assert_eq!(mail[0].0, "Workflow run blocked: unbound role");
+        assert!(mail[0].1.contains("nobody"), "{}", mail[0].1);
+        assert!(mail[0].1.contains(&run.id), "{}", mail[0].1);
+    }
+
+    #[test]
+    fn rebind_appends_history_and_pending_tasks_use_the_new_binding() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let gate = json!({"key":"g","kind":"gate","prompt":"Review",
+            "depends_on":["spec"],"send_back_targets":["spec"]});
+        let def = create_def(
+            &s,
+            v2def(json!([
+                task_with_role("spec", &[], "writer", None),
+                gate,
+                task_with_role("ship", &["g"], "writer", None),
+            ])),
+        );
+        let run = start_def(&s, dir.path(), &def, json!({}), "req-rebind-1");
+        settle(&s, &run.id, "spec", "Draft");
+        // The gate holds the run before the ship step materialises.
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "gate");
+        assert_eq!(task_agent(&s, &run.id, "spec").as_deref(), Some("writer"));
+        let (binding, run) = s
+            .rebind_workflow_role(&run.id, "writer", "coder", "operator", Some("writer is on leave"), 40)
+            .unwrap();
+        assert_eq!(binding.agent_id, "coder");
+        assert_eq!(binding.bound_by, "operator");
+        let history = s.role_binding_history(&run.id).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].old_agent_id.as_deref(), Some("writer"));
+        assert_eq!(history[0].new_agent_id.as_deref(), Some("coder"));
+        assert_eq!(history[0].actor, "operator");
+        assert_eq!(history[0].reason.as_deref(), Some("writer is on leave"));
+        // The completed step keeps the binding it ran under; the
+        // pending step uses the new one.
+        approve(&s, &run.id, "g");
+        s.advance_workflow_runs(50).unwrap();
+        assert_eq!(task_agent(&s, &run.id, "spec").as_deref(), Some("writer"));
+        assert_eq!(task_agent(&s, &run.id, "ship").as_deref(), Some("coder"));
+    }
+
+    #[test]
+    fn rebind_of_a_blocked_run_resumes_it() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let def = create_def(
+            &s,
+            v2def(json!([task_with_role("spec", &[], "nobody", None)])),
+        );
+        let run = start_def(&s, dir.path(), &def, json!({}), "req-rebind-2");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "blocked");
+        let (_, run) = s
+            .rebind_workflow_role(&run.id, "nobody", "writer", "operator", None, 40)
+            .unwrap();
+        assert_eq!(run.status, "running");
+        assert_eq!(task_agent(&s, &run.id, "spec").as_deref(), Some("writer"));
+        // History records the first binding (no old agent).
+        let history = s.role_binding_history(&run.id).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].old_agent_id, None);
+        assert_eq!(history[0].new_agent_id.as_deref(), Some("writer"));
+        // A role the definition never declares cannot be rebound.
+        let error = s
+            .rebind_workflow_role(&run.id, "stranger", "writer", "operator", None, 50)
+            .unwrap_err();
+        assert_eq!(error.status, 400);
+        // A role cannot bind to the Assistant.
+        let assistant = s
+            .db()
+            .query_row(
+                "SELECT id FROM agents WHERE builtin='assistant'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap();
+        let error = s
+            .rebind_workflow_role(&run.id, "writer", &assistant, "operator", None, 50)
+            .unwrap_err();
+        assert_eq!(error.status, 400);
+    }
+
+    #[test]
+    fn not_same_agent_as_blocks_when_both_roles_would_bind_the_same_agent() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        // The two role strings differ ("Writer" vs "writer"), so the
+        // definition-time check passes and the binding-time check —
+        // both roles resolve to the same agent — is what catches it.
+        let mut reviewer =
+            task_with_role("reviewer", &["author"], "Writer", None);
+        reviewer["constraints"] = json!({"not_same_agent_as": "author"});
+        let def = create_def(
+            &s,
+            v2def(json!([task_with_role("author", &[], "writer", None), reviewer])),
+        );
+        let run = start_def(&s, dir.path(), &def, json!({}), "req-sod-1");
+        // The author binds the writer; the reviewer would too, so the
+        // run blocks instead of substituting an unqualified agent.
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "blocked");
+        assert_eq!(step(&s, &run.id, "reviewer")["status"], "blocked");
+        // With distinct roles the same shape runs: the reviewer is
+        // the coder, not the author.
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let mut reviewer =
+            task_with_role("reviewer", &["author"], "coder", None);
+        reviewer["constraints"] = json!({"not_same_agent_as": "author"});
+        let def = create_def(
+            &s,
+            v2def(json!([task_with_role("author", &[], "writer", None), reviewer])),
+        );
+        let run = start_def(&s, dir.path(), &def, json!({}), "req-sod-2");
+        settle(&s, &run.id, "author", "Draft");
+        assert_eq!(task_agent(&s, &run.id, "reviewer").as_deref(), Some("coder"));
+    }
+
+    #[test]
+    fn cross_project_child_records_parent_trigger_and_pinned_grant() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let parent_def = create_def(&s, v2def(json!([task("spec", &[])])));
+        let child_def = create_def(&s, v2def(json!([task("do", &[])])));
+        s.create_workflow_trigger(
+            &child_def.id,
+            "workflow.completed",
+            None,
+            other.path().to_str().unwrap(),
+            &json!({}),
+            &json!([{"step": "spec"}]),
+            "operator",
+        )
+        .unwrap();
+        let parent = start_def(&s, dir.path(), &parent_def, json!({}), "req-xproj-1");
+        // A second, ungranted artifact in the parent's workspace.
+        let ungranted = s
+            .save_artifact(
+                s.workspace_id(dir.path().to_str().unwrap()).unwrap(),
+                None,
+                None,
+                "private-notes",
+                "report",
+                "text/plain",
+                b"private",
+                "operator",
+            )
+            .unwrap();
+        settle(&s, &parent.id, "spec", "Spec text");
+        assert_eq!(s.process_pending_triggers(50).unwrap(), 1);
+        let children = s.workflow_runs(Some(&child_def.id), None, 10).unwrap();
+        assert_eq!(children.len(), 1);
+        let child_id = children[0]["id"].as_str().unwrap().to_owned();
+        // The child is its own project (the trigger's workspace) with
+        // the parent and trigger recorded.
+        assert_eq!(children[0]["trigger"], "workflow_completion");
+        assert_eq!(children[0]["parent_run_id"], parent.id);
+        assert_ne!(
+            children[0]["workspace_id"],
+            s.workflow_run(&parent.id).unwrap()["workspace_id"]
+        );
+        // The handoff grant is the only thing the child can read
+        // from the parent's project.
+        let grants = s.artifact_grants_for_run(&child_id).unwrap();
+        assert_eq!(grants.len(), 1);
+        assert_eq!(grants[0].artifact_version, 1);
+        assert!(s.get_artifact_for_run(&child_id, &grants[0].artifact_id).is_ok());
+        let error = s
+            .get_artifact_for_run(&child_id, &ungranted.id)
+            .unwrap_err();
+        assert_eq!(error.code, "ARTIFACT_NOT_GRANTED");
     }
 
     #[test]

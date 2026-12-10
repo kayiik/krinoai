@@ -208,9 +208,32 @@ CREATE TABLE IF NOT EXISTS workflow_runs(
   id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, definition_revision INTEGER NOT NULL,
   definition TEXT NOT NULL, workspace_id INTEGER NOT NULL, request_id TEXT,
   inputs TEXT NOT NULL DEFAULT '{}', status TEXT NOT NULL, error TEXT,
-  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, completed_at INTEGER);
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, completed_at INTEGER,
+  -- Slice 3.10: what started this run (ontology p.17/24) — manual |
+  -- schedule | event | workflow_completion — and, for a run another
+  -- run or event started, its parent run and the mission it belongs
+  -- to (a task id; NULL when the run is not part of a mission). No
+  -- run starts anonymously.
+  trigger TEXT NOT NULL DEFAULT 'manual', parent_run_id TEXT, mission_id INTEGER);
 CREATE UNIQUE INDEX IF NOT EXISTS workflow_runs_request ON workflow_runs(workflow_id,request_id)
   WHERE request_id IS NOT NULL;
+-- Slice 3.10: RoleBindings (ontology p.24). A run starts with a
+-- binding snapshot: one row per role, naming the agent that fills
+-- it, who bound it and when. `connection_id` is recorded nullable
+-- for the later Connection slice; no Connection objects exist yet.
+-- Bindings are not frozen silently and not changed silently: any
+-- mid-run change appends a history entry (old and new agent, actor,
+-- reason, timestamp). Completed tasks keep the binding they actually
+-- ran under; pending tasks use the new binding.
+CREATE TABLE IF NOT EXISTS run_role_bindings(
+  run_id TEXT NOT NULL, role TEXT NOT NULL, agent_id TEXT NOT NULL,
+  bound_at INTEGER NOT NULL, bound_by TEXT NOT NULL, connection_id TEXT,
+  PRIMARY KEY(run_id, role));
+CREATE TABLE IF NOT EXISTS run_role_binding_history(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, role TEXT NOT NULL,
+  old_agent_id TEXT, new_agent_id TEXT, actor TEXT NOT NULL, reason TEXT,
+  at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS run_role_binding_history_run ON run_role_binding_history(run_id, at);
 CREATE TABLE IF NOT EXISTS workflow_step_runs(
   id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, step_key TEXT NOT NULL, kind TEXT NOT NULL,
   generation INTEGER NOT NULL DEFAULT 1, attempt INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL,
@@ -925,6 +948,10 @@ impl Store {
             ("events", "correlation_key", "TEXT"),
             ("events", "triggers_processed", "INTEGER NOT NULL DEFAULT 0"),
             ("event_subscriptions", "source", "TEXT NOT NULL DEFAULT 'internal'"),
+            // Slice 3.10: run triggers and parents.
+            ("workflow_runs", "trigger", "TEXT NOT NULL DEFAULT 'manual'"),
+            ("workflow_runs", "parent_run_id", "TEXT"),
+            ("workflow_runs", "mission_id", "INTEGER"),
         ] {
             if !has_column(table, column)? {
                 conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind};"))?;
