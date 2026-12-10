@@ -1497,7 +1497,7 @@ impl Runner {
                 let _ = std::fs::remove_file(p);
             }
             let (code, err_text) = match outcome {
-                Ok(out) => (out.exit_code, String::new()),
+                Ok(out) => (out.exit_code, out.error.unwrap_or_default()),
                 Err(e) => (Some(1), e.message),
             };
             if let Err(e) = me.finish(&sid, run_id, code, &err_text) {
@@ -1660,7 +1660,7 @@ impl Runner {
                             }
                         }
                     }
-                    (out.exit_code, String::new())
+                    (out.exit_code, out.error.unwrap_or_default())
                 }
                 Err(e) => (Some(1), e.message),
             };
@@ -2063,6 +2063,12 @@ impl Runner {
         if !ok && !stopped && !steered && !stderr.trim().is_empty() {
             let _ = self.store.add_event(Some(id), Some(run_id), json!({"type": "RUN_ERROR",
                 "message": first_line(stderr.trim(), 300), "code": code}));
+            // The failure must be visible in the audit log with the
+            // provider's own text, not only in the session timeline:
+            // a dead provider stream used to leave the session
+            // displaying as `running` with nothing anywhere.
+            let _ = self.store.audit("krino", "run.failed", id,
+                &format!("run {run_id} failed: {}", first_line(stderr.trim(), 300)));
         }
         if let Some(sc) = s.schedule_id.as_ref().filter(|_| !steered) {
             self.store.schedule_result(sc, ok || stopped)?;

@@ -143,6 +143,8 @@ pub struct ServerTurnOutcome {
     pub diff_patch: Option<String>,
     pub exit_code: Option<i64>,
     pub aborted: bool,
+    /// Terminal provider/stream error that ended the turn, if any.
+    pub error: Option<String>,
 }
 
 fn agent_for(timeout: Option<Duration>) -> ureq::Agent {
@@ -440,6 +442,7 @@ pub fn run_server_turn(
     let mut text_started = false;
     let mut final_text = String::new();
     let mut run_error: Option<String> = None;
+    let mut saw_terminal = false;
     let mut event_name = String::new();
     let mut data_buf = String::new();
     let mut message_roles: std::collections::HashMap<String, String> = std::collections::HashMap::new();
@@ -544,9 +547,27 @@ pub fn run_server_turn(
                                     }
                                 }
                             }
-                            "session.status" if props["status"]["type"].as_str() == Some("idle") => break,
-                            "session.idle" => break,
+                            "session.status" if props["status"]["type"].as_str() == Some("idle") => {
+                                saw_terminal = true;
+                                break;
+                            }
+                            "session.status" if props["status"]["type"].as_str() == Some("error") => {
+                                saw_terminal = true;
+                                run_error = Some(
+                                    props["status"]["message"]
+                                        .as_str()
+                                        .or_else(|| props["message"].as_str())
+                                        .unwrap_or("OpenCode server reported a session error")
+                                        .to_owned(),
+                                );
+                                break;
+                            }
+                            "session.idle" => {
+                                saw_terminal = true;
+                                break;
+                            }
                             "session.error" => {
+                                saw_terminal = true;
                                 run_error = Some(
                                     props["error"]["data"]["message"]
                                         .as_str()
@@ -581,6 +602,13 @@ pub fn run_server_turn(
     }
 
     let was_aborted = aborted.load(Ordering::Acquire);
+    // A stream that just ends — no session.idle, no session.error —
+    // is a dead provider stream, not a finished turn. Reporting it
+    // as success left the session displaying as done/running with
+    // nothing to show for it; surface it as a failure instead.
+    if run_error.is_none() && !was_aborted && !saw_terminal {
+        run_error = Some("OpenCode server stream ended before the session went idle".into());
+    }
     if run_error.is_none() && !was_aborted {
         if let Some(fetched) = fetch_last_assistant_text(req.endpoint, &ext_id, req.directory) {
             if !text_started {
@@ -605,6 +633,7 @@ pub fn run_server_turn(
             diff_patch,
             exit_code: Some(1),
             aborted: was_aborted,
+            error: Some(err),
         });
     }
 
@@ -618,6 +647,7 @@ pub fn run_server_turn(
         diff_patch,
         exit_code: Some(0),
         aborted: was_aborted,
+        error: None,
     })
 }
 
@@ -709,6 +739,90 @@ mod tests {
         assert!(events.iter().any(|e| e["type"] == "TOOL_CALL_START"));
         assert!(events.iter().any(|e| e["type"] == "TEXT_MESSAGE_CONTENT" && e["delta"] == "Fixed bug cleanly."));
         assert!(events.iter().any(|e| e["type"] == "RUN_FINISHED"));
+    }
+
+    #[test]
+    fn opencode_server_session_error_and_eof_without_idle_fail_the_turn() {
+        // N4: a provider error delivered as session.error, and a
+        // stream that just ends with no idle/error, must both fail
+        // the turn with the provider's message — never report success
+        // (or leave the session running) on a dead stream.
+        for (sse, needle) in [
+            (
+                concat!(
+                    "data: {\"type\":\"session.error\",\"properties\":{\"sessionID\":\"ses_remote_42\",\"error\":{\"message\":\"AI_APICallError: Free usage limit reached\"}}}\n\n",
+                ),
+                "Free usage limit reached",
+            ),
+            (
+                concat!(
+                    "data: {\"type\":\"message.part.updated\",\"properties\":{\"sessionID\":\"ses_remote_42\",\"part\":{\"type\":\"text\",\"text\":\"half an answer\"}}}\n\n",
+                ),
+                "stream ended before the session went idle",
+            ),
+        ] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let sse_owned = sse.to_owned();
+            let handle = std::thread::spawn(move || {
+                for _ in 0..3 {
+                    let Ok((mut stream, _)) = listener.accept() else { break };
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut first = String::new();
+                    let _ = reader.read_line(&mut first);
+                    let mut content_len: usize = 0;
+                    loop {
+                        let mut hline = String::new();
+                        if reader.read_line(&mut hline).unwrap_or(0) == 0 || hline.trim().is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = hline.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if content_len > 0 {
+                        let mut discard = vec![0u8; content_len];
+                        let _ = reader.read_exact(&mut discard);
+                    }
+                    if first.starts_with("POST /session ") || first.starts_with("POST /session?") {
+                        let body = r#"{"id":"ses_remote_42"}"#;
+                        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    } else if first.starts_with("GET /event") {
+                        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse_owned}");
+                    } else if first.contains("/prompt_async") {
+                        let _ = write!(stream, "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+                    }
+                    let _ = stream.flush();
+                }
+            });
+            let server = ServerHarness::from_parts("opencode-server-v1", &format!("http://127.0.0.1:{port}"), None, None, Some("/remote/repo"));
+            let endpoint = OpenCodeEndpoint::from_server_harness(&server).unwrap();
+            let mut events = Vec::new();
+            let outcome = run_server_turn(
+                ServerTurnRequest {
+                    endpoint: &endpoint,
+                    krino_session: "s-srv",
+                    run_id: 9,
+                    title: "Fix bug",
+                    directory: Some("/remote/repo"),
+                    system: None,
+                    prompt: "Fix main.rs",
+                    model: None,
+                    existing_external_id: None,
+                },
+                |_| {},
+                |_| {},
+                |ev, _| events.extend(ev),
+            )
+            .unwrap();
+            let _ = handle.join();
+            assert_eq!(outcome.exit_code, Some(1), "sse was: {sse}");
+            assert!(outcome.error.as_deref().unwrap_or("").contains(needle), "error: {:?} (sse: {sse})", outcome.error);
+            assert!(events.iter().any(|e| e["type"] == "RUN_ERROR" && e["message"].as_str().unwrap_or("").contains(needle)), "events: {events:?}");
+            assert!(!events.iter().any(|e| e["type"] == "RUN_FINISHED"));
+        }
     }
 
     #[test]
