@@ -1057,6 +1057,10 @@ impl Store {
             Self::live_trust_grant_in(c, workflow_id, definition_revision, workspace_id)?
                 .ok_or_else(|| internal("Trust grant was not recorded"))
         })?;
+        // Trust-relaxation auto-send: a (re-)grant resumes runs
+        // blocked at a trust gate this grant now covers — the mirror
+        // of a rebind resuming a connection-blocked run.
+        self.resume_trust_gates(&row)?;
         self.notify();
         Ok(row)
     }

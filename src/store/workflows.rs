@@ -252,9 +252,12 @@ impl WorkflowStep {
 /// When a gate is required (ontology p.18). Slice 3.7 enforces
 /// `always` and `conditional` (a deterministic expression over typed
 /// artifact fields, evaluated by the runtime at gate entry) and records
-/// `rule` and `trust` as operator-set relaxation rules on the run —
-/// their evaluation is a follow-up, so until then a rule/trust gate
-/// behaves as `always` (it still requires a decision).
+/// `rule` as an operator-set relaxation rule on the run — its
+/// evaluation is a follow-up, so until then a rule gate behaves as
+/// `always` (it still requires a decision). A `trust` gate is evaluated
+/// at gate entry against the live trust grant (trust-relaxation
+/// auto-send slice): covered, it auto-approves; uncovered, it opens
+/// for a human decision like `always`.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum GateWhen {
@@ -361,8 +364,11 @@ impl GateEvaluator {
 /// field then still supplies them. `condition` is the deterministic
 /// expression a `conditional` gate (or a `runtime` evaluator) is
 /// evaluated against. `rule` is the operator-set relaxation rule a
-/// `rule` / `trust` gate records on the run; it is not evaluated until
-/// a follow-up slice.
+/// `rule` gate records on the run; it is not evaluated until a
+/// follow-up slice. A `trust` gate's rule is the auto-send declaration
+/// (`{"kind":"auto_send","action_kinds":[...]}`), evaluated at gate
+/// entry against the live trust grant (see `try_trust_auto_send_in`
+/// in workflow_runs.rs).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct GatePolicy {
@@ -1287,6 +1293,41 @@ fn check_gate_policy(policy: &GatePolicy, producing_role: Option<&str>) -> Resul
                 return Err(bad(
                     "gate_policy.condition does not apply to a rule/trust gate; the rule carries the relaxation",
                 ));
+            }
+            // Trust-relaxation auto-send slice: a trust gate's rule is
+            // the auto-send declaration — the action kinds the gate
+            // may auto-approve, each of which the covering trust
+            // grant must name explicitly. A trust gate with any other
+            // rule kind, or without action kinds, is a definition
+            // error: it must never fall through to an open human gate
+            // pretending to be a trust gate, nor auto-send on a rule
+            // the grant model does not understand.
+            if policy.when == GateWhen::Trust {
+                let rule = policy.rule.as_ref().expect("a trust gate has a rule object");
+                if rule.get("kind").and_then(Value::as_str) != Some("auto_send") {
+                    return Err(bad(
+                        "gate_policy.when is \"trust\" but gate_policy.rule.kind is not \"auto_send\"; a trust gate auto-sends only under a trust grant",
+                    ));
+                }
+                let kinds = match rule.get("action_kinds").and_then(Value::as_array) {
+                    Some(kinds) if !kinds.is_empty() => kinds,
+                    _ => {
+                        return Err(bad(
+                            "gate_policy.when is \"trust\" but no gate_policy.rule.action_kinds list is given; a trust gate must name the action kinds it may auto-send",
+                        ));
+                    }
+                };
+                for item in kinds {
+                    let kind = item.as_str().ok_or_else(|| {
+                        bad("gate_policy.rule.action_kinds entries must be action kind strings")
+                    })?;
+                    if !AUTO_SEND_ACTION_KINDS.contains(&kind) {
+                        return Err(bad(format!(
+                            "Unknown auto-send action kind \"{kind}\"; known kinds are {}",
+                            AUTO_SEND_ACTION_KINDS.join(", ")
+                        )));
+                    }
+                }
             }
         }
     }
@@ -3605,12 +3646,35 @@ mod tests {
                 {"key":"g","kind":"gate","prompt":"Review","depends_on":["spec"],
                  "gate_policy":{"evaluator":"operator","when":when,"route_back_to":["spec"]}}]));
             assert_bad(&s, def);
-            let def = v2(json!([task("spec", &[]),
-                {"key":"g","kind":"gate","prompt":"Review","depends_on":["spec"],
-                 "gate_policy":{"evaluator":"operator","when":when,"route_back_to":["spec"],
-                    "rule":{"kind":"relax_after_approvals","n":3}}}]));
-            validate_workflow_def(&s.db(), &def).unwrap();
         }
+        // A rule gate keeps the relax_after_approvals rule (still
+        // recorded, still unevaluated); a trust gate needs the
+        // auto-send declaration instead.
+        let def = v2(json!([task("spec", &[]),
+            {"key":"g","kind":"gate","prompt":"Review","depends_on":["spec"],
+             "gate_policy":{"evaluator":"operator","when":"rule","route_back_to":["spec"],
+                "rule":{"kind":"relax_after_approvals","n":3}}}]));
+        validate_workflow_def(&s.db(), &def).unwrap();
+        let def = v2(json!([task("spec", &[]),
+            {"key":"g","kind":"gate","prompt":"Review","depends_on":["spec"],
+             "gate_policy":{"evaluator":"operator","when":"trust","route_back_to":["spec"],
+                "rule":{"kind":"relax_after_approvals","n":3}}}]));
+        assert_bad(&s, def);
+        let def = v2(json!([task("spec", &[]),
+            {"key":"g","kind":"gate","prompt":"Review","depends_on":["spec"],
+             "gate_policy":{"evaluator":"operator","when":"trust","route_back_to":["spec"],
+                "rule":{"kind":"auto_send"}}}]));
+        assert_bad(&s, def);
+        let def = v2(json!([task("spec", &[]),
+            {"key":"g","kind":"gate","prompt":"Review","depends_on":["spec"],
+             "gate_policy":{"evaluator":"operator","when":"trust","route_back_to":["spec"],
+                "rule":{"kind":"auto_send","action_kinds":["external_publish","nope"]}}}]));
+        assert_bad(&s, def);
+        let def = v2(json!([task("spec", &[]),
+            {"key":"g","kind":"gate","prompt":"Review","depends_on":["spec"],
+             "gate_policy":{"evaluator":"operator","when":"trust","route_back_to":["spec"],
+                "rule":{"kind":"auto_send","action_kinds":["external_publish"]}}}]));
+        validate_workflow_def(&s.db(), &def).unwrap();
     }
 
     #[test]

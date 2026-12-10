@@ -5324,6 +5324,12 @@ pub enum GateActor {
     Runtime,
     /// A named reviewer agent (`agent:<id or name>`).
     Reviewer(String),
+    /// Trust-relaxation auto-send: the live trust grant deciding a
+    /// trust gate (`trust_grant:<grant id>`). It may only decide
+    /// gates whose policy is `when: "trust"`, and only when the
+    /// grant is live and covers the gate's declared action kinds —
+    /// checked inside the decision transaction.
+    TrustGrant(String),
 }
 
 impl GateActor {
@@ -5333,6 +5339,7 @@ impl GateActor {
             GateActor::Assistant => "assistant".to_string(),
             GateActor::Runtime => "runtime".to_string(),
             GateActor::Reviewer(name) => format!("agent:{name}"),
+            GateActor::TrustGrant(id) => format!("trust_grant:{id}"),
         }
     }
 }
@@ -5620,8 +5627,11 @@ fn pin_gate_artifact_in(
     /// Decide a gate as the operator (the historical entry point).
 /// Slice 3.7: open a gate on a step row — mint a fresh decision_id
 /// and mark the row `gate`, with its artifact version pinned. A
-/// rule/trust gate is recorded on the run here: until a follow-up
-/// evaluates the rule, the gate still requires a decision.
+/// rule gate is recorded on the run here: until a follow-up
+/// evaluates the rule, the gate still requires a decision. A trust
+/// gate that reaches here was already found uncovered by
+/// `try_trust_auto_send_in`, so it opens for a human decision too —
+/// the recording below is the audit trail of that block.
 fn open_gate_in(
     c: &Connection,
     run: &WorkflowRunRow,
@@ -5648,6 +5658,128 @@ fn open_gate_in(
     Ok(())
 }
 
+/// Trust-relaxation auto-send: the action kinds a trust gate's rule
+/// declares. Definition validation guarantees a nonempty list;
+/// anything else yields an empty list, which never auto-sends.
+fn trust_gate_action_kinds(policy: &GatePolicy) -> Vec<String> {
+    policy
+        .rule
+        .as_ref()
+        .and_then(|rule| rule.get("action_kinds"))
+        .and_then(Value::as_array)
+        .map(|kinds| {
+            kinds
+                .iter()
+                .filter_map(|kind| kind.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Trust-relaxation auto-send slice: try to satisfy a `when:
+/// "trust"` gate from a live trust grant instead of a human decision.
+/// Returns `Some(summary)` when a live grant covers the gate — the
+/// grant is for this exact (workflow, revision, workspace), is not
+/// revoked or expired, and names every action kind the gate's rule
+/// declares — and `None` when it does not, in which case the caller
+/// opens the gate for a human decision: the run blocks, it never
+/// proceeds silently and never fails. A revoked / expired /
+/// revision-mismatched grant blocks the same way, and because the
+/// check runs at every gate entry, a rebind / re-grant resumes the
+/// run at the next gate. The approval is recorded on the gate like a
+/// human approval, with the actor naming the grant id, and audited
+/// with the grant's revision pin — so a later review can see exactly
+/// what was auto-sent, under which grant, by which run. The gate
+/// itself still goes through the same machinery: the artifact version
+/// is pinned first, the approval is immutable, and a later send-back
+/// re-enters the gate and re-checks the grant.
+fn try_trust_auto_send_in(
+    c: &Connection,
+    run: &WorkflowRunRow,
+    row: &WorkflowStepRunRow,
+    policy: &GatePolicy,
+    artifact: Option<&(String, String)>,
+    now: i64,
+) -> Result<Option<String>> {
+    let declared = trust_gate_action_kinds(policy);
+    // Definition validation guarantees a nonempty declared list; a
+    // malformed rule here (a definition that predates validation)
+    // blocks for a human instead of auto-sending on a guess.
+    if declared.is_empty() {
+        return Ok(None);
+    }
+    let Some(grant) = Store::live_trust_grant_in(
+        c,
+        &run.workflow_id,
+        run.definition_revision,
+        run.workspace_id,
+    )?
+    else {
+        let reason =
+            if Store::live_trust_grant_any_revision_in(c, &run.workflow_id, run.workspace_id)?
+                .is_some()
+            {
+                "revision_mismatch"
+            } else {
+                "no_live_trust_grant"
+            };
+        Store::audit_in(
+            c,
+            "system",
+            "workflow.gate.auto_send_blocked",
+            &run.id,
+            &json!({"step_key":row.step_key,"reason":reason,"action_kinds":declared,"revision":run.definition_revision}).to_string(),
+        )?;
+        return Ok(None);
+    };
+    let missing: Vec<&String> = declared
+        .iter()
+        .filter(|kind| !grant.auto_send_kinds.contains(kind))
+        .collect();
+    if !missing.is_empty() {
+        Store::audit_in(
+            c,
+            "system",
+            "workflow.gate.auto_send_blocked",
+            &run.id,
+            &json!({"step_key":row.step_key,"reason":"action_kinds_not_covered","grant_id":grant.id,"grant_revision":grant.definition_revision,"declared":declared,"missing":missing,"granted":grant.auto_send_kinds}).to_string(),
+        )?;
+        return Ok(None);
+    }
+    let summary = format!(
+        "Approved by trust grant {} at gate {}; auto-send kinds {} covered for revision {}",
+        grant.id,
+        row.step_key,
+        declared.join(", "),
+        grant.definition_revision
+    );
+    record_gate_approval_in(
+        c,
+        &run.id,
+        &row.step_key,
+        artifact.map(|(id, _)| id.as_str()),
+        artifact.map(|(_, version)| version.as_str()),
+        &format!("trust_grant:{}", grant.id),
+        &json!(policy.evaluator),
+        "approve",
+        Some(&summary),
+        None,
+        now,
+    )?;
+    Store::audit_in(
+        c,
+        "system",
+        "workflow.gate.auto_send",
+        &run.id,
+        &json!({"step_key":row.step_key,"grant_id":grant.id,"grant_revision":grant.definition_revision,
+            "granted_by":grant.granted_by,"action_kinds":declared,
+            "artifact_id":artifact.map(|(id, _)| id.as_str()),
+            "artifact_version":artifact.map(|(_, version)| version.as_str())})
+        .to_string(),
+    )?;
+    Ok(Some(summary))
+}
+
 /// Slice 3.7: what entering a gate resolves to. The caller settles
 /// the step for `Skipped` / `Approved` (a standalone gate settles with
 /// the summary; a task gate settles with its task's result), blocks the
@@ -5672,6 +5804,13 @@ enum GateEntry {
 ///   the condition — it approves when the condition holds, and
 ///   requests changes to the first `route_back_to` target when it does
 ///   not. With nowhere to route back to, the step fails.
+/// - `when: trust`: the live trust grant is checked (trust-relaxation
+///   auto-send slice) — a grant for this exact (workflow, revision,
+///   workspace) naming every action kind the gate's rule declares
+///   auto-approves the gate, with the grant recorded on the approval
+///   and in the audit trail. Without a covering grant the gate opens
+///   for a human decision below, so the run blocks instead of
+///   auto-sending.
 /// - Otherwise the gate opens for a decision, with its artifact
 ///   version pinned. An unresolvable artifact blocks the run instead
 ///   of deciding on an unknown version.
@@ -5814,6 +5953,15 @@ fn enter_gate_in(
             )))
         }
     };
+    // Trust-relaxation auto-send: a trust gate is satisfied by a
+    // covering live grant instead of a human decision. Without one
+    // the gate opens below and the run waits for the operator — the
+    // same block a missing grant produces anywhere else.
+    if policy.when == GateWhen::Trust {
+        if let Some(summary) = try_trust_auto_send_in(c, run, row, policy, pinned.as_ref(), now)? {
+            return Ok(GateEntry::Approved(summary));
+        }
+    }
     open_gate_in(c, run, row, policy, pinned.as_ref(), now)?;
     Ok(GateEntry::Opened)
 }
@@ -5895,6 +6043,17 @@ impl Store {
                     403,
                     "GATE_ACTOR_FORBIDDEN",
                     "The runtime may only decide gates whose policy names it as evaluator",
+                ));
+            }
+            // Trust-relaxation auto-send: a trust grant may only
+            // decide trust gates. Whether this grant covers the
+            // gate's declared kinds is checked by the caller's
+            // `check` closure, inside this same transaction.
+            if matches!(&actor, GateActor::TrustGrant(_)) && policy.when != GateWhen::Trust {
+                return Err(Error::new(
+                    403,
+                    "GATE_ACTOR_FORBIDDEN",
+                    "A trust grant may only decide trust gates",
                 ));
             }
             let send_back_targets: &[String] =
@@ -5992,6 +6151,7 @@ impl Store {
                 GateActor::Operator => (Store::settings_in(c)?.operator_display(), "operator".to_string()),
                 GateActor::Runtime => ("runtime".to_string(), "runtime".to_string()),
                 GateActor::Reviewer(name) => (format!("agent:{name}"), format!("agent:{name}")),
+                GateActor::TrustGrant(id) => (format!("trust_grant:{id}"), format!("trust_grant:{id}")),
                 GateActor::Assistant => unreachable!("the Assistant is rejected above"),
             };
             let evaluator_json = json!(policy.evaluator);
@@ -6090,6 +6250,19 @@ impl Store {
                 &json!({"step_key":step_key,"decision_id":decision_id,"action":action_name,"note":note,
                     "route":approved_route,"actor":actor_name,
                     "override_attempt_limit":matches!(action, GateAction::SendBack { override_attempt_limit: true, .. })}).to_string())?;
+            // Trust-relaxation auto-send: a grant decision is audited
+            // under the auto-send marker too, with the grant's
+            // revision pin — the same marker the gate-entry path
+            // writes, so a later review sees every auto-send in one
+            // place whichever path approved it.
+            if let GateActor::TrustGrant(grant_id) = &actor {
+                if action_name == "approve" {
+                    Self::audit_in(c, "system", "workflow.gate.auto_send", run_id,
+                        &json!({"step_key":step_key,"grant_id":grant_id,"grant_revision":run.definition_revision,
+                            "action_kinds":trust_gate_action_kinds(&policy),
+                            "artifact_id":gate.artifact_id,"artifact_version":gate.artifact_version}).to_string())?;
+                }
+            }
             // Slice 3.9: a resolved gate emits on the bus, so a wait
             // or trigger on gate resolution can wake.
             let _ = Self::emit_event_in(
@@ -6110,6 +6283,115 @@ impl Store {
             "GATE_ARTIFACT_CHANGED",
             "The artifact this gate decides on changed since the gate opened; the gate re-pinned to the new version — refresh and review it",
         ))
+    }
+
+    /// Trust-relaxation auto-send: approve one open trust gate as the
+    /// covering grant. The coverage check runs inside the decision
+    /// transaction: the named grant must be live for this exact
+    /// (workflow, revision, workspace) and name every action kind
+    /// the gate's rule declares. Anything else is a 409 and the gate
+    /// stays open for a human. Only `Approve` is ever granted — a
+    /// trust grant never sends a gate back or stops a run.
+    pub fn decide_workflow_gate_by_trust_grant(
+        &self,
+        run_id: &str,
+        step_key: &str,
+        decision_id: &str,
+        grant_id: &str,
+        now_ms: i64,
+    ) -> Result<WorkflowRunRow> {
+        let grant_id = grant_id.to_owned();
+        let step_key_owned = step_key.to_owned();
+        self.decide_workflow_gate_checked(
+            run_id,
+            step_key,
+            decision_id,
+            GateAction::Approve { route: None, note: None },
+            GateActor::TrustGrant(grant_id.clone()),
+            now_ms,
+            |c, run| {
+                let mut definitions = BTreeMap::new();
+                definition_steps(&run.definition.steps, &mut definitions);
+                let step = definitions
+                    .get(step_key_owned.as_str())
+                    .ok_or_else(|| not_found("Workflow step not found"))?;
+                let policy = step
+                    .kind
+                    .effective_gate_policy()
+                    .ok_or_else(|| bad("The step is not a gate"))?;
+                if policy.when != GateWhen::Trust {
+                    return Err(Error::new(
+                        403,
+                        "GATE_ACTOR_FORBIDDEN",
+                        "A trust grant may only decide trust gates",
+                    ));
+                }
+                let declared = trust_gate_action_kinds(&policy);
+                let grant = Store::live_trust_grant_in(
+                    c,
+                    &run.workflow_id,
+                    run.definition_revision,
+                    run.workspace_id,
+                )?
+                .filter(|grant| grant.id == grant_id)
+                .ok_or_else(|| {
+                    conflict(
+                        "TRUST_GRANT_NOT_LIVE",
+                        "No live trust grant covers this workflow revision",
+                    )
+                })?;
+                if declared.iter().any(|kind| !grant.auto_send_kinds.contains(kind)) {
+                    return Err(conflict(
+                        "TRUST_GRANT_KINDS_NOT_COVERED",
+                        "The live trust grant does not name every action kind this gate declares",
+                    ));
+                }
+                Ok(())
+            },
+        )
+    }
+
+    /// Trust-relaxation auto-send: after a (re-)grant, resume every
+    /// run blocked at a trust gate this grant now covers. Each open
+    /// trust gate on a run of this exact (workflow, revision,
+    /// workspace) is approved as the grant, through the same decision
+    /// machinery a human approval uses — the gate's pinned artifact
+    /// is re-checked, the approval is recorded, and the run advances.
+    /// A gate the grant does not cover, or whose decision changed
+    /// concurrently, stays open; it is skipped, not fatal.
+    pub(crate) fn resume_trust_gates(&self, grant: &TrustGrantRow) -> Result<()> {
+        let db = self.db();
+        let mut st = db.prepare(
+            "SELECT r.id, s.step_key, s.decision_id FROM workflow_runs r
+             JOIN workflow_step_runs s ON s.run_id = r.id
+             WHERE r.workflow_id=?1 AND r.definition_revision=?2 AND r.workspace_id=?3
+               AND r.status IN ('running','gate','blocked')
+               AND s.status='gate' AND s.decision_id IS NOT NULL",
+        )?;
+        let open: Vec<(String, String, String)> = st
+            .query_map(
+                params![grant.workflow_id, grant.definition_revision, grant.workspace_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(st);
+        drop(db);
+        for (run_id, step_key, decision_id) in open {
+            let _ = self.decide_workflow_gate_by_trust_grant(
+                &run_id,
+                &step_key,
+                &decision_id,
+                &grant.id,
+                now_ms(),
+            );
+        }
+        Ok(())
     }
 
     /// Shared cancel path (gate Stop and the operator cancel endpoint):
@@ -11716,6 +11998,254 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM workflow_runs", [], |r| r.get::<_, i64>(0))
             .unwrap();
         assert_eq!(runs_dup, runs_now);
+    }
+
+    // Trust-relaxation auto-send slice: test helpers.
+    fn trust_gate_def(kinds: &[&str]) -> Value {
+        v2def(json!([
+            task("spec", &[]),
+            {"key":"publish","kind":"gate","prompt":"Publish","depends_on":["spec"],
+             "artifact_input":"steps.spec",
+             "gate_policy":{"evaluator":"operator","when":"trust","route_back_to":["spec"],
+                "rule":{"kind":"auto_send","action_kinds":kinds}}},
+            task("ship", &["publish"])
+        ]))
+    }
+
+    fn trust_gate_two_gate_def() -> Value {
+        v2def(json!([
+            task("spec", &[]),
+            {"key":"publish","kind":"gate","prompt":"Publish","depends_on":["spec"],
+             "gate_policy":{"evaluator":"operator","when":"trust","route_back_to":["spec"],
+                "rule":{"kind":"auto_send","action_kinds":["message"]}}},
+            task("mid", &["publish"]),
+            {"key":"announce","kind":"gate","prompt":"Announce","depends_on":["mid"],
+             "gate_policy":{"evaluator":"operator","when":"trust","route_back_to":["mid"],
+                "rule":{"kind":"auto_send","action_kinds":["message"]}}},
+            task("ship", &["announce"])
+        ]))
+    }
+
+    fn audit_count(s: &Store, action: &str, subject: &str) -> i64 {
+        s.db()
+            .query_row(
+                "SELECT COUNT(*) FROM audit WHERE action=?1 AND subject=?2",
+                params![action, subject],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    fn audit_detail(s: &Store, action: &str, subject: &str) -> Value {
+        let detail: String = s
+            .db()
+            .query_row(
+                "SELECT detail FROM audit WHERE action=?1 AND subject=?2 ORDER BY id DESC LIMIT 1",
+                params![action, subject],
+                |r| r.get(0),
+            )
+            .unwrap();
+        serde_json::from_str(&detail).unwrap()
+    }
+
+    #[test]
+    fn trust_gate_auto_send_covered_by_grant() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant")).unwrap();
+        let ws = gh_workspace(&s, &dir);
+        let def = create_def(&s, trust_gate_def(&["external_publish"]));
+        let grant = s
+            .create_trust_grant(
+                &def.id, def.revision, ws, &[], false,
+                &["external_publish".to_string()], None, "operator",
+            )
+            .unwrap();
+        let run = start_def(&s, dir.path(), &def, json!({}), "req-1");
+        settle(&s, &run.id, "spec", "Ready");
+        // The gate auto-approved under the grant: no human decision,
+        // no gate card, and the run continued to the next step.
+        assert_eq!(step(&s, &run.id, "publish")["status"], "done");
+        assert_eq!(step(&s, &run.id, "ship")["status"], "running");
+        assert!(s.workflow_gate_cards().unwrap().is_empty());
+        let approvals = s.gate_approvals(&run.id).unwrap();
+        assert_eq!(approvals.len(), 1);
+        assert_eq!(approvals[0].decision, "approve");
+        assert_eq!(approvals[0].actor, format!("trust_grant:{}", grant.id));
+        // The approval pins the exact artifact version the gate saw.
+        assert!(approvals[0].artifact_id.as_deref().unwrap().starts_with("art_"));
+        assert_eq!(approvals[0].artifact_version.as_deref(), Some("1"));
+        // The audit trail names the grant and its revision pin.
+        assert_eq!(audit_count(&s, "workflow.gate.auto_send", &run.id), 1);
+        let detail = audit_detail(&s, "workflow.gate.auto_send", &run.id);
+        assert_eq!(detail["grant_id"], grant.id);
+        assert_eq!(detail["grant_revision"], def.revision);
+        assert_eq!(detail["action_kinds"], json!(["external_publish"]));
+    }
+
+    #[test]
+    fn trust_gate_without_grant_blocks_for_human() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant")).unwrap();
+        let def = create_def(&s, trust_gate_def(&["external_publish"]));
+        let run = start_def(&s, dir.path(), &def, json!({}), "req-1");
+        settle(&s, &run.id, "spec", "Ready");
+        // No grant: the gate opens for a human decision — the run
+        // blocks, it neither proceeds nor fails.
+        assert_eq!(step(&s, &run.id, "publish")["status"], "gate");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "gate");
+        assert_eq!(s.gate_approvals(&run.id).unwrap().len(), 0);
+        assert_eq!(audit_count(&s, "workflow.gate.auto_send", &run.id), 0);
+        let detail = audit_detail(&s, "workflow.gate.auto_send_blocked", &run.id);
+        assert_eq!(detail["reason"], "no_live_trust_grant");
+        // The operator can still approve it by hand.
+        approve(&s, &run.id, "publish");
+        assert_eq!(step(&s, &run.id, "publish")["status"], "done");
+        assert_eq!(step(&s, &run.id, "ship")["status"], "running");
+    }
+
+    #[test]
+    fn trust_gate_revoked_grant_blocks() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant")).unwrap();
+        let ws = gh_workspace(&s, &dir);
+        let def = create_def(&s, trust_gate_def(&["message"]));
+        s.create_trust_grant(
+            &def.id, def.revision, ws, &[], false,
+            &["message".to_string()], None, "operator",
+        )
+        .unwrap();
+        s.revoke_trust_grant(&def.id, def.revision, ws, "operator").unwrap();
+        let run = start_def(&s, dir.path(), &def, json!({}), "req-1");
+        settle(&s, &run.id, "spec", "Ready");
+        assert_eq!(step(&s, &run.id, "publish")["status"], "gate");
+        assert_eq!(audit_count(&s, "workflow.gate.auto_send", &run.id), 0);
+        assert_eq!(
+            audit_detail(&s, "workflow.gate.auto_send_blocked", &run.id)["reason"],
+            "no_live_trust_grant"
+        );
+    }
+
+    #[test]
+    fn trust_gate_expired_grant_blocks() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant")).unwrap();
+        let ws = gh_workspace(&s, &dir);
+        let def = create_def(&s, trust_gate_def(&["message"]));
+        let grant = s
+            .create_trust_grant(
+                &def.id, def.revision, ws, &[], false,
+                &["message".to_string()], Some(now_ms() + 3_600_000), "operator",
+            )
+            .unwrap();
+        // The grant was live, then its expiry passed.
+        s.db()
+            .execute(
+                "UPDATE workflow_trust_grants SET expires_at=?1 WHERE id=?2",
+                params![now_ms() - 1, grant.id],
+            )
+            .unwrap();
+        let run = start_def(&s, dir.path(), &def, json!({}), "req-1");
+        settle(&s, &run.id, "spec", "Ready");
+        assert_eq!(step(&s, &run.id, "publish")["status"], "gate");
+        assert_eq!(audit_count(&s, "workflow.gate.auto_send", &run.id), 0);
+    }
+
+    #[test]
+    fn trust_gate_revision_mismatch_blocks() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant")).unwrap();
+        let ws = gh_workspace(&s, &dir);
+        let def = create_def(&s, trust_gate_def(&["message"]));
+        s.create_trust_grant(
+            &def.id, def.revision, ws, &[], false,
+            &["message".to_string()], None, "operator",
+        )
+        .unwrap();
+        // Editing the workflow voids the grant for the new revision.
+        let mut definition = serde_json::to_value(&s.workflow(&def.id).unwrap().definition).unwrap();
+        definition["steps"][0]["brief"] = json!("Do it, revised");
+        let bumped = s
+            .patch_workflow(&def.id, def.revision, &json!({"definition": definition}), 20)
+            .unwrap();
+        assert_eq!(bumped.revision, def.revision + 1);
+        let run = start_def(&s, dir.path(), &bumped, json!({}), "req-1");
+        settle(&s, &run.id, "spec", "Ready");
+        assert_eq!(step(&s, &run.id, "publish")["status"], "gate");
+        assert_eq!(audit_count(&s, "workflow.gate.auto_send", &run.id), 0);
+        assert_eq!(
+            audit_detail(&s, "workflow.gate.auto_send_blocked", &run.id)["reason"],
+            "revision_mismatch"
+        );
+    }
+
+    #[test]
+    fn trust_gate_irreversible_kind_must_be_named() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant")).unwrap();
+        let ws = gh_workspace(&s, &dir);
+        // The gate declares an irreversible external publish; the
+        // grant names only `message`. The gate must block — an
+        // irreversible kind is covered only when named explicitly.
+        let def = create_def(&s, trust_gate_def(&["external_publish"]));
+        s.create_trust_grant(
+            &def.id, def.revision, ws, &[], false,
+            &["message".to_string()], None, "operator",
+        )
+        .unwrap();
+        let run = start_def(&s, dir.path(), &def, json!({}), "req-1");
+        settle(&s, &run.id, "spec", "Ready");
+        assert_eq!(step(&s, &run.id, "publish")["status"], "gate");
+        assert_eq!(audit_count(&s, "workflow.gate.auto_send", &run.id), 0);
+        let detail = audit_detail(&s, "workflow.gate.auto_send_blocked", &run.id);
+        assert_eq!(detail["reason"], "action_kinds_not_covered");
+        assert_eq!(detail["missing"], json!(["external_publish"]));
+        // A grant with no auto-send kinds at all blocks the same way.
+        let def2 = create_def(&s, trust_gate_def(&["message"]));
+        s.create_trust_grant(&def2.id, def2.revision, ws, &[], false, &[], None, "operator")
+            .unwrap();
+        let run2 = start_def(&s, dir.path(), &def2, json!({}), "req-2");
+        settle(&s, &run2.id, "spec", "Ready");
+        assert_eq!(step(&s, &run2.id, "publish")["status"], "gate");
+    }
+
+    #[test]
+    fn trust_gate_mid_run_revocation_blocks_next_gate_and_regrant_resumes() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant")).unwrap();
+        let ws = gh_workspace(&s, &dir);
+        let def = create_def(&s, trust_gate_two_gate_def());
+        s.create_trust_grant(
+            &def.id, def.revision, ws, &[], false,
+            &["message".to_string()], None, "operator",
+        )
+        .unwrap();
+        let run = start_def(&s, dir.path(), &def, json!({}), "req-1");
+        settle(&s, &run.id, "spec", "Ready");
+        // The first gate auto-sent under the live grant.
+        assert_eq!(step(&s, &run.id, "publish")["status"], "done");
+        assert_eq!(audit_count(&s, "workflow.gate.auto_send", &run.id), 1);
+        // The grant is revoked mid-run: the next gate blocks for a
+        // human instead of auto-sending or failing.
+        s.revoke_trust_grant(&def.id, def.revision, ws, "operator").unwrap();
+        settle(&s, &run.id, "mid", "Done");
+        assert_eq!(step(&s, &run.id, "announce")["status"], "gate");
+        assert_eq!(audit_count(&s, "workflow.gate.auto_send", &run.id), 1);
+        // A re-grant resumes it: the already-open gate is approved
+        // as the new grant, through the same decision machinery, and
+        // the run continues without a human click.
+        let grant = s
+            .create_trust_grant(
+                &def.id, def.revision, ws, &[], false,
+                &["message".to_string()], None, "operator",
+            )
+            .unwrap();
+        assert_eq!(step(&s, &run.id, "announce")["status"], "done");
+        assert_eq!(step(&s, &run.id, "ship")["status"], "running");
+        assert_eq!(audit_count(&s, "workflow.gate.auto_send", &run.id), 2);
+        let approvals = s.gate_approvals(&run.id).unwrap();
+        assert_eq!(approvals.len(), 2);
+        assert!(approvals.iter().all(|a| a.decision == "approve"));
+        assert_eq!(approvals[1].actor, format!("trust_grant:{}", grant.id));
     }
 
     #[test]
