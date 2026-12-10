@@ -205,6 +205,19 @@ CREATE TABLE IF NOT EXISTS task_attempts(
   ended_at INTEGER, result TEXT, error TEXT, status TEXT NOT NULL,
   UNIQUE(task_id,attempt_no));
 CREATE INDEX IF NOT EXISTS task_attempts_task ON task_attempts(task_id, attempt_no);
+-- Slice 3.5: compensation records. A step that completed before its
+-- run failed declares how to undo its effects (compensation.action in
+-- the definition); the record is the declaration itself, not an
+-- execution — no compensating call runs in this slice. status is
+-- pending | ran | succeeded | impossible: `ran` means the declared
+-- compensation was recorded, `impossible` means the step declared
+-- none, `succeeded` is reserved for a later slice that executes a
+-- compensation and confirms it.
+CREATE TABLE IF NOT EXISTS compensations(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, step_key TEXT NOT NULL,
+  action TEXT NOT NULL, status TEXT NOT NULL, recorded_at INTEGER NOT NULL,
+  UNIQUE(run_id, step_key));
+CREATE INDEX IF NOT EXISTS compensations_run ON compensations(run_id, step_key);
 CREATE TABLE IF NOT EXISTS approvals(
   id TEXT PRIMARY KEY, decision_id TEXT NOT NULL, scope_kind TEXT NOT NULL, target TEXT NOT NULL,
   session_id TEXT, task_id INTEGER, workspace_id INTEGER, agent_id TEXT, reason TEXT NOT NULL,

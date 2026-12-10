@@ -333,6 +333,15 @@ impl Runner {
             if Self::expected_startup_rejection(&e.code) {
                 return Ok(false);
             }
+            // Slice 3.5: a missing runtime for a workflow task routes
+            // through the step's failure policy instead of aborting the
+            // whole tick. A retry leaves the task to be re-dispatched
+            // after its backoff; exhaustion persists the blocker.
+            if e.code == "RUNTIME_MISSING"
+                && self.store.note_workflow_runtime_missing(candidate.task.id, &e.message)?
+            {
+                return Ok(false);
+            }
             return Err(e);
         }
         Ok(true)
@@ -749,12 +758,15 @@ impl Runner {
             self.store.reconcile_routines_with_occupancy(now_ms(), |id| procs.contains_key(id))?;
             // The run state machine (ontology p.25) is advanced here, but
             // only for live runs: advance_workflow_runs_with_occupancy
-            // picks up pending/running/gate/blocked runs. Paused and failed
-            // runs move only on an operator resume, and script dispatch
-            // below only claims scripts of running/gate runs, so pausing a
-            // run stops new work from starting without killing a CLI call
-            // already in flight (pre-emption at a safe point is a later
-            // slice). See validate_run_transition in store/workflow_runs.rs.
+            // picks up pending/running/gate/blocked runs, plus
+            // compensating runs, which the tick finalises to failed
+            // (compensated) or failed (compensation impossible,
+            // escalated). Paused and failed runs move only on an operator
+            // resume, and script dispatch below only claims scripts of
+            // running/gate runs, so pausing a run stops new work from
+            // starting without killing a CLI call already in flight
+            // (pre-emption at a safe point is a later slice). See
+            // validate_run_transition in store/workflow_runs.rs.
             self.store.advance_workflow_runs_with_occupancy(now_ms(), |id| procs.contains_key(id))?;
         }
         self.store.materialize_routines(now_ms(), &crate::clock::local::OsLocalZone)?;

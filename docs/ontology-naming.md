@@ -147,3 +147,59 @@ API, so v1 acceptance is silent.
   task bridge. The editor emits version 2 when any task step exists
   (or the workflow is already v2) and strips `gate_policy` from gates
   when saving version 1.
+
+## Slice 3.5: retry, failure policy, RUNTIME_MISSING, compensation
+
+One shared decision, `apply_step_failure_in` (`src/store/workflow_runs.rs`),
+serves every failure cause: a transient native failure, a
+RUNTIME_MISSING launch, a script non-zero exit, and an output_schema
+mismatch. Per step, `retry_limit` counts retries after the first
+attempt (default 0 — today's fail-fast behaviour); attempts used is the
+`task_attempts` count for mission/task steps and the step row's attempt
+for scripts.
+
+- Retry: the task is reset (`reset_task_for_retry_in`,
+  `src/store/sessions.rs`) — status open, no owner, auto stays set,
+  result cleared — and the sessions that worked on it are detached
+  (their task_id cleared, stale unscoped start/nudge prompts removed,
+  needs_you/waiting failed|ended|blocked back to idle), so a re-bind
+  cannot relaunch the old conversation past the dispatch gate. The
+  step stays running; its row attempt syncs to the task's latest
+  Attempt when the new native run opens it. A retry decision is
+  audited once; the settle loop skips re-deciding a failure whose task
+  is already open with no owner.
+- Backoff is exponential from the failed attempt's end: 5 s, 10 s,
+  20 s, … capped at 5 minutes (`retry_backoff_ms`). The dispatch
+  gate (`dispatch_candidate`) keys on a `workflow-retry-backoff:{task}`
+  marker the policy writes when it decides a retry — never on the
+  attempt ledger, so a recovery or reassignment re-dispatch (which
+  never decides a retry) is never held by it. Only failed and
+  cancelled step rows block dispatch outright; blocked and done steps
+  stay dispatchable (a blocked step's task continues once the operator
+  resolves the hold; a done step's task can be reassigned as a
+  replacement). Scripts wait out the same backoff in
+  `script_attempts(ready=true)`, keyed on the row's updated_at.
+- Exhaustion invokes exactly the step's failure_policy. `fail_run`
+  fails the run. `pause_for_operator` blocks the run (never paused)
+  and closes the failed task, so the session that owned it can re-bind
+  on resume; other steps keep running, and resume recreates fresh
+  rows for failed steps of blocked runs too. `compensate_and_stop`
+  moves the run to `compensating`: compensation rows are recorded for
+  every completed step in reverse completion order (declared →
+  `ran`, undeclared → `impossible`), live steps are cancelled, and a
+  later tick finalises to failed (compensated) or failed (compensation
+  impossible, escalated). The tick advances compensating runs for
+  that finalisation only.
+- RUNTIME_MISSING routes through the same policy
+  (`note_workflow_runtime_missing`, called from `dispatch_task` after
+  `fail_launch`): the launch never reached a native run, so the
+  failure is recorded as an attempt opened and closed with the
+  resolver's message, then the policy decides. A routed failure
+  returns Ok(false) from dispatch instead of aborting the tick.
+  Compensation is declarations plus records only: `succeeded` is
+  reserved for a later slice that executes a compensation and
+  confirms it.
+- A rework row's attempt is the Attempt counter of its task, updated
+  in place on retry — a transient retry never inserts a row. (The
+  telemetry test's extra rows are therefore generations, the 3.3
+  rework model, not attempts of one generation.)

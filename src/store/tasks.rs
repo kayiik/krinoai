@@ -235,9 +235,9 @@ impl TaskRow {
     }
 }
 
-/// Slice 3.3: one Attempt of one Task (ontology p.16).
-/// The retry-policy slice (3.5) reads this ledger in production;
-/// slice 3.3 tests read it now.
+/// Slice 3.3: one Attempt of one Task (ontology p.16). The row is a
+/// ledger record: production reads status/ended_at/attempt_no through
+/// latest_task_attempt_in; the remaining fields are read by tests.
 #[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub(crate) struct TaskAttemptRow {
@@ -807,9 +807,7 @@ impl Store {
     }
 
     /// Close the latest still-open attempt of a task. False when no
-    /// attempt was open (the task never executed). The retry-policy
-    /// slice (3.5) calls this in production; slice 3.3 tests call it now.
-    #[allow(dead_code)]
+    /// attempt was open (the task never executed).
     pub(crate) fn close_task_attempt_in(
         c: &Connection,
         task: i64,
@@ -849,8 +847,8 @@ impl Store {
         )? == 1)
     }
 
-    /// All attempts of a task, oldest first. Read by slice 3.3 tests;
-    /// the retry-policy slice (3.5) reads it in production.
+    /// All attempts of a task, oldest first. Still read by tests only
+    /// in slice 3.5; production counts attempts and reads the latest.
     #[allow(dead_code)]
     pub(crate) fn task_attempts_in(c: &Connection, task: i64) -> Result<Vec<TaskAttemptRow>> {
         let mut st = c.prepare(&format!(
@@ -862,9 +860,7 @@ impl Store {
         Ok(rows)
     }
 
-    /// How many attempts a task has recorded. Read by slice 3.3 tests;
-    /// the retry-policy slice (3.5) reads it in production.
-    #[allow(dead_code)]
+    /// How many attempts a task has recorded.
     pub(crate) fn task_attempt_count_in(c: &Connection, task: i64) -> Result<i64> {
         Ok(c.query_row(
             "SELECT COUNT(*) FROM task_attempts WHERE task_id=?1",

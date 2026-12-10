@@ -118,6 +118,9 @@ impl Store {
         if Self::task_queue_hold_in(&c, &candidate.task)?.is_some() {
             return Ok(None);
         }
+        if Self::workflow_retry_backoff_in(&c, task_id)? {
+            return Ok(None);
+        }
         if candidate.route == DispatchRoute::Standing
             && Self::dependency_escape_tasks_in(&c)?.contains(&task_id)
         {
@@ -126,6 +129,45 @@ impl Store {
             candidate.session_id = new_uuid();
         }
         Ok(Self::candidate_hold_in(&c, &candidate)?.is_none().then_some(candidate))
+    }
+
+    /// Slice 3.5: a workflow task waits out its retry backoff before
+    /// it can be dispatched again, and a task whose step already
+    /// settled (its policy decided) never dispatches as a zombie.
+    /// Non-workflow tasks have no step row and are never gated here.
+    /// The backoff keys on the marker the failure policy writes when
+    /// it decides a retry — never on the attempt ledger, so a recovery
+    /// or reassignment re-dispatch (which never decides a retry) is
+    /// never held by it.
+    pub(crate) fn workflow_retry_backoff_in(c: &Connection, task_id: i64) -> Result<bool> {
+        let task = Self::task_in(c, task_id)?;
+        let Some(step_run_id) = task.workflow_step_run_id else { return Ok(false) };
+        let status: String = c.query_row(
+            "SELECT status FROM workflow_step_runs WHERE id=?1",
+            [step_run_id],
+            |r| r.get(0),
+        )?;
+        // A settled step never dispatches as a zombie. A blocked step
+        // is not settled: its task stays live while the operator
+        // resolves the hold (accepting a partial, reassigning), and a
+        // done step's task can be reassigned as a replacement — both
+        // must stay dispatchable. Only failed and cancelled steps are
+        // terminal for the task they bound; a failed step restarts
+        // through resume, never through a direct re-dispatch.
+        if matches!(status.as_str(), "failed" | "cancelled") {
+            return Ok(true);
+        }
+        let deadline: Option<String> = c
+            .query_row(
+                "SELECT value FROM meta WHERE key=?1",
+                [format!("workflow-retry-backoff:{task_id}")],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(deadline) = deadline.and_then(|v| v.parse::<i64>().ok()) else {
+            return Ok(false);
+        };
+        Ok(now_ms() < deadline)
     }
 
     // Public read interface; production selection/binding use the lock-local variant.

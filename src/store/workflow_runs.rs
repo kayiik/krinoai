@@ -803,6 +803,188 @@ pub(crate) fn validate_run_transition(from: &str, to: &str) -> Result<()> {
     }
 }
 
+/// Slice 3.5: exponential backoff between transient retries of one
+/// step, in milliseconds. The first retry waits 5 s, then 10 s, 20 s,
+/// … capped at 5 minutes. Attempt 0 never failed, so it waits nothing.
+pub(crate) fn retry_backoff_ms(failed_attempt_no: i64) -> i64 {
+    if failed_attempt_no <= 0 {
+        return 0;
+    }
+    let shift = failed_attempt_no.saturating_sub(1).min(6) as u32;
+    (5_000i64.saturating_mul(1i64 << shift)).min(300_000)
+}
+
+/// The engine's composed move, shared by the tick's tail and the
+/// failure paths that persist a blocker outside the tick: a run may
+/// pass through `running` on its way to an engine-derivable target.
+/// Derived paused/waiting/awaiting_human are still rejected, since
+/// only an operator action or a later slice may produce those.
+fn validate_engine_move(from: &str, to: &str) -> Result<()> {
+    if validate_run_transition(from, to).is_ok() {
+        return Ok(());
+    }
+    if matches!(
+        to,
+        "running" | "gate" | "blocked" | "completed" | "failed" | "compensating"
+    ) && validate_run_transition(from, "running").is_ok()
+        && validate_run_transition("running", to).is_ok()
+    {
+        return Ok(());
+    }
+    validate_run_transition(from, to)
+}
+
+/// Slice 3.5: persist a failure-policy blocker on a run outside the
+/// tick (RUNTIME_MISSING, script settlement). The transition is
+/// validated like the tick's tail; a failed or compensating run
+/// cancels its live steps, exactly as the tick does for a failed run.
+/// A blocked run (pause_for_operator) cancels nothing: its other
+/// steps keep running until the operator resumes it.
+fn persist_run_blocker_in(
+    c: &Connection,
+    run: &WorkflowRunRow,
+    status: &str,
+    reason: &str,
+    now: i64,
+) -> Result<()> {
+    validate_engine_move(&run.status, status)?;
+    if matches!(status, "failed" | "compensating") {
+        cancel_steps_in(c, current_steps(c, &run.id)?.into_values(), now)?;
+    }
+    c.execute(
+        "UPDATE workflow_runs SET status=?2,error=?3,updated_at=?4,completed_at=?5 WHERE id=?1",
+        params![
+            run.id,
+            status,
+            reason,
+            now,
+            matches!(status, "completed" | "failed").then_some(now)
+        ],
+    )?;
+    Store::audit_in(
+        c,
+        "system",
+        "workflow.advance",
+        &run.id,
+        &json!({"status":status,"error":reason}).to_string(),
+    )?;
+    Ok(())
+}
+
+/// Slice 3.5: record one compensation row per completed step, in
+/// reverse completion order. A step that declared a compensation gets
+/// `ran` (the declaration is recorded; nothing is executed in this
+/// slice); a step that declared none gets `impossible`, which is what
+/// escalates the run at finalisation.
+fn record_compensations_in(
+    c: &Connection,
+    run: &WorkflowRunRow,
+    definitions: &BTreeMap<&str, &WorkflowStep>,
+    now: i64,
+) -> Result<()> {
+    let mut done: Vec<_> = current_steps(c, &run.id)?
+        .into_values()
+        .filter(|row| row.status == "done")
+        .collect();
+    done.sort_by(|a, b| {
+        b.completed_at
+            .unwrap_or(0)
+            .cmp(&a.completed_at.unwrap_or(0))
+            .then(b.id.cmp(&a.id))
+    });
+    for row in done {
+        let step = definitions
+            .get(row.step_key.as_str())
+            .ok_or_else(|| internal("Missing step definition"))?;
+        let (action, status) = match &step.compensation {
+            Some(decl) => (decl.action.clone(), "ran"),
+            None => ("none declared".to_string(), "impossible"),
+        };
+        c.execute(
+            "INSERT INTO compensations(run_id,step_key,action,status,recorded_at) VALUES(?1,?2,?3,?4,?5)",
+            params![run.id, row.step_key, action, status, now],
+        )?;
+    }
+    Ok(())
+}
+
+/// Slice 3.5: one shared failure-policy decision for a step that just
+/// failed — a transient native failure, a RUNTIME_MISSING launch, a
+/// script non-zero exit, or an output_schema mismatch. Returns `None`
+/// when the step retries: the task is reset for re-dispatch after the
+/// backoff (mission/task steps) or the script row returns to ready at
+/// attempt + 1, and the step stays running. Otherwise returns the
+/// blocker the run must carry, and the caller marks the step failed
+/// and persists it: `failed` fails the run, `blocked` holds it for the
+/// operator (never paused), `compensating` records compensations and
+/// moves the run to compensating for a later tick to finalise.
+fn apply_step_failure_in(
+    c: &Connection,
+    run: &WorkflowRunRow,
+    row: &WorkflowStepRunRow,
+    step: &WorkflowStep,
+    task: Option<i64>,
+    reason: &str,
+    now: i64,
+) -> Result<Option<(&'static str, String)>> {
+    let retry_limit = step.effective_retry_limit();
+    let attempts_used = match task {
+        Some(task) => Store::task_attempt_count_in(c, task)?,
+        None => row.attempt,
+    };
+    let retries_used = attempts_used.saturating_sub(1);
+    if retries_used < retry_limit as i64 {
+        if let Some(task) = task {
+            Store::reset_task_for_retry_in(c, task, now)?;
+            // The dispatch backoff gate keys on this marker, not on the
+            // attempt ledger: only a decided retry paces re-dispatch.
+            // Recovery and reassignment never write it, so they are
+            // never held by it. The deadline counts from the failed
+            // attempt's end; a new retry decision overwrites it, and an
+            // expired deadline never blocks.
+            if let Some(latest) = Store::latest_task_attempt_in(c, task)? {
+                if let Some(ended_at) = latest.ended_at {
+                    let deadline = ended_at + retry_backoff_ms(latest.attempt_no);
+                    c.execute(
+                        "INSERT INTO meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        params![format!("workflow-retry-backoff:{task}"), deadline.to_string()],
+                    )?;
+                }
+            }
+        }
+        Store::audit_in(
+            c,
+            "system",
+            "workflow.step_retry",
+            &run.id,
+            &json!({"step_key":row.step_key,"attempts_used":attempts_used,"retry_limit":retry_limit,"reason":reason}).to_string(),
+        )?;
+        return Ok(None);
+    }
+    let policy = step.effective_failure_policy();
+    let reason = format!("Step {} failed: {reason}", row.step_key);
+    match policy {
+        super::workflows::FailurePolicy::FailRun => Ok(Some(("failed", reason))),
+        super::workflows::FailurePolicy::PauseForOperator => {
+            // The failed task is closed now, exactly as fail_run
+            // closes it via the tail: otherwise the session that owns
+            // it could never re-bind (the quiescence check refuses a
+            // session owning a live task), and resume could not restart
+            // the step. Only the run's other steps keep running.
+            if let Some(task) = task {
+                Store::cancel_task_tree_in(c, task, now)?;
+            }
+            Ok(Some(("blocked", reason)))
+        }
+        super::workflows::FailurePolicy::CompensateAndStop => {
+            let mut definitions = BTreeMap::new();
+            definition_steps(&run.definition.steps, &mut definitions);
+            record_compensations_in(c, run, &definitions, now)?;
+            Ok(Some(("compensating", reason)))
+        }
+    }
+}
+
 fn advance_run_in(
     c: &Connection,
     run: &WorkflowRunRow,
@@ -810,7 +992,7 @@ fn advance_run_in(
     settle: bool,
     occupied: &impl Fn(&str) -> bool,
 ) -> Result<bool> {
-    if !matches!(run.status.as_str(), "pending" | "running" | "gate" | "blocked") {
+    if !matches!(run.status.as_str(), "pending" | "running" | "gate" | "blocked" | "compensating") {
         return Ok(false);
     }
     if cleanup_pending(c,&run.id)? { return Ok(false); }
@@ -820,7 +1002,32 @@ fn advance_run_in(
     super::workflows::group_members(&run.definition.steps, &mut members);
     let mut changed = false;
     let mut blocker = None;
-    if settle {
+    if run.status == "compensating" {
+        // Slice 3.5, pass 2: the run entered compensating on an earlier
+        // tick and its compensation records are already written, so
+        // this tick only finalises the verdict. Any step that declared
+        // no compensation escalates; otherwise the run failed
+        // compensated. The failure reason is the run's own error from
+        // pass 1, with the compensation outcome appended.
+        let impossible: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM compensations WHERE run_id=?1 AND status='impossible')",
+            [&run.id],
+            |r| r.get(0),
+        )?;
+        let base = run
+            .error
+            .clone()
+            .unwrap_or_else(|| "Step failed".to_string());
+        blocker = Some((
+            "failed",
+            if impossible {
+                format!("{base}; compensation impossible — escalated to the operator")
+            } else {
+                format!("{base}; compensated")
+            },
+        ));
+        changed = true;
+    } else if settle {
         for row in current_steps(c, &run.id)?
             .values()
             .filter(|r| matches!(r.status.as_str(), "running" | "blocked"))
@@ -830,13 +1037,41 @@ fn advance_run_in(
             for id in Store::task_tree_ids_in(c,task)? {
                 if Store::workflow_result_accepted_in(c,id)? { accepted.insert(id); }
             }
+            // Slice 3.5: the step row tracks the task's Attempt counter.
+            // A retry's new attempt opens at native run start, so sync
+            // here rather than at the retry decision.
+            if let Some(latest) = Store::latest_task_attempt_in(c, task)? {
+                if row.attempt != latest.attempt_no {
+                    c.execute("UPDATE workflow_step_runs SET attempt=?2,updated_at=?3 WHERE id=?1",
+                        params![row.id,latest.attempt_no,now])?;
+                    changed = true;
+                }
+            }
             let completion = routine_runs::mission_completion_with_acceptance_in(c, task, true, &accepted)?;
             if let Some(OccurrenceDecision::Failure { reason }) = &completion {
-                c.execute("UPDATE workflow_step_runs SET status='failed',updated_at=?2,completed_at=?2 WHERE id=?1",
-                    params![row.id,now])?;
-                blocker = Some(("failed", reason.clone()));
-                changed = true;
-                break;
+                // Slice 3.5: a retry already decided leaves the task
+                // open with no owner until the backoff expires, and the
+                // failure is still unanswered on paper — skip
+                // re-deciding it instead of failing the step again.
+                let task_row = Store::task_in(c, task)?;
+                if task_row.status == "open" && task_row.owner_session.is_none() {
+                    continue;
+                }
+                match apply_step_failure_in(c, run, row, definitions[row.step_key.as_str()], Some(task), reason, now)? {
+                    // Retry decided: the step stays running; the task
+                    // was reset for re-dispatch after the backoff.
+                    None => {
+                        changed = true;
+                        continue;
+                    }
+                    Some((status, reason)) => {
+                        c.execute("UPDATE workflow_step_runs SET status='failed',updated_at=?2,completed_at=?2 WHERE id=?1",
+                            params![row.id,now])?;
+                        blocker = Some((status, reason));
+                        changed = true;
+                        break;
+                    }
+                }
             }
             if let Some((status, reason)) = mission_state_in(c, task, &accepted)? {
                 if row.status != status {
@@ -875,14 +1110,26 @@ fn advance_run_in(
                         if let Err(error) =
                             super::workflows::validate_against_schema(&output, schema)
                         {
-                            c.execute("UPDATE workflow_step_runs SET status='failed',updated_at=?2,completed_at=?2 WHERE id=?1",
-                                params![row.id,now])?;
-                            blocker = Some(("failed", format!(
+                            // Slice 3.5: an output mismatch fails the
+                            // step through its failure policy, like a
+                            // native failure — a retry re-runs the task.
+                            let reason = format!(
                                 "Step {} output does not satisfy its output_schema: {error}",
                                 row.step_key
-                            )));
-                            changed = true;
-                            break;
+                            );
+                            match apply_step_failure_in(c, run, row, definitions[row.step_key.as_str()], Some(task.id), &reason, now)? {
+                                None => {
+                                    changed = true;
+                                    continue;
+                                }
+                                Some((status, reason)) => {
+                                    c.execute("UPDATE workflow_step_runs SET status='failed',updated_at=?2,completed_at=?2 WHERE id=?1",
+                                        params![row.id,now])?;
+                                    blocker = Some((status, reason));
+                                    changed = true;
+                                    break;
+                                }
+                            }
                         }
                     }
                     // Route only a fully settled, accepted attempt; an unmatched label releases nothing.
@@ -1085,19 +1332,14 @@ fn advance_run_in(
     // decided, the block cleared — and only then settles into the derived
     // state, so gate -> running -> completed is two legal moves, not one
     // illegal jump. Accept the composed move, but only for the states the
-    // engine can derive (running/gate/blocked/completed/failed): a derived
-    // paused/waiting/awaiting_human/compensating is still rejected, since
-    // only an operator action or a later slice may produce those.
+    // engine can derive (running/gate/blocked/completed/failed/
+    // compensating): a derived paused/waiting/awaiting_human is still
+    // rejected, since only an operator action or a later slice may
+    // produce those.
     if status != run.status {
-        let direct = validate_run_transition(&run.status, status);
-        let composed = matches!(status, "running" | "gate" | "blocked" | "completed" | "failed")
-            && validate_run_transition(&run.status, "running").is_ok()
-            && validate_run_transition("running", status).is_ok();
-        if direct.is_err() && !composed {
-            return Err(direct.unwrap_err());
-        }
+        validate_engine_move(&run.status, status)?;
     }
-    if status == "failed" {
+    if status == "failed" || status == "compensating" {
         cancel_steps_in(c, rows.into_values(), now)?;
     }
     if changed || run.status != status || run.error != error {
@@ -1175,15 +1417,30 @@ fn stop_context_in(c: &Connection, id: &str) -> Result<Value> {
 impl Store {
     pub(crate) fn script_attempts(&self, ready: bool) -> Result<Vec<i64>> {
         let db = self.db();
-        let mut st = db.prepare(if ready {
-            "SELECT s.id FROM workflow_step_runs s JOIN workflow_runs r ON r.id=s.run_id
+        if !ready {
+            let mut st = db.prepare(
+                "SELECT id FROM workflow_step_runs WHERE kind='script' AND status IN ('running','cancelling','waiting_for_cleanup')")?;
+            let ids = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            return Ok(ids);
+        }
+        let mut st = db.prepare(
+            "SELECT s.id,s.updated_at,s.attempt FROM workflow_step_runs s JOIN workflow_runs r ON r.id=s.run_id
              WHERE s.kind='script' AND s.status='ready' AND r.status IN ('running','gate')
-             AND NOT EXISTS(SELECT 1 FROM workflow_step_runs x WHERE x.run_id=r.id AND x.status IN ('cancelling','waiting_for_cleanup')) ORDER BY s.id"
-        } else {
-            "SELECT id FROM workflow_step_runs WHERE kind='script' AND status IN ('running','cancelling','waiting_for_cleanup')"
-        })?;
-        let ids = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-        Ok(ids)
+             AND NOT EXISTS(SELECT 1 FROM workflow_step_runs x WHERE x.run_id=r.id AND x.status IN ('cancelling','waiting_for_cleanup')) ORDER BY s.id")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        // Slice 3.5: a retried script waits out its backoff before it
+        // can be claimed again. The row's attempt is the NEXT attempt
+        // (finish_script bumped it), so the backoff counts the attempt
+        // that just failed; a first attempt waits nothing.
+        let now = now_ms();
+        Ok(rows
+            .into_iter()
+            .filter(|(_, updated_at, attempt)| {
+                now >= updated_at + retry_backoff_ms(attempt - 1)
+            })
+            .map(|(id, _, _)| id)
+            .collect())
     }
 
     pub(crate) fn claim_script(&self, id: i64) -> Result<bool> {
@@ -1249,15 +1506,43 @@ impl Store {
                 error = route_selection(step, route, &definitions, &members).err();
             }
             let error = error.as_deref();
+            let now = now_ms();
+            // Slice 3.5: a script failure routes through the step's
+            // failure policy instead of failing the run outright. A
+            // retry returns the row to ready at attempt + 1; the
+            // backoff gate in script_attempts(ready=true) delays the
+            // re-claim. An interrupted owner or uncertain teardown
+            // (cancelling with no receipt) never retries: it keeps the
+            // old direct failure.
+            if matches!(status.as_str(), "running" | "waiting_for_cleanup") && error.is_some() {
+                let run_row = run_in(c, &run)?;
+                let mut definitions = BTreeMap::new();
+                definition_steps(&run_row.definition.steps, &mut definitions);
+                let step = definitions.get(key.as_str()).ok_or_else(|| internal("Missing script definition"))?;
+                let row = current_steps(c, &run)?.remove(key.as_str()).ok_or_else(|| internal("Missing script row"))?;
+                if row.id != id {
+                    return Err(conflict("SCRIPT_ATTEMPT_CHANGED","Script attempt already settled"));
+                }
+                match apply_step_failure_in(c, &run_row, &row, step, None, error.unwrap(), now)? {
+                    None => {
+                        c.execute("UPDATE workflow_step_runs SET status='ready',attempt=?2,script_receipt=?3,output_summary=?4,updated_at=?5 WHERE id=?1",
+                            params![id,row.attempt+1,receipt.to_string(),clip(summary,4000),now])?;
+                    }
+                    Some((status, reason)) => {
+                        c.execute("UPDATE workflow_step_runs SET status='failed',script_receipt=?2,output_summary=?3,completed_at=?4,updated_at=?4 WHERE id=?1",
+                            params![id,receipt.to_string(),clip(summary,4000),now])?;
+                        persist_run_blocker_in(c, &run_row, status, &reason, now)?;
+                    }
+                }
+                return Ok(());
+            }
             let status = match status.as_str() {
                 // An interrupted owner or uncertain teardown must not unblock a send-back.
                 "cancelling" if receipt.is_null() => "failed",
                 "cancelling" => "cancelled",
-                "running" | "waiting_for_cleanup" if error.is_some() => "failed",
                 "running" | "waiting_for_cleanup" => "done",
                 _ => return Err(conflict("SCRIPT_ATTEMPT_CHANGED","Script attempt already settled")),
             };
-            let now = now_ms();
             c.execute("UPDATE workflow_step_runs SET status=?2,script_receipt=?3,output_summary=?4,completed_at=?5,updated_at=?5 WHERE id=?1",
                 params![id,status,receipt.to_string(),clip(summary,4000),now])?;
             if status=="done" {
@@ -1272,6 +1557,73 @@ impl Store {
         })?;
         self.notify();
         Ok(())
+    }
+
+    /// Slice 3.5: a RUNTIME_MISSING launch failure for a workflow task.
+    /// True when the failure belonged to a live workflow step and was
+    /// routed through that step's failure policy here; false when there
+    /// is nothing to route (no workflow step, a finished run, or a step
+    /// whose policy already decided), in which case the caller keeps
+    /// the existing launch-failure behaviour. A routed failure counts
+    /// as a failed Attempt of the task (opened and closed with the
+    /// resolver's message — the launch never reached a native run, so
+    /// no attempt would otherwise exist), then the shared policy
+    /// decides: retry resets the task for re-dispatch after the
+    /// backoff, exhaustion persists the blocker on the run. The
+    /// indefinite blocked-retry the tick used to do is gone.
+    pub(crate) fn note_workflow_runtime_missing(&self, task: i64, message: &str) -> Result<bool> {
+        let handled = self.tx(|c| {
+            let task_row = Store::task_in(c, task)?;
+            let Some(step_run_id) = task_row.workflow_step_run_id else { return Ok(false) };
+            let (run_id, status): (String, String) = c.query_row(
+                "SELECT run_id,status FROM workflow_step_runs WHERE id=?1",
+                [step_run_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            if status != "running" {
+                return Ok(false);
+            }
+            let run = run_in(c, &run_id)?;
+            if !matches!(run.status.as_str(), "pending" | "running" | "gate" | "blocked") {
+                return Ok(false);
+            }
+            let now = now_ms();
+            let step_key: String = c.query_row(
+                "SELECT step_key FROM workflow_step_runs WHERE id=?1",
+                [step_run_id],
+                |r| r.get(0),
+            )?;
+            let row = current_steps(c, &run_id)?
+                .remove(step_key.as_str())
+                .ok_or_else(|| internal("Missing script row"))?;
+            if row.id != step_run_id {
+                // The step was superseded (a send-back replaced its
+                // row); this failure belongs to the old generation.
+                return Ok(false);
+            }
+            Store::open_task_attempt_in(c, task, None, now)?;
+            Store::close_task_attempt_in(c, task, now, None, Some(message), "failed")?;
+            let mut definitions = BTreeMap::new();
+            definition_steps(&run.definition.steps, &mut definitions);
+            let step = definitions
+                .get(step_key.as_str())
+                .ok_or_else(|| internal("Missing step definition"))?;
+            match apply_step_failure_in(c, &run, &row, step, Some(task), message, now)? {
+                None => Ok(true),
+                Some((status, reason)) => {
+                    c.execute(
+                        "UPDATE workflow_step_runs SET status='failed',updated_at=?2,completed_at=?2 WHERE id=?1",
+                        params![step_run_id, now],
+                    )?;
+                    persist_run_blocker_in(c, &run, status, &reason, now)?;
+                    Ok(true)
+                }
+            }
+        })?;
+        if handled {
+            self.notify();
+        }
+        Ok(handled)
     }
 
     pub(crate) fn task_review_in(c: &Connection, root: i64) -> Result<Value> {
@@ -1484,11 +1836,13 @@ impl Store {
         occupied: impl Fn(&str) -> bool,
     ) -> Result<usize> {
         let count = self.tx(|c| {
-            // Paused, failed, waiting, awaiting_human and compensating runs
-            // are not advanced by the tick: paused and failed runs move only
-            // on an operator resume, and the other states have no producer
-            // yet (later slices). See also the tick() comment in runner.
-            let mut st = c.prepare(&format!("SELECT {RUN_COLS} FROM workflow_runs WHERE status IN ('pending','running','gate','blocked') ORDER BY created_at,id"))?;
+            // Paused, failed, waiting and awaiting_human runs are not
+            // advanced by the tick: paused and failed runs move only on
+            // an operator resume, and the other states have no producer
+            // yet (later slices). A compensating run IS advanced: its
+            // pass-2 finalisation runs here (see advance_run_in).
+            // See also the tick() comment in runner.
+            let mut st = c.prepare(&format!("SELECT {RUN_COLS} FROM workflow_runs WHERE status IN ('pending','running','gate','blocked','compensating') ORDER BY created_at,id"))?;
             let rows = st.query_map([], run_row)?.collect::<std::result::Result<Vec<_>, _>>()?;
             let mut changed = 0;
             for row in rows {
@@ -1699,13 +2053,17 @@ impl Store {
         Ok(row)
     }
 
-    /// Resume a paused run, or a failed run. A failed run re-enters
-    /// `running` from the failed point: the failed step rows stay in the
-    /// table as the record of the failure (and the run's error stays in
-    /// the audit entry below), done steps stand, and the failed and
-    /// cancelled-not-yet-run steps get fresh rows (next generation,
-    /// attempt 1, revising the task the old row bound) so the next tick
-    /// re-materialises them. Nothing is rewritten.
+    /// Resume a paused run, a failed run, or a blocked run. A failed run
+    /// re-enters `running` from the failed point: the failed step rows
+    /// stay in the table as the record of the failure (and the run's
+    /// error stays in the audit entry below), done steps stand, and the
+    /// failed and cancelled-not-yet-run steps get fresh rows (next
+    /// generation, attempt 1, revising the task the old row bound) so
+    /// the next tick re-materialises them. A blocked run resumes the
+    /// same way when it has failed steps — exactly the steps a
+    /// pause_for_operator policy exhausted; a blocked run with no
+    /// failed steps (a missing role or runtime) resumes with its
+    /// blocked rows still retryable pending work. Nothing is rewritten.
     pub fn resume_workflow_run(&self, id: &str, now_ms: i64) -> Result<WorkflowRunRow> {
         let row = self.tx(|c| {
             let run = run_in(c, id)?;
@@ -1716,7 +2074,7 @@ impl Store {
                     "Waiting for the owned script process tree to stop",
                 ));
             }
-            if run.status == "failed" {
+            if run.status == "failed" || run.status == "blocked" {
                 let rows = current_steps(c, id)?;
                 let mut definitions = BTreeMap::new();
                 definition_steps(&run.definition.steps, &mut definitions);
@@ -4461,9 +4819,12 @@ mod tests {
         assert_eq!(t["native_launches"][1]["reported_models"],json!(["different-model"]));
         assert!(t.get("model").is_none());
 
-        // Three attempts of one step are two reworks, not 0+1+2.
-        for attempt in [2, 3] {
-            s.db().execute("INSERT INTO workflow_step_runs(run_id,step_key,kind,attempt,status,created_at,updated_at) VALUES(?1,'spec','mission',?2,'cancelled',50,50)", params![run.id, attempt]).unwrap();
+        // Three attempts of one step are two reworks, not 0+1+2. A
+        // rework is a new generation (slice 3.3): the live row already
+        // carries the task's second attempt, so the extra rows are
+        // generations 2 and 3 at attempt 1.
+        for generation in [2, 3] {
+            s.db().execute("INSERT INTO workflow_step_runs(run_id,step_key,kind,generation,attempt,status,created_at,updated_at) VALUES(?1,'spec','mission',?2,1,'cancelled',50,50)", params![run.id, generation]).unwrap();
         }
         let detail = s.workflow_run(&run.id).unwrap();
         assert_eq!((detail["telemetry"]["attempts"].clone(), detail["telemetry"]["reworks"].clone()), (json!(4), json!(2)), "{}", detail["telemetry"]);
@@ -4631,6 +4992,377 @@ mod tests {
         assert_eq!(s.task(task_id).unwrap().agent_id.as_deref(), Some("writer"));
         finish(&s, &run.id, "spec", "Done");
         assert_eq!(step(&s, &run.id, "spec")["status"], "done");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "completed");
+    }
+
+    // Slice 3.5: retry, failure policy, RUNTIME_MISSING, compensation.
+    fn fail_native(s: &Store, run: &str, key: &str) {
+        let task = step(s, run, key)["task_id"].as_i64().unwrap();
+        let (_, native_run) = native(s, task);
+        s.finish_run(native_run, Some(2), "failed", |_, _| String::new())
+            .unwrap();
+        s.advance_workflow_runs(30).unwrap();
+    }
+
+    fn bind_only(s: &Store, task: i64) -> SessionRow {
+        let candidate = s.dispatch_candidate(task).unwrap().unwrap();
+        s.bind_queued_task(&candidate, |_, _| "Work".into()).unwrap()
+    }
+
+    /// Move the retry backoff deadline into the past so the retry can
+    /// dispatch (the backoff itself is wall-clock time): the marker the
+    /// policy wrote is deleted.
+    fn expire_backoff(s: &Store, task: i64) {
+        s.db()
+            .execute(
+                "DELETE FROM meta WHERE key=?1",
+                [format!("workflow-retry-backoff:{task}")],
+            )
+            .unwrap();
+    }
+
+    fn expire_script_backoff(s: &Store, run: &str, key: &str) {
+        s.db()
+            .execute(
+                "UPDATE workflow_step_runs SET updated_at=0 WHERE run_id=?1 AND step_key=?2",
+                params![run, key],
+            )
+            .unwrap();
+    }
+
+    fn compensations(s: &Store, run: &str) -> Vec<(String, String, String)> {
+        let db = s.db();
+        let mut st = db
+            .prepare("SELECT step_key,action,status FROM compensations WHERE run_id=?1 ORDER BY id")
+            .unwrap();
+        st.query_map([run], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .unwrap()
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .unwrap()
+    }
+
+    /// A script step needs the operator's trust approval at start
+    /// (the exact definition, revision and workspace), which the plain
+    /// start helper does not supply.
+    fn start_checked(s: &Store, dir: &std::path::Path, def: &WorkflowRow) -> WorkflowRunRow {
+        let workspace = dir.to_str().unwrap();
+        s.start_workflow_run_checked(&def.id, workspace, &json!({"topic":"x"}), "req-1", 10, |_, w| {
+            Ok(Some(json!({"revision":w.revision,"definition":w.definition,"workspace":workspace})))
+        })
+        .unwrap()
+    }
+
+    fn attempt_count(s: &Store, task: i64) -> i64 {
+        Store::task_attempt_count_in(&s.db(), task).unwrap()
+    }
+
+    #[test]
+    fn retry_backoff_ms_grows_and_caps() {
+        assert_eq!(retry_backoff_ms(0), 0);
+        assert_eq!(retry_backoff_ms(1), 5_000);
+        assert_eq!(retry_backoff_ms(2), 10_000);
+        assert_eq!(retry_backoff_ms(3), 20_000);
+        assert_eq!(retry_backoff_ms(6), 160_000);
+        assert_eq!(retry_backoff_ms(7), 300_000);
+        assert_eq!(retry_backoff_ms(100), 300_000);
+    }
+
+    #[test]
+    fn transient_failure_retries_then_succeeds() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant")).unwrap();
+        let mut a = mission("a", &[]);
+        a["retry_limit"] = json!(1);
+        let def = s
+            .create_workflow(
+                &json!({"name":"Retry","definition":{"steps":[a, mission("b", &["a"])]}}),
+                1,
+            )
+            .unwrap();
+        let run = start(&s, dir.path(), &def);
+        let task = step(&s, &run.id, "a")["task_id"].as_i64().unwrap();
+        fail_native(&s, &run.id, "a");
+        // Retry decided: the step stays running, the run stays running,
+        // the task is reset for re-dispatch, and one attempt is recorded.
+        assert_eq!(step(&s, &run.id, "a")["status"], "running");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "running");
+        assert_eq!(attempt_count(&s, task), 1);
+        let reset = s.task(task).unwrap();
+        assert_eq!(reset.status, "open");
+        assert!(reset.owner_session.is_none());
+        // The backoff gate holds the task until it expires.
+        assert!(s.dispatch_candidate(task).unwrap().is_none(), "backoff must hold the retry");
+        expire_backoff(&s, task);
+        assert!(s.dispatch_candidate(task).unwrap().is_some());
+        // The retry is a new attempt of the same task, and the step row
+        // tracks it; the run completes without rerunning anything else.
+        finish(&s, &run.id, "a", "Done on retry");
+        assert_eq!(attempt_count(&s, task), 2);
+        assert_eq!(step(&s, &run.id, "a")["attempt"], 2);
+        assert_eq!(step(&s, &run.id, "a")["status"], "done");
+        finish(&s, &run.id, "b", "Done");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "completed");
+    }
+
+    #[test]
+    fn retry_limit_exhaustion_fails_the_run() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant")).unwrap();
+        let mut a = mission("a", &[]);
+        a["retry_limit"] = json!(1);
+        let def = s
+            .create_workflow(
+                &json!({"name":"Retry","definition":{"steps":[a]}}),
+                1,
+            )
+            .unwrap();
+        let run = start(&s, dir.path(), &def);
+        let task = step(&s, &run.id, "a")["task_id"].as_i64().unwrap();
+        fail_native(&s, &run.id, "a");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "running");
+        expire_backoff(&s, task);
+        fail_native(&s, &run.id, "a");
+        assert_eq!(attempt_count(&s, task), 2);
+        assert_eq!(step(&s, &run.id, "a")["status"], "failed");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "failed");
+        // A settled step never dispatches as a zombie.
+        assert!(s.dispatch_candidate(task).unwrap().is_none());
+    }
+
+    #[test]
+    fn pause_for_operator_blocks_until_resume() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant")).unwrap();
+        let mut a = mission("a", &[]);
+        a["failure_policy"] = json!("pause_for_operator");
+        let def = s
+            .create_workflow(
+                &json!({"name":"Pause","definition":{"steps":[a, mission("b", &["a"])]}}),
+                1,
+            )
+            .unwrap();
+        let run = start(&s, dir.path(), &def);
+        let task = step(&s, &run.id, "a")["task_id"].as_i64().unwrap();
+        fail_native(&s, &run.id, "a");
+        assert_eq!(step(&s, &run.id, "a")["status"], "failed");
+        let blocked = s.workflow_run(&run.id).unwrap();
+        assert_eq!(blocked["status"], "blocked", "never paused, never failed");
+        assert!(blocked["error"].as_str().unwrap().contains("Step a failed"));
+        assert_eq!(s.task(task).unwrap().status, "cancelled", "the failed task is closed");
+        let resumed = s.resume_workflow_run(&run.id, 40).unwrap();
+        assert_eq!(resumed.status, "running");
+        assert_eq!(step(&s, &run.id, "a")["generation"], 2);
+        assert_ne!(step(&s, &run.id, "a")["task_id"].as_i64().unwrap(), task);
+        finish(&s, &run.id, "a", "Fixed");
+        finish(&s, &run.id, "b", "Done");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "completed");
+    }
+
+    #[test]
+    fn compensate_and_stop_finalises_compensated() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant")).unwrap();
+        let mut a = mission("a", &[]);
+        a["compensation"] = json!({"action":"undo the deploy"});
+        let mut b = mission("b", &["a"]);
+        b["failure_policy"] = json!("compensate_and_stop");
+        let def = s
+            .create_workflow(
+                &json!({"name":"Compensate","definition":{"steps":[a, b]}}),
+                1,
+            )
+            .unwrap();
+        let run = start(&s, dir.path(), &def);
+        finish(&s, &run.id, "a", "Deployed");
+        fail_native(&s, &run.id, "b");
+        assert_eq!(step(&s, &run.id, "b")["status"], "failed");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "compensating");
+        assert_eq!(
+            compensations(&s, &run.id),
+            vec![("a".to_string(), "undo the deploy".to_string(), "ran".to_string())]
+        );
+        // The completed step's task stands; the failed step's is closed.
+        let a_task = step(&s, &run.id, "a")["task_id"].as_i64().unwrap();
+        assert_eq!(s.task(a_task).unwrap().status, "done");
+        s.advance_workflow_runs(40).unwrap();
+        let failed = s.workflow_run(&run.id).unwrap();
+        assert_eq!(failed["status"], "failed");
+        assert!(failed["error"].as_str().unwrap().contains("compensated"), "{}", failed["error"]);
+    }
+
+    #[test]
+    fn compensate_and_stop_escalates_when_compensation_impossible() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant")).unwrap();
+        let mut b = mission("b", &["a"]);
+        b["failure_policy"] = json!("compensate_and_stop");
+        let def = s
+            .create_workflow(
+                &json!({"name":"Compensate","definition":{"steps":[mission("a", &[]), b]}}),
+                1,
+            )
+            .unwrap();
+        let run = start(&s, dir.path(), &def);
+        finish(&s, &run.id, "a", "Deployed");
+        fail_native(&s, &run.id, "b");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "compensating");
+        assert_eq!(
+            compensations(&s, &run.id),
+            vec![("a".to_string(), "none declared".to_string(), "impossible".to_string())]
+        );
+        s.advance_workflow_runs(40).unwrap();
+        let failed = s.workflow_run(&run.id).unwrap();
+        assert_eq!(failed["status"], "failed");
+        let error = failed["error"].as_str().unwrap();
+        assert!(error.contains("compensation impossible"), "{error}");
+        assert!(error.contains("escalated"), "{error}");
+    }
+
+    #[test]
+    fn runtime_missing_retries_then_exhausts_through_policy() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant")).unwrap();
+        let mut a = mission("a", &[]);
+        a["retry_limit"] = json!(1);
+        let def = s
+            .create_workflow(
+                &json!({"name":"Runtime","definition":{"steps":[a]}}),
+                1,
+            )
+            .unwrap();
+        let run = start(&s, dir.path(), &def);
+        let task = step(&s, &run.id, "a")["task_id"].as_i64().unwrap();
+        bind_only(&s, task);
+        let message = "Runtime \"gone\" no longer exists. Pick another runtime in Settings → Runtimes, then choose it for this agent, mission or routine.";
+        assert!(s.note_workflow_runtime_missing(task, message).unwrap());
+        // The launch never reached a native run, yet the failure counts
+        // as an attempt — and the retry decision resets the task.
+        assert_eq!(attempt_count(&s, task), 1);
+        assert_eq!(s.task(task).unwrap().status, "open");
+        assert_eq!(step(&s, &run.id, "a")["status"], "running");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "running");
+        assert!(s.dispatch_candidate(task).unwrap().is_none(), "backoff must hold the retry");
+        expire_backoff(&s, task);
+        assert!(s.dispatch_candidate(task).unwrap().is_some());
+        // A second missing runtime exhausts the budget: fail_run.
+        bind_only(&s, task);
+        assert!(s.note_workflow_runtime_missing(task, message).unwrap());
+        assert_eq!(attempt_count(&s, task), 2);
+        assert_eq!(step(&s, &run.id, "a")["status"], "failed");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "failed");
+        // Nothing to route for a finished run, or a task with no step.
+        assert!(!s.note_workflow_runtime_missing(task, message).unwrap());
+    }
+
+    #[test]
+    fn script_failure_retries_with_backoff_then_fails_run() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant")).unwrap();
+        let mut script = json!({"key":"check","kind":"script","command":"/bin/false"});
+        script["retry_limit"] = json!(1);
+        let def = s
+            .create_workflow(
+                &json!({"name":"Script","definition":{"steps":[script]}}),
+                1,
+            )
+            .unwrap();
+        let run = start_checked(&s, dir.path(), &def);
+        let id = step(&s, &run.id, "check")["id"].as_i64().unwrap();
+        assert!(s.claim_script(id).unwrap());
+        s.finish_script(id, &json!({"exit_code":1,"output":null}), "failed", Some("exit 1")).unwrap();
+        // Retry: the row returns to ready at attempt 2, held by backoff.
+        assert_eq!(step(&s, &run.id, "check")["status"], "ready");
+        assert_eq!(step(&s, &run.id, "check")["attempt"], 2);
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "running");
+        assert!(s.script_attempts(true).unwrap().is_empty(), "backoff must hold the script");
+        expire_script_backoff(&s, &run.id, "check");
+        assert_eq!(s.script_attempts(true).unwrap(), vec![id]);
+        assert!(s.claim_script(id).unwrap());
+        s.finish_script(id, &json!({"exit_code":1,"output":null}), "failed", Some("exit 1")).unwrap();
+        assert_eq!(step(&s, &run.id, "check")["status"], "failed");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "failed");
+    }
+
+    #[test]
+    fn script_failure_with_pause_policy_blocks_run() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant")).unwrap();
+        let mut script = json!({"key":"check","kind":"script","command":"/bin/false"});
+        script["failure_policy"] = json!("pause_for_operator");
+        let def = s
+            .create_workflow(
+                &json!({"name":"Script","definition":{"steps":[script]}}),
+                1,
+            )
+            .unwrap();
+        let run = start_checked(&s, dir.path(), &def);
+        let id = step(&s, &run.id, "check")["id"].as_i64().unwrap();
+        assert!(s.claim_script(id).unwrap());
+        s.finish_script(id, &json!({"exit_code":1,"output":null}), "failed", Some("exit 1")).unwrap();
+        assert_eq!(step(&s, &run.id, "check")["status"], "failed");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "blocked");
+        let resumed = s.resume_workflow_run(&run.id, 40).unwrap();
+        assert_eq!(resumed.status, "running");
+        assert_eq!(step(&s, &run.id, "check")["generation"], 2);
+        assert_eq!(step(&s, &run.id, "check")["status"], "ready");
+        let id = step(&s, &run.id, "check")["id"].as_i64().unwrap();
+        assert!(s.claim_script(id).unwrap());
+        s.finish_script(id, &json!({"exit_code":0,"output":null}), "ok", None).unwrap();
+        s.advance_workflow_runs(20).unwrap();
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "completed");
+    }
+
+    #[test]
+    fn resume_after_failure_does_not_rerun_completed_steps() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant")).unwrap();
+        let def = s
+            .create_workflow(
+                &json!({"name":"Resume","definition":{"steps":[mission("a", &[]), mission("b", &["a"])]}}),
+                1,
+            )
+            .unwrap();
+        let run = start(&s, dir.path(), &def);
+        finish(&s, &run.id, "a", "Done");
+        let a_task = step(&s, &run.id, "a")["task_id"].as_i64().unwrap();
+        fail_native(&s, &run.id, "b");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "failed");
+        let resumed = s.resume_workflow_run(&run.id, 40).unwrap();
+        assert_eq!(resumed.status, "running");
+        // The completed step stands on its original row and task; only
+        // the failed step restarts.
+        assert_eq!(step(&s, &run.id, "a")["task_id"].as_i64().unwrap(), a_task);
+        assert_eq!(attempt_count(&s, a_task), 1);
+        finish(&s, &run.id, "b", "Fixed");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "completed");
+        assert_eq!(attempt_count(&s, a_task), 1, "a was never retried");
+    }
+
+    #[test]
+    fn output_schema_mismatch_retries_then_succeeds() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant")).unwrap();
+        let mut a = task("a", &[]);
+        a["retry_limit"] = json!(1);
+        a["output_schema"] = json!({"type":"object","required":["verdict"]});
+        let def = s
+            .create_workflow(
+                &json!({"name":"Typed","definition":{"version":2,"steps":[a]}}),
+                1,
+            )
+            .unwrap();
+        let run = start(&s, dir.path(), &def);
+        let task_id = step(&s, &run.id, "a")["task_id"].as_i64().unwrap();
+        finish(&s, &run.id, "a", "plain text, not JSON");
+        // The mismatch retries the task from scratch instead of failing.
+        assert_eq!(step(&s, &run.id, "a")["status"], "running");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "running");
+        assert_eq!(s.task(task_id).unwrap().status, "open");
+        expire_backoff(&s, task_id);
+        finish(&s, &run.id, "a", "{\"verdict\": \"pass\"}");
+        assert_eq!(step(&s, &run.id, "a")["status"], "done");
         assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "completed");
     }
 

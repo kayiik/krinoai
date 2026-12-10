@@ -1534,6 +1534,48 @@ impl Store {
         Ok(())
     }
 
+    /// Slice 3.5: make a failed workflow task dispatchable again for a
+    /// transient retry. The task returns to open with no owner — auto
+    /// stays set, so the tick re-dispatches it once the backoff expires
+    /// (unlike unassign_task_in, which clears auto). The sessions that
+    /// worked on it are detached (their task_id is cleared) and their
+    /// stale unscoped start/nudge prompts removed, so a later start_run
+    /// cannot re-claim the task through the old session and bypass the
+    /// dispatch backoff gate. Detached sessions stuck in
+    /// needs_you/waiting failed|ended|blocked return to idle, which is
+    /// what a re-bind requires. The result is cleared too: a task that
+    /// failed an output_schema check re-runs from scratch.
+    pub(crate) fn reset_task_for_retry_in(c: &Connection, task: i64, now: i64) -> Result<()> {
+        let sessions = Store::task_current_sessions_in(c, task)?;
+        for session in &sessions {
+            let mut parts = Self::pending_parts_in(c, &session.id)?;
+            parts.retain(|p| !matches!(p.kind.as_str(), "start" | "nudge"));
+            Self::write_pending_in(c, &session.id, &parts)?;
+            c.execute(
+                "UPDATE sessions SET task_id=NULL WHERE id=?1",
+                [&session.id],
+            )?;
+            if session.state == "needs_you"
+                && matches!(
+                    session.waiting.as_deref(),
+                    Some("failed" | "ended" | "blocked")
+                )
+            {
+                c.execute(
+                    "UPDATE sessions SET state='idle',waiting=NULL,updated_at=?2 WHERE id=?1",
+                    params![session.id, now],
+                )?;
+            }
+        }
+        Self::invalidate_task_pending_in(c, &[task], true)?;
+        c.execute(
+            "UPDATE tasks SET status='open',owner_session=NULL,result=NULL,completed_at=NULL,outcome=NULL,updated_at=?2
+             WHERE id=?1 AND status IN ('open','active','blocked','done')",
+            params![task, now],
+        )?;
+        Ok(())
+    }
+
     /// Restore only still-valid work from this failed startup, never from a later run.
     #[cfg(test)]
     pub fn restore_run_pending(&self, run: i64) -> Result<()> {
