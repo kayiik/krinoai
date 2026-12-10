@@ -786,6 +786,13 @@ impl Runner {
             }
         }
         self.store.materialize_routines(now_ms(), &crate::clock::local::OsLocalZone)?;
+        // Slice 3.11: reconcile dispatched external intents before
+        // any retry can act again — a settled receipt confirms the
+        // intent, so the tick never re-executes an effect that
+        // already happened.
+        if let Err(error) = self.store.reconcile_dispatched_intents() {
+            eprintln!("krino: reconciling dispatched external intents failed: {}", error.message);
+        }
         self.dispatch_scripts(max)?;
         // 0. Operator words that reached the inbox just as a run ended go out with the next run.
         for id in self.store.sessions_with_inbox()? {

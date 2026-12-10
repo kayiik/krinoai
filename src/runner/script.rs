@@ -151,8 +151,17 @@ impl Runner {
         for id in self.store.script_attempts(true)? {
             if Self::occupied_slots(&slots,helper.as_deref()) >= max { break; }
             if !self.store.claim_script(id)? { continue; }
+            // Slice 3.11: a retry whose intent is already confirmed
+            // reuses the recorded reference and does not act again.
+            if self.store.reuse_confirmed_script_intent(id)? { continue; }
             let execution = match self.store.launch_script(id, Execution::start) {
                 Ok(x) => x,
+                Err(e) if e.code == "INTENT_ALREADY_CONFIRMED" => {
+                    // Slice 3.11: the effect already happened; settle
+                    // from its recorded reference instead of acting.
+                    let _ = self.store.reuse_confirmed_script_intent(id);
+                    continue;
+                }
                 Err(e) => { self.store.finish_script(id,&Value::Null,"",Some(&e.message))?; continue; }
             };
             let key = format!("script:{id}");
@@ -160,8 +169,12 @@ impl Runner {
                 timed_out:false,draining:false,steered:false,deadline:None,admission:None });
             let runner = self.clone();
             thread::spawn(move || {
-                let (receipt,summary,error) = execution.wait(&runner,id)
+                let (mut receipt,summary,error) = execution.wait(&runner,id)
                     .unwrap_or_else(|e| (json!({"error":e.message}),String::new(),Some(e.message)));
+                // Slice 3.11: script receipts carry the intent key.
+                if let Ok(key) = runner.store.script_intent_key(id) {
+                    receipt["intent_key"] = json!(key);
+                }
                 let mut slots = runner.procs.lock().unwrap();
                 if let Err(e) = runner.store.finish_script(id,&receipt,&summary,error.as_deref()) {
                     eprintln!("krino: settling script attempt {id}: {e}");

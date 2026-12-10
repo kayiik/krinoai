@@ -3,6 +3,7 @@ mod agents;
 mod approvals;
 mod artifacts;
 mod desk;
+mod external_intents;
 mod knowledge;
 mod mail;
 mod onboarding;
@@ -24,6 +25,8 @@ pub use agents::*;
 #[allow(unused_imports)]
 pub use approvals::*;
 pub use artifacts::*;
+#[allow(unused_imports)]
+pub use external_intents::*;
 #[allow(unused_imports)]
 pub use onboarding::*;
 pub use questions::*;
@@ -138,6 +141,23 @@ CREATE INDEX IF NOT EXISTS pending_send_deadlines ON message_intents(deadline) W
 CREATE TABLE IF NOT EXISTS message_receipts(
   request_id TEXT PRIMARY KEY, intent TEXT NOT NULL, session_id TEXT NOT NULL,
   delivery TEXT NOT NULL, assignment TEXT NOT NULL, authority TEXT NOT NULL);
+-- Slice 3.11: external-effect idempotency (ontology p.21/25),
+-- modelled on message_intents. One row per attempt of one step:
+-- the key names the effect, payload_hash is the sha256 of the
+-- payload the key was first prepared with, and status is
+-- prepared | dispatched | confirmed. `external_ref` is the
+-- provider's reference for the effect; `no_lookup` marks a step
+-- whose provider supports neither keys nor lookup, so restart
+-- reconciliation checks before acting instead (for scripts: the
+-- settled receipt). At-least-once with dedup, never exactly-once.
+CREATE TABLE IF NOT EXISTS external_intents(
+  idempotency_key TEXT PRIMARY KEY, run_id TEXT NOT NULL, step_key TEXT NOT NULL,
+  attempt INTEGER NOT NULL, target TEXT NOT NULL, payload_hash TEXT NOT NULL,
+  status TEXT NOT NULL CHECK(status IN ('prepared','dispatched','confirmed')),
+  external_ref TEXT, no_lookup INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS external_intents_run ON external_intents(run_id, step_key, attempt);
+CREATE INDEX IF NOT EXISTS external_intents_dispatched ON external_intents(status) WHERE status='dispatched';
 CREATE TABLE IF NOT EXISTS schedules(
   id TEXT PRIMARY KEY, name TEXT NOT NULL, prompt TEXT NOT NULL, workspace_id INTEGER NOT NULL,
   spec TEXT NOT NULL, every_minutes INTEGER NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,

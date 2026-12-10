@@ -3810,6 +3810,25 @@ impl Store {
         let step = steps.get(key.as_str()).ok_or_else(|| internal("Missing script definition"))?;
         let rows = current_steps(&db, &run.id)?;
         let brief = step_brief_additions(step, &rows, &ancestor_keys(&steps, &key));
+        // Slice 3.11: the external-effect intent is written BEFORE
+        // the call, and marked dispatched while it is in flight.
+        // A confirmed intent never reaches the launch closure:
+        // dispatch_scripts reuses it first, and this is the guard
+        // for any path that did not.
+        if let StepKind::Script { command, args, .. } = &step.kind {
+            let attempt: i64 = db.query_row(
+                "SELECT attempt FROM workflow_step_runs WHERE id=?1", [id], |r| r.get(0))?;
+            let intent_key = external_intent_key(&run.id, &key, attempt);
+            let payload = json!({"command": command, "args": args, "brief": brief.trim_start_matches('\n')});
+            let intent = Store::prepare_external_intent_in(&db, &intent_key, &run.id, &key, attempt, command, &payload, false)?;
+            if intent.status == "confirmed" {
+                return Err(conflict(
+                    "INTENT_ALREADY_CONFIRMED",
+                    "This script step's external effect is already confirmed; reuse its recorded reference instead of running it again",
+                ));
+            }
+            Store::mark_external_intent_dispatched_in(&db, &intent_key, None)?;
+        }
         launch(&step.kind, &workspace, brief.trim_start_matches('\n'))
     }
 
@@ -3833,8 +3852,8 @@ impl Store {
 
     pub(crate) fn finish_script(&self, id: i64, receipt: &Value, summary: &str, error: Option<&str>) -> Result<()> {
         self.tx(|c| {
-            let (run, status, key): (String,String,String) = c.query_row("SELECT run_id,status,step_key FROM workflow_step_runs WHERE id=?1",
-                [id],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+            let (run, status, key, attempt): (String,String,String,i64) = c.query_row("SELECT run_id,status,step_key,attempt FROM workflow_step_runs WHERE id=?1",
+                [id],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
             let output = &receipt["output"];
             let route = output.get("route").and_then(Value::as_str);
             let mut error = error.map(str::to_owned);
@@ -3889,6 +3908,15 @@ impl Store {
                 params![id,status,receipt.to_string(),clip(summary,4000),now])?;
             if status=="done" {
                 set_step_output(c,id,output.get("refs"),route)?;
+                // Slice 3.11: a successful script confirms its
+                // external-effect intent (the receipt is the
+                // provider reference for a local script: exit:0).
+                // A retry after a failure leaves the intent
+                // dispatched — the next attempt gets a new key.
+                let intent_key = external_intent_key(&run, &key, attempt);
+                if intent_in(c, &intent_key)?.is_some() {
+                    Self::confirm_external_intent_in(c, &intent_key, Some("exit:0"))?;
+                }
             }
             if status=="failed" {
                 cancel_steps_in(c,current_steps(c,&run)?.into_values(),now)?;
