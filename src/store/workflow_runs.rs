@@ -69,6 +69,23 @@ pub struct WorkflowStepRunRow {
     pub completed_at: Option<i64>,
     pub refs: Vec<Value>,
     pub route: Option<String>,
+    /// Slice 3.6: which loop iteration this row belongs to (1 outside
+    /// a loop, and 1 for the loop node itself, which tracks the current
+    /// iteration in its own row).
+    pub iteration: i64,
+    /// Slice 3.6: split branch key (the branch index); '' for a row
+    /// that is not a split branch. Branch rows carry a synthetic
+    /// step_key (`<split>:<branch>`) so `current_steps` keeps one row
+    /// per branch.
+    pub branch_key: String,
+    /// Slice 3.6: enclosing loop (for a loop body row) or split (for a
+    /// branch row) step key; None for a top-level step row.
+    pub parent_step_key: Option<String>,
+    /// Slice 3.6: the row's input as JSON — a branch item, or a loop
+    /// iteration's feedback (the previous iteration's body outputs) —
+    /// so a re-materialisation after resume or send-back renders the
+    /// same brief. None for ordinary rows.
+    pub input: Option<Value>,
 }
 
 impl WorkflowStepRunRow {
@@ -77,6 +94,8 @@ impl WorkflowStepRunRow {
             "generation":self.generation,
             "attempt":self.attempt,"status":self.status,"task_id":self.task_id,
             "revises_task_id":self.revises_task_id,
+            "iteration":self.iteration,"branch_key":self.branch_key,
+            "parent_step_key":self.parent_step_key,"input":self.input,
             "mission_code":self.task_id.map(code),"decision_id":self.decision_id,"note":self.note,
             "output_summary":self.output_summary,"refs":self.refs,"route":self.route,
             "created_at":rfc3339(self.created_at),
@@ -108,6 +127,27 @@ fn route_selection(
     definitions: &BTreeMap<&str, &WorkflowStep>,
     members: &BTreeMap<String, BTreeSet<String>>,
 ) -> std::result::Result<Option<BTreeSet<String>>, String> {
+    // Slice 3.6: a wait that timed out onto a successor carries that
+    // successor as its route (it has no routes map); a wait that
+    // completed on its event releases every successor.
+    if let StepKind::Wait { .. } = step.kind {
+        return match route {
+            Some(target) => {
+                let depends_on = definitions
+                    .get(target)
+                    .into_iter()
+                    .flat_map(|t| t.depends_on.iter());
+                match super::workflows::route_target_issue(&step.key, target, depends_on, members) {
+                    Some(reason) => Err(format!(
+                        "Wait {} cannot route to \"{target}\": {reason}",
+                        step.key
+                    )),
+                    None => Ok(Some(BTreeSet::from([target.to_string()]))),
+                }
+            }
+            None => Ok(None),
+        };
+    }
     let Some((routes, default_route)) = step.kind.routing() else { return Ok(None) };
     let (name, targets) = match route.and_then(|r| routes.get(r).map(|t| (r, t))) {
         Some((label, targets)) => (format!("route \"{label}\""), targets.as_slice()),
@@ -390,7 +430,7 @@ pub fn render_step_template(
 }
 
 const RUN_COLS: &str = "id,workflow_id,definition_revision,definition,workspace_id,request_id,inputs,status,error,created_at,updated_at,completed_at";
-const STEP_COLS: &str = "id,run_id,step_key,kind,generation,attempt,status,task_id,decision_id,note,output_summary,created_at,updated_at,completed_at,refs,route,revises_task_id";
+const STEP_COLS: &str = "id,run_id,step_key,kind,generation,attempt,status,task_id,decision_id,note,output_summary,created_at,updated_at,completed_at,refs,route,revises_task_id,iteration,branch_key,parent_step_key,input";
 
 fn json_column<T: serde::de::DeserializeOwned>(r: &rusqlite::Row, i: usize) -> rusqlite::Result<T> {
     serde_json::from_str(&r.get::<_, String>(i)?).map_err(|e| {
@@ -435,6 +475,11 @@ fn step_row(r: &rusqlite::Row) -> rusqlite::Result<WorkflowStepRunRow> {
             rusqlite::Error::FromSqlConversionFailure(14, rusqlite::types::Type::Text, Box::new(e)))).transpose()?.unwrap_or_default(),
         route: r.get(15)?,
         revises_task_id: r.get(16)?,
+        iteration: r.get(17)?,
+        branch_key: r.get(18)?,
+        parent_step_key: r.get(19)?,
+        input: r.get::<_, Option<String>>(20)?.map(|s| serde_json::from_str(&s).map_err(|e|
+            rusqlite::Error::FromSqlConversionFailure(20, rusqlite::types::Type::Text, Box::new(e)))).transpose()?,
     })
 }
 
@@ -471,6 +516,9 @@ fn definition_steps<'a>(steps: &'a [WorkflowStep], out: &mut BTreeMap<&'a str, &
         out.insert(&step.key, step);
         if let StepKind::Parallel { steps } = &step.kind {
             definition_steps(steps, out);
+        }
+        if let StepKind::Loop { body_steps, .. } = &step.kind {
+            definition_steps(body_steps, out);
         }
     }
 }
@@ -520,7 +568,12 @@ fn ancestor_keys(definitions: &BTreeMap<&str, &WorkflowStep>, key: &str) -> BTre
 /// original task); `attempt` is the Attempt counter of the task this row
 /// will bind, which always starts at 1 for a new generation; a transient
 /// retry never inserts a row here. `revises_task_id` is the task the new
-/// task revises, when the previous generation bound one.
+/// task revises, when the previous generation bound one. Slice 3.6:
+/// `iteration` is the loop iteration the row belongs to (1 outside a
+/// loop, and 1 for a fresh loop row — the loop node tracks the current
+/// iteration in its own row); `parent_step_key` is the enclosing loop
+/// for a body row; `input` is the row's input JSON (a loop iteration's
+/// feedback) so a re-materialisation renders the same brief.
 fn insert_step_in(
     c: &Connection,
     run: &str,
@@ -529,6 +582,9 @@ fn insert_step_in(
     attempt: i64,
     revises_task_id: Option<i64>,
     note: Option<&str>,
+    iteration: i64,
+    parent_step_key: Option<&str>,
+    input: Option<&Value>,
     now: i64,
 ) -> Result<()> {
     let kind = match step.kind {
@@ -537,9 +593,34 @@ fn insert_step_in(
         StepKind::Task { .. } => "task",
         StepKind::Parallel { .. } => "parallel",
         StepKind::Gate { .. } => "gate",
+        StepKind::Loop { .. } => "loop",
+        StepKind::Split { .. } => "split",
+        StepKind::Join { .. } => "join",
+        StepKind::Wait { .. } => "wait",
     };
-    c.execute("INSERT INTO workflow_step_runs(run_id,step_key,kind,generation,attempt,status,task_id,decision_id,note,created_at,updated_at,revises_task_id)
-        VALUES(?1,?2,?3,?4,?5,'waiting',NULL,NULL,?6,?7,?7,?8)", params![run,step.key,kind,generation,attempt,note,now,revises_task_id])?;
+    c.execute("INSERT INTO workflow_step_runs(run_id,step_key,kind,generation,attempt,status,task_id,decision_id,note,created_at,updated_at,revises_task_id,iteration,parent_step_key,input)
+        VALUES(?1,?2,?3,?4,?5,'waiting',NULL,NULL,?6,?7,?7,?8,?9,?10,?11)",
+        params![run,step.key,kind,generation,attempt,note,now,revises_task_id,iteration,parent_step_key,input.map(Value::to_string)])?;
+    Ok(())
+}
+
+/// Slice 3.6: insert the row for one split branch. A branch row is a
+/// `task` row with a synthetic step key (`<split>:<branch>`) so
+/// `current_steps` keeps one row per branch, `branch_key` set to the
+/// branch index, and `input` holding the branch item (the value the
+/// branch task renders its brief from, and what a resume re-renders).
+fn insert_branch_row_in(
+    c: &Connection,
+    run: &str,
+    split_key: &str,
+    branch_key: &str,
+    input: &Value,
+    generation: i64,
+    now: i64,
+) -> Result<()> {
+    c.execute("INSERT INTO workflow_step_runs(run_id,step_key,kind,generation,attempt,status,task_id,decision_id,note,created_at,updated_at,revises_task_id,iteration,branch_key,parent_step_key,input)
+        VALUES(?1,?2,'task',?3,1,'waiting',NULL,NULL,NULL,?4,?4,NULL,1,?5,?6,?7)",
+        params![run,format!("{split_key}:{branch_key}"),generation,now,branch_key,split_key,input.to_string()])?;
     Ok(())
 }
 
@@ -616,23 +697,63 @@ fn materialise_task_step_in(
         [run.workspace_id],
         |r| r.get(0),
     )?;
-    let mut brief = render_step_template(brief, &run.inputs, upstream);
+    // Slice 3.6: a branch row renders with its item as
+    // `{{inputs.item}}`; any other row renders with the run inputs
+    // as-is.
+    let inputs;
+    let inputs_ref = match (&row.input, row.branch_key.is_empty()) {
+        (Some(item), false) => {
+            let mut merged = run.inputs.clone();
+            if let Some(object) = merged.as_object_mut() {
+                object.insert("item".to_string(), item.clone());
+            }
+            inputs = merged;
+            &inputs
+        }
+        _ => &run.inputs,
+    };
+    let mut brief = render_step_template(brief, inputs_ref, upstream);
     brief.push_str(&route_brief(step));
-    let ancestors = ancestor_keys(definitions, key);
+    // Slice 3.6: a branch row's ancestors are its split's ancestors —
+    // the synthetic branch key is not a definition step.
+    let ancestor_key = row
+        .parent_step_key
+        .as_deref()
+        .filter(|parent| {
+            definitions
+                .get(*parent)
+                .is_some_and(|other| matches!(other.kind, StepKind::Split { .. }))
+        })
+        .unwrap_or(key);
+    let ancestors = ancestor_keys(definitions, ancestor_key);
     brief.push_str(&refs_block(rows, &ancestors));
     brief.push_str(&operator_decisions_block(&rows, &ancestors));
     if let Some(note) = &row.note {
         brief.push_str("\n\nOperator feedback:\n");
         brief.push_str(note);
     }
+    // Slice 3.6: a loop iteration's feedback is the previous
+    // iteration's body outputs, under the loop's feedback_input label.
+    if row.branch_key.is_empty() {
+        if let Some(loop_key) = row.parent_step_key.as_deref() {
+            if let StepKind::Loop {
+                feedback_input, ..
+            } = &definitions[loop_key].kind
+            {
+                if let (Some(label), Some(feedback)) = (feedback_input, &row.input) {
+                    brief.push_str(&format!("\n\nLoop feedback ({label}):\n{feedback}"));
+                }
+            }
+        }
+    }
     c.execute_batch("SAVEPOINT workflow_materialize")?;
     let created = Store::create_tasks_in(
         c,
         &[NewTask {
             workspace,
-            title: render_step_template(title, &run.inputs, upstream),
+            title: render_step_template(title, inputs_ref, upstream),
             brief,
-            done_when: Some(render_step_template(done_when, &run.inputs, upstream)),
+            done_when: Some(render_step_template(done_when, inputs_ref, upstream)),
             agent_id: Some(agent),
             permissions: permissions.clone(),
             isolation: isolation.clone(),
@@ -648,7 +769,9 @@ fn materialise_task_step_in(
             auto: true,
             created_by: "system".into(),
             origin: Some("workflow".into()),
-            depends_on: ancestor_keys(definitions, key)
+            // Slice 3.6: a branch task depends on the split's ancestors,
+            // not on the synthetic branch key (which has no definition).
+            depends_on: ancestor_keys(definitions, ancestor_key)
                 .iter()
                 .filter_map(|key| rows[key].task_id.map(DepRef::Id))
                 .collect(),
@@ -817,15 +940,18 @@ pub(crate) fn retry_backoff_ms(failed_attempt_no: i64) -> i64 {
 /// The engine's composed move, shared by the tick's tail and the
 /// failure paths that persist a blocker outside the tick: a run may
 /// pass through `running` on its way to an engine-derivable target.
-/// Derived paused/waiting/awaiting_human are still rejected, since
-/// only an operator action or a later slice may produce those.
+/// Slice 3.6 adds `waiting`: a gated or blocked run whose gate cleared
+/// or block resolved may settle into a sleeping wait, so the composed
+/// move covers it too. Derived paused/awaiting_human are still
+/// rejected, since only an operator action or a later slice may
+/// produce those.
 fn validate_engine_move(from: &str, to: &str) -> Result<()> {
     if validate_run_transition(from, to).is_ok() {
         return Ok(());
     }
     if matches!(
         to,
-        "running" | "gate" | "blocked" | "completed" | "failed" | "compensating"
+        "running" | "gate" | "blocked" | "completed" | "failed" | "compensating" | "waiting"
     ) && validate_run_transition(from, "running").is_ok()
         && validate_run_transition("running", to).is_ok()
     {
@@ -893,9 +1019,9 @@ fn record_compensations_in(
             .then(b.id.cmp(&a.id))
     });
     for row in done {
-        let step = definitions
-            .get(row.step_key.as_str())
-            .ok_or_else(|| internal("Missing step definition"))?;
+        // Slice 3.6: branch rows resolve through their synthetic step,
+        // which inherits the split's compensation declaration.
+        let step = effective_step(&definitions, &row);
         let (action, status) = match &step.compensation {
             Some(decl) => (decl.action.clone(), "ran"),
             None => ("none declared".to_string(), "impossible"),
@@ -985,6 +1111,738 @@ fn apply_step_failure_in(
     }
 }
 
+/// The steps a rework of `target` invalidates: the target, its
+/// parallel children when it is a group, and everything downstream of
+/// them. Shared by gate send-back and wait timeout routing.
+fn invalidated_steps(
+    definitions: &BTreeMap<&str, &WorkflowStep>,
+    target: &str,
+) -> BTreeSet<String> {
+    let mut invalidated = BTreeSet::from([target.to_string()]);
+    if let StepKind::Parallel { steps } = &definitions[target].kind {
+        let mut children = BTreeMap::new();
+        definition_steps(steps, &mut children);
+        invalidated.extend(children.keys().map(|key| key.to_string()));
+    }
+    loop {
+        let before = invalidated.len();
+        for (key, step) in definitions {
+            if step
+                .depends_on
+                .iter()
+                .any(|dep| invalidated.contains(dep))
+            {
+                invalidated.insert(key.to_string());
+            }
+        }
+        if invalidated.len() == before {
+            break;
+        }
+    }
+    invalidated
+}
+
+/// Slice 3.6: invalidate `target` and everything downstream of it
+/// (plus the body steps of an invalidated loop, plus the branch rows
+/// of an invalidated split), cancelling the old rows and inserting
+/// fresh generations. A body step re-enters at its loop's current
+/// iteration (keeping that iteration's feedback input) unless the loop
+/// itself was invalidated and restarts at iteration 1. Returns the
+/// keys that would exceed the run's send-back budget, if any — the
+/// caller decides what exceeding it means (a gate decision is
+/// rejected; a wait timeout fails the wait through its policy).
+/// When `enforce_budget` is false the budget is not checked (an
+/// operator override).
+fn rework_from_in(
+    c: &Connection,
+    run: &WorkflowRunRow,
+    definitions: &BTreeMap<&str, &WorkflowStep>,
+    target: &str,
+    note: Option<&str>,
+    now: i64,
+    enforce_budget: bool,
+) -> Result<Vec<String>> {
+    let rows = current_steps(c, &run.id)?;
+    let mut invalidated = invalidated_steps(definitions, target);
+    let mut parents = BTreeMap::new();
+    super::workflows::loop_body_parents(&run.definition.steps, &mut parents);
+    for (body, loop_key) in &parents {
+        if invalidated.contains(loop_key.as_str()) {
+            invalidated.insert(body.clone());
+        }
+    }
+    let limit = run.definition.attempt_limit();
+    let mut over_budget = Vec::new();
+    let mut generations = BTreeMap::new();
+    for key in &invalidated {
+        let row = &rows[key.as_str()];
+        let task_depth = match row.task_id {
+            Some(task) => Store::task_revision_depth_in(c, task)?,
+            None => 0,
+        };
+        let depth = task_depth.max(row.generation);
+        if enforce_budget && depth + 1 > limit {
+            over_budget.push(key.clone());
+            continue;
+        }
+        generations.insert(
+            key.clone(),
+            row.generation
+                .checked_add(1)
+                .ok_or_else(|| internal("Workflow generation overflow"))?,
+        );
+    }
+    if !over_budget.is_empty() {
+        return Ok(over_budget);
+    }
+    cancel_steps_in(
+        c,
+        rows.values()
+            .filter(|row| {
+                invalidated.contains(&row.step_key)
+                    || row
+                        .parent_step_key
+                        .as_deref()
+                        .is_some_and(|parent| invalidated.contains(parent))
+            })
+            .cloned(),
+        now,
+    )?;
+    for (key, generation) in generations {
+        let parent = parents.get(&key).map(String::as_str);
+        let iteration = match parent {
+            Some(loop_key) if invalidated.contains(loop_key) => 1,
+            Some(loop_key) => rows[loop_key].iteration,
+            None => 1,
+        };
+        let input = match parent {
+            Some(loop_key) if !invalidated.contains(loop_key) => rows[&key].input.as_ref(),
+            _ => None,
+        };
+        insert_step_in(
+            c,
+            &run.id,
+            definitions[key.as_str()],
+            generation,
+            1,
+            rows[&key].task_id,
+            note,
+            iteration,
+            parent,
+            input,
+            now,
+        )?;
+    }
+    Ok(vec![])
+}
+
+/// Slice 3.6: the branch rows of one split, in branch order.
+/// The current branch rows of a split — the latest row per branch
+/// key, in branch order. Older generations (a failed branch restarted
+/// by a resume, a reworked split) are history, not live branches: the
+/// split and join must judge only the current rows.
+fn branch_rows_in(
+    c: &Connection,
+    run_id: &str,
+    split_key: &str,
+) -> Result<Vec<WorkflowStepRunRow>> {
+    let mut st = c.prepare(&format!(
+        "SELECT {STEP_COLS} FROM workflow_step_runs WHERE run_id=?1 AND parent_step_key=?2 AND branch_key<>'' ORDER BY id"
+    ))?;
+    let rows = st
+        .query_map(params![run_id, split_key], step_row)?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut latest: BTreeMap<String, WorkflowStepRunRow> = BTreeMap::new();
+    for row in rows {
+        latest.insert(row.branch_key.clone(), row);
+    }
+    // Branch keys are branch indices: order numerically, so branch 10
+    // follows branch 2 rather than branch 1.
+    let mut rows: Vec<WorkflowStepRunRow> = latest.into_values().collect();
+    rows.sort_by_key(|row| {
+        (
+            row.branch_key.parse::<usize>().unwrap_or(usize::MAX),
+            row.branch_key.clone(),
+        )
+    });
+    Ok(rows)
+}
+
+/// Slice 3.6: build the synthetic task step a branch row executes.
+/// The branch definition supplies the role and typed I/O; the split
+/// step supplies the retry limit, failure policy, isolation and
+/// compensation the branch inherits unless it overrides them. The
+/// brief renders at materialisation with the branch item as
+/// `{{inputs.item}}`, so the templates keep the item placeholder.
+fn branch_step_for_row(
+    definitions: &BTreeMap<&str, &WorkflowStep>,
+    row: &WorkflowStepRunRow,
+) -> Option<WorkflowStep> {
+    let split_key = row.parent_step_key.as_deref()?;
+    let split = definitions.get(split_key)?;
+    let StepKind::Split {
+        isolation,
+        ..
+    } = &split.kind else { return None };
+    let index: usize = row.branch_key.parse().ok()?;
+    let defs = split.kind.split_branches();
+    // A heterogeneous split has one definition per index; a
+    // homogeneous split reuses its one definition for every branch.
+    let def = defs.get(index).or_else(|| defs.first()).copied()?;
+    let key = row.step_key.clone();
+    let item_brief = format!(
+        "Branch {} of split {}. Item: {{{{inputs.item}}}}",
+        row.branch_key, split_key
+    );
+    Some(WorkflowStep {
+        key,
+        kind: StepKind::Task {
+            role: def.role.clone(),
+            title: def
+                .title
+                .clone()
+                .unwrap_or_else(|| format!("Branch {} of {}", row.branch_key, split_key)),
+            brief: def.brief.clone().unwrap_or(item_brief),
+            done_when: def
+                .done_when
+                .clone()
+                .unwrap_or_else(|| "The branch output is complete".to_string()),
+            permissions: None,
+            isolation: isolation.clone(),
+            stance: None,
+            extra_addons: vec![],
+            model: None,
+            tool: None,
+            gate_policy: None,
+            constraints: None,
+            routes: BTreeMap::new(),
+            default_route: vec![],
+        },
+        depends_on: split.depends_on.clone(),
+        name: None,
+        failure_policy: def.failure_policy.or(split.failure_policy),
+        retry_limit: def.retry_limit.or(split.retry_limit),
+        compensation: split.compensation.clone(),
+        input_schema: def.input_schema.clone(),
+        output_schema: def.output_schema.clone(),
+    })
+}
+
+/// Slice 3.6: the step a row executes — its definition, or the
+/// synthetic branch step for a split branch row. Every consumer of a
+/// step row's definition (settle, failure policy, compensation) goes
+/// through here so branch rows behave like the task steps they are.
+fn effective_step<'a>(
+    definitions: &'a BTreeMap<&'a str, &'a WorkflowStep>,
+    row: &WorkflowStepRunRow,
+) -> std::borrow::Cow<'a, WorkflowStep> {
+    if !row.branch_key.is_empty() {
+        if let Some(step) = branch_step_for_row(definitions, row) {
+            return std::borrow::Cow::Owned(step);
+        }
+    }
+    std::borrow::Cow::Borrowed(definitions[row.step_key.as_str()])
+}
+
+/// Slice 3.6: one body step's settled output value for a loop
+/// iteration — the task result parsed as JSON when it parses,
+/// otherwise the raw text; a script step's receipt output; a gate's
+/// decision line. Missing or unsettled steps have no value.
+fn loop_body_outputs_in(
+    c: &Connection,
+    run_id: &str,
+    loop_key: &str,
+    body_keys: &[&str],
+    iteration: i64,
+) -> Result<BTreeMap<String, Value>> {
+    let mut outputs = BTreeMap::new();
+    for key in body_keys {
+        let row = c
+            .query_row(
+                &format!("SELECT {STEP_COLS} FROM workflow_step_runs WHERE run_id=?1 AND step_key=?2 AND parent_step_key=?3 AND iteration=?4 ORDER BY id DESC LIMIT 1"),
+                params![run_id, key, loop_key, iteration],
+                step_row,
+            )
+            .optional()?;
+        let Some(row) = row.filter(|row| row.status == "done") else { continue };
+        let value = if let Some(task) = row.task_id {
+            let task = Store::task_in(c, task)?;
+            task.result
+                .as_deref()
+                .map(|result| serde_json::from_str(result).unwrap_or_else(|_| Value::String(result.to_owned())))
+        } else {
+            row.output_summary
+                .as_deref()
+                .map(|summary| Value::String(summary.to_owned()))
+        };
+        if let Some(value) = value {
+            outputs.insert(key.to_string(), value);
+        }
+    }
+    Ok(outputs)
+}
+
+/// Slice 3.6: a loop's `until` over one iteration's body outputs.
+/// Every `all` condition must hold and at least one `any` condition
+/// must hold (an empty list is vacuous). A condition that names a
+/// missing output, or a path into a value that has none, does not hold.
+fn eval_loop_until(until: &super::workflows::LoopUntil, outputs: &BTreeMap<String, Value>) -> bool {
+    let holds = |condition: &super::workflows::LoopCondition| -> bool {
+        let mut value = outputs.get(&condition.step);
+        if let Some(path) = &condition.path {
+            for segment in path.split('.') {
+                value = value.and_then(|v| v.as_object()?.get(segment));
+            }
+        }
+        let Some(value) = value else { return false };
+        if let Some(expected) = &condition.equals {
+            return value == expected;
+        }
+        if let Some(expected) = &condition.not_equals {
+            return value != expected;
+        }
+        if let Some(needle) = &condition.contains {
+            return match (value, needle) {
+                (Value::String(text), Value::String(part)) => text.contains(part.as_str()),
+                (Value::Array(items), item) => items.contains(item),
+                _ => false,
+            };
+        }
+        false
+    };
+    until.all.iter().all(holds) && (until.any.is_empty() || until.any.iter().any(holds))
+}
+
+/// Slice 3.6: the settled output value of one branch row — its task
+/// result parsed as JSON when it parses, otherwise the raw text.
+fn branch_output_value(c: &Connection, row: &WorkflowStepRunRow) -> Result<Value> {
+    let Some(task) = row.task_id else {
+        return Err(internal(format!(
+            "Branch {} settled without a task",
+            row.step_key
+        )));
+    };
+    let task = Store::task_in(c, task)?;
+    Ok(task
+        .result
+        .as_deref()
+        .map(|result| {
+            serde_json::from_str(result).unwrap_or_else(|_| Value::String(result.to_owned()))
+        })
+        .unwrap_or(Value::Null))
+}
+
+/// Slice 3.6: combine settled branch outputs into one joined result.
+/// `verify` collects them as an array in branch order; `reconcile`
+/// merges objects key by key (later branches win), concatenates
+/// arrays, and collects anything else as an array.
+fn reconcile_join_outputs(
+    strategy: super::workflows::JoinStrategy,
+    outputs: &[(String, Value)],
+) -> Value {
+    let values: Vec<Value> = outputs.iter().map(|(_, value)| value.clone()).collect();
+    match strategy {
+        super::workflows::JoinStrategy::Verify => Value::Array(values),
+        super::workflows::JoinStrategy::Reconcile => {
+            if values.iter().all(Value::is_object) {
+                let mut merged = serde_json::Map::new();
+                for value in &values {
+                    if let Some(object) = value.as_object() {
+                        for (key, field) in object {
+                            merged.insert(key.clone(), field.clone());
+                        }
+                    }
+                }
+                Value::Object(merged)
+            } else if values.iter().all(Value::is_array) {
+                let mut merged = Vec::new();
+                for value in &values {
+                    if let Some(items) = value.as_array() {
+                        merged.extend(items.iter().cloned());
+                    }
+                }
+                Value::Array(merged)
+            } else {
+                Value::Array(values)
+            }
+        }
+    }
+}
+
+/// Slice 3.6: the items a split fans out to. A fixed cardinality
+/// yields `{"branch_index": i}` per branch; a fan-out source renders
+/// its template and must parse as a JSON array. The error is a message
+/// for the split's failure policy, not a hard error.
+fn fan_out_items(
+    run: &WorkflowRunRow,
+    step: &WorkflowStep,
+    upstream: &HashMap<String, StepOutput>,
+) -> std::result::Result<Vec<Value>, String> {
+    let StepKind::Split {
+        fan_out_source,
+        cardinality,
+        ..
+    } = &step.kind else {
+        return Err("Not a split step".to_string());
+    };
+    match (fan_out_source, cardinality) {
+        (Some(source), None) => {
+            let rendered = render_step_template(source, &run.inputs, upstream);
+            match serde_json::from_str::<Value>(&rendered) {
+                Ok(Value::Array(items)) => Ok(items),
+                Ok(_) => Err(format!(
+                    "Split {} fan_out_source did not render to a JSON array: {rendered}",
+                    step.key
+                )),
+                Err(error) => Err(format!(
+                    "Split {} fan_out_source did not render to a JSON array: {error}",
+                    step.key
+                )),
+            }
+        }
+        (None, Some(count)) => Ok((0..*count)
+            .map(|index| json!({"branch_index": index}))
+            .collect()),
+        _ => Err(format!(
+            "Split {} needs exactly one of fan_out_source or cardinality",
+            step.key
+        )),
+    }
+}
+
+/// Slice 3.6: wake or time out the sleeping waits of one run (tick
+/// only). For each wait row with an active subscription: a delivered
+/// event completes the wait with the payload as its output; otherwise
+/// a passed deadline follows the wait's `on_timeout` (absent means
+/// escalate). Routing forward completes the wait with the target as
+/// its route, so only that successor is released; routing back reworks
+/// the target like a gate send-back. Escalate keeps the subscription
+/// active — a late event still wakes it — and blocks the run. Sets
+/// `blocker` on escalate/cancel; returns after the first blocker so
+/// one tick carries one verdict.
+fn process_waits_in(
+    c: &Connection,
+    run: &WorkflowRunRow,
+    definitions: &BTreeMap<&str, &WorkflowStep>,
+    members: &BTreeMap<String, BTreeSet<String>>,
+    now: i64,
+    changed: &mut bool,
+    blocker: &mut Option<(&'static str, String)>,
+) -> Result<()> {
+    let rows = steps_in(c, &run.id)?;
+    for row in rows.iter().filter(|row| row.kind == "wait" && row.status == "waiting") {
+        let Some((subscription_id, deadline)) = c
+            .query_row(
+                "SELECT id,deadline_ms FROM event_subscriptions WHERE run_id=?1 AND step_row_id=?2 AND status='active'",
+                params![run.id, row.id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)),
+            )
+            .optional()?
+        else {
+            continue;
+        };
+        // A delivered event wakes the wait, even after its deadline.
+        let delivered: Option<String> = c
+            .query_row(
+                "SELECT payload FROM event_deliveries WHERE subscription_id=?1 ORDER BY delivered_at,id LIMIT 1",
+                [&subscription_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(payload) = delivered {
+            let payload: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
+            let summary = payload
+                .get("summary")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| payload.to_string());
+            let step = definitions[row.step_key.as_str()];
+            // A wait output is validated against its output_schema
+            // when one is declared, like any step output.
+            if let Some(schema) = &step.output_schema {
+                if let Err(error) = super::workflows::validate_against_schema(&payload, schema) {
+                    let reason = format!(
+                        "Wait {} event payload does not satisfy its output_schema: {error}",
+                        row.step_key
+                    );
+                    match apply_step_failure_in(c, run, row, step, None, &reason, now)? {
+                        None => {
+                            *changed = true;
+                            continue;
+                        }
+                        Some((status, reason)) => {
+                            c.execute("UPDATE workflow_step_runs SET status='failed',updated_at=?2,completed_at=?2 WHERE id=?1",
+                                params![row.id, now])?;
+                            *blocker = Some((status, reason));
+                            *changed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            c.execute(
+                "UPDATE event_subscriptions SET status='delivered',delivered_at=?2 WHERE id=?1",
+                params![subscription_id, now],
+            )?;
+            set_step_done(c, row, &summary, now)?;
+            *changed = true;
+            continue;
+        }
+        let Some(deadline) = deadline.filter(|deadline| now >= *deadline) else {
+            continue;
+        };
+        let _ = deadline;
+        let step = definitions[row.step_key.as_str()];
+        let StepKind::Wait {
+            on_timeout,
+            timeout_seconds,
+            ..
+        } = &step.kind
+        else {
+            return Err(internal("Wait row without a wait definition"));
+        };
+        let timeout = on_timeout
+            .clone()
+            .unwrap_or(super::workflows::WaitTimeout::Escalate);
+        let elapsed = timeout_seconds.unwrap_or(0);
+        match timeout {
+            super::workflows::WaitTimeout::Escalate => {
+                // The subscription stays active: a late event still
+                // wakes the wait; the run blocks until it does or the
+                // operator cancels.
+                *blocker = Some((
+                    "blocked",
+                    format!(
+                        "Wait {} timed out after {elapsed}s with no matching event",
+                        row.step_key
+                    ),
+                ));
+                *changed = true;
+                break;
+            }
+            super::workflows::WaitTimeout::Cancel => {
+                c.execute(
+                    "UPDATE event_subscriptions SET status='expired',delivered_at=?2 WHERE id=?1",
+                    params![subscription_id, now],
+                )?;
+                *blocker = Some((
+                    "cancelled",
+                    format!(
+                        "Wait {} timed out after {elapsed}s with no matching event",
+                        row.step_key
+                    ),
+                ));
+                *changed = true;
+                break;
+            }
+            super::workflows::WaitTimeout::Route(target) => {
+                c.execute(
+                    "UPDATE event_subscriptions SET status='expired',delivered_at=?2 WHERE id=?1",
+                    params![subscription_id, now],
+                )?;
+                let is_successor = definitions
+                    .get(target.as_str())
+                    .is_some_and(|other| {
+                        other.depends_on.iter().any(|dep| dep == &row.step_key)
+                    })
+                    && super::workflows::route_target_issue(
+                        &row.step_key,
+                        &target,
+                        definitions[target.as_str()].depends_on.iter(),
+                        members,
+                    )
+                    .is_none();
+                if is_successor {
+                    // Forward: complete the wait with the target as its
+                    // route, so only that successor is released.
+                    set_step_output(c, row.id, None, Some(&target))?;
+                    set_step_done(c, row, &format!("Timed out; routed to {target}"), now)?;
+                    *changed = true;
+                    continue;
+                }
+                // Back: rework the target like a gate send-back. The
+                // wait itself is invalidated with it (it depends on
+                // the target) and re-subscribes on a later tick.
+                let over = rework_from_in(c, run, definitions, &target, None, now, true)?;
+                if !over.is_empty() {
+                    let reason = format!(
+                        "Wait {} timed out; routing back to {target} would exceed max_attempts",
+                        row.step_key
+                    );
+                    match apply_step_failure_in(c, run, row, step, None, &reason, now)? {
+                        None => {
+                            *changed = true;
+                            continue;
+                        }
+                        Some((status, reason)) => {
+                            c.execute("UPDATE workflow_step_runs SET status='failed',updated_at=?2,completed_at=?2 WHERE id=?1",
+                                params![row.id, now])?;
+                            *blocker = Some((status, reason));
+                            *changed = true;
+                            break;
+                        }
+                    }
+                }
+                *changed = true;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The join that collects one split's branches (validated to be
+/// exactly one).
+fn join_for_split<'a>(
+    definitions: &BTreeMap<&'a str, &'a WorkflowStep>,
+    split_key: &str,
+) -> Option<&'a WorkflowStep> {
+    definitions
+        .values()
+        .find(|step| {
+            matches!(step.kind, StepKind::Join { .. })
+                && step.depends_on.iter().any(|dep| dep == split_key)
+        })
+        .copied()
+}
+
+/// What a branch failure resolves to.
+enum BranchFailure {
+    /// A retry was decided; the row stays running.
+    Retry,
+    /// The join absorbs the failure (exclude); the caller marks the
+    /// branch row `excluded` and the run continues.
+    Absorbed,
+    /// The run carries this blocker (the branch's failure policy, or a
+    /// pause); the caller marks the branch row failed.
+    Blocker(&'static str, String),
+}
+
+/// Slice 3.6: a branch task exhausted its retries (or its output
+/// failed its schema, or its task was cancelled). The join that owns
+/// the branch decides, via `on_branch_failure`: `fail` invokes the
+/// branch's failure policy (the split's, unless the branch overrode
+/// it); `exclude` drops the branch from the joined result; `pause`
+/// blocks the run, and resuming re-runs the failed branch.
+fn handle_branch_failure_in(
+    c: &Connection,
+    run: &WorkflowRunRow,
+    row: &WorkflowStepRunRow,
+    step: &WorkflowStep,
+    join: &WorkflowStep,
+    task: Option<i64>,
+    reason: &str,
+    now: i64,
+) -> Result<BranchFailure> {
+    let StepKind::Join {
+        on_branch_failure, ..
+    } = join.kind
+    else {
+        return Err(internal("Branch without a join"));
+    };
+    match on_branch_failure {
+        super::workflows::OnBranchFailure::Fail => {
+            match apply_step_failure_in(c, run, row, step, task, reason, now)? {
+                None => Ok(BranchFailure::Retry),
+                Some((status, reason)) => Ok(BranchFailure::Blocker(status, reason)),
+            }
+        }
+        super::workflows::OnBranchFailure::Exclude => Ok(BranchFailure::Absorbed),
+        super::workflows::OnBranchFailure::Pause => Ok(BranchFailure::Blocker(
+            "blocked",
+            format!(
+                "Branch {} failed: {reason}; the join pauses for the operator",
+                row.step_key
+            ),
+        )),
+    }
+}
+
+/// Slice 3.5/3.6: decide one step failure in the settle loop. Returns
+/// `true` when the caller should break out with a blocker set, `false`
+/// to continue to the next row. A retry leaves the step running; an
+/// absorbed branch failure marks the branch `excluded` and continues;
+/// anything else marks the step failed and sets the blocker.
+#[allow(clippy::too_many_arguments)]
+fn decide_step_failure_in(
+    c: &Connection,
+    run: &WorkflowRunRow,
+    row: &WorkflowStepRunRow,
+    definitions: &BTreeMap<&str, &WorkflowStep>,
+    task: Option<i64>,
+    reason: &str,
+    now: i64,
+    blocker: &mut Option<(&'static str, String)>,
+    changed: &mut bool,
+) -> Result<bool> {
+    let step = effective_step(definitions, row);
+    if row.branch_key.is_empty() {
+        return match apply_step_failure_in(c, run, row, &step, task, reason, now)? {
+            None => {
+                *changed = true;
+                Ok(false)
+            }
+            Some((status, reason)) => {
+                c.execute("UPDATE workflow_step_runs SET status='failed',updated_at=?2,completed_at=?2 WHERE id=?1",
+                    params![row.id, now])?;
+                *blocker = Some((status, reason));
+                *changed = true;
+                Ok(true)
+            }
+        };
+    }
+    let join = join_for_split(definitions, row.parent_step_key.as_deref().unwrap_or(""))
+        .ok_or_else(|| internal("Branch without a join"))?;
+    match handle_branch_failure_in(c, run, row, &step, join, task, reason, now)? {
+        BranchFailure::Retry => {
+            *changed = true;
+            Ok(false)
+        }
+        BranchFailure::Absorbed => {
+            c.execute("UPDATE workflow_step_runs SET status='excluded',note=?2,updated_at=?3,completed_at=?3 WHERE id=?1",
+                params![row.id, format!("Excluded from the join: {reason}"), now])?;
+            *changed = true;
+            Ok(false)
+        }
+        BranchFailure::Blocker(status, reason) => {
+            c.execute("UPDATE workflow_step_runs SET status='failed',updated_at=?2,completed_at=?2 WHERE id=?1",
+                params![row.id, now])?;
+            *blocker = Some((status, reason));
+            *changed = true;
+            Ok(true)
+        }
+    }
+}
+
+/// Slice 3.6: fail a control step (loop, split, join, wait) through
+/// its failure policy. Returns `true` when the caller should break out
+/// with a blocker set, `false` to continue (a retry decision, which
+/// control steps never take — their retry_limit is always 0 — so this
+/// is only a safety net). The row is marked failed here.
+fn fail_control_step_in(
+    c: &Connection,
+    run: &WorkflowRunRow,
+    row: &WorkflowStepRunRow,
+    step: &WorkflowStep,
+    reason: &str,
+    now: i64,
+    blocker: &mut Option<(&'static str, String)>,
+    changed: &mut bool,
+) -> Result<bool> {
+    match apply_step_failure_in(c, run, row, step, None, reason, now)? {
+        None => {
+            *changed = true;
+            Ok(false)
+        }
+        Some((status, reason)) => {
+            c.execute("UPDATE workflow_step_runs SET status='failed',updated_at=?2,completed_at=?2 WHERE id=?1",
+                params![row.id, now])?;
+            *blocker = Some((status, reason));
+            *changed = true;
+            Ok(true)
+        }
+    }
+}
+
 fn advance_run_in(
     c: &Connection,
     run: &WorkflowRunRow,
@@ -992,7 +1850,9 @@ fn advance_run_in(
     settle: bool,
     occupied: &impl Fn(&str) -> bool,
 ) -> Result<bool> {
-    if !matches!(run.status.as_str(), "pending" | "running" | "gate" | "blocked" | "compensating") {
+    // Slice 3.6: waiting runs advance too — their waits wake on an
+    // event or time out on the tick.
+    if !matches!(run.status.as_str(), "pending" | "running" | "gate" | "blocked" | "compensating" | "waiting") {
         return Ok(false);
     }
     if cleanup_pending(c,&run.id)? { return Ok(false); }
@@ -1000,6 +1860,9 @@ fn advance_run_in(
     definition_steps(&run.definition.steps, &mut definitions);
     let mut members = BTreeMap::new();
     super::workflows::group_members(&run.definition.steps, &mut members);
+    // Slice 3.6: loop body step key -> enclosing loop key.
+    let mut parents = BTreeMap::new();
+    super::workflows::loop_body_parents(&run.definition.steps, &mut parents);
     let mut changed = false;
     let mut blocker = None;
     if run.status == "compensating" {
@@ -1057,23 +1920,24 @@ fn advance_run_in(
                 if task_row.status == "open" && task_row.owner_session.is_none() {
                     continue;
                 }
-                match apply_step_failure_in(c, run, row, definitions[row.step_key.as_str()], Some(task), reason, now)? {
-                    // Retry decided: the step stays running; the task
-                    // was reset for re-dispatch after the backoff.
-                    None => {
-                        changed = true;
-                        continue;
-                    }
-                    Some((status, reason)) => {
-                        c.execute("UPDATE workflow_step_runs SET status='failed',updated_at=?2,completed_at=?2 WHERE id=?1",
-                            params![row.id,now])?;
-                        blocker = Some((status, reason));
-                        changed = true;
-                        break;
-                    }
+                // Slice 3.6: a branch failure goes through its join
+                // (`decide_step_failure_in`); any other step failure
+                // goes through its own failure policy.
+                if decide_step_failure_in(c, run, row, &definitions, Some(task), reason, now, &mut blocker, &mut changed)? {
+                    break;
                 }
+                continue;
             }
             if let Some((status, reason)) = mission_state_in(c, task, &accepted)? {
+                // Slice 3.6: a cancelled branch task is a branch
+                // failure — the join decides what happens to it — while
+                // a blocked branch task still blocks the run directly.
+                if !row.branch_key.is_empty() && status == "failed" {
+                    if decide_step_failure_in(c, run, row, &definitions, Some(task), &reason, now, &mut blocker, &mut changed)? {
+                        break;
+                    }
+                    continue;
+                }
                 if row.status != status {
                     c.execute("UPDATE workflow_step_runs SET status=?2,updated_at=?3,completed_at=?4 WHERE id=?1",
                         params![row.id,status,now,(status == "failed").then_some(now)])?;
@@ -1100,8 +1964,10 @@ fn advance_run_in(
                     // JSON validates as that value, otherwise as the raw
                     // string. A mismatch fails the step exactly like a
                     // native failure (slice 3.5 routes it through the
-                    // step's failure policy).
-                    if let Some(schema) = &definitions[row.step_key.as_str()].output_schema {
+                    // step's failure policy; slice 3.6 routes a branch
+                    // mismatch through its join).
+                    let step = effective_step(&definitions, row);
+                    if let Some(schema) = &step.output_schema {
                         let result = task.result.as_deref().ok_or_else(|| {
                             internal("Workflow success needs a result")
                         })?;
@@ -1117,23 +1983,14 @@ fn advance_run_in(
                                 "Step {} output does not satisfy its output_schema: {error}",
                                 row.step_key
                             );
-                            match apply_step_failure_in(c, run, row, definitions[row.step_key.as_str()], Some(task.id), &reason, now)? {
-                                None => {
-                                    changed = true;
-                                    continue;
-                                }
-                                Some((status, reason)) => {
-                                    c.execute("UPDATE workflow_step_runs SET status='failed',updated_at=?2,completed_at=?2 WHERE id=?1",
-                                        params![row.id,now])?;
-                                    blocker = Some((status, reason));
-                                    changed = true;
-                                    break;
-                                }
+                            if decide_step_failure_in(c, run, row, &definitions, Some(task.id), &reason, now, &mut blocker, &mut changed)? {
+                                break;
                             }
+                            continue;
                         }
                     }
                     // Route only a fully settled, accepted attempt; an unmatched label releases nothing.
-                    if let Err(reason) = route_selection(definitions[row.step_key.as_str()], task.route.as_deref(), &definitions, &members) {
+                    if let Err(reason) = route_selection(&step, task.route.as_deref(), &definitions, &members) {
                         c.execute("UPDATE workflow_step_runs SET status='failed',updated_at=?2,completed_at=?2 WHERE id=?1",
                             params![row.id,now])?;
                         blocker = Some(("failed", reason));
@@ -1162,6 +2019,12 @@ fn advance_run_in(
                     }
                 }
             }
+        }
+        // Slice 3.6: wake or time out sleeping waits. A wait that
+        // wakes (or times out onto a successor) leaves no blocker, so
+        // the walk below releases its successors in the same tick.
+        if blocker.is_none() {
+            process_waits_in(c, run, &definitions, &members, now, &mut changed, &mut blocker)?;
         }
     } else if run.status == "blocked" {
         return Ok(false);
@@ -1200,7 +2063,13 @@ fn advance_run_in(
                     _ => step.depends_on.iter().collect(),
                 };
                 // A blocked row without a mission is retryable pending work, exactly like a waiting one.
-                let pending = row.status == "waiting" || (row.status == "blocked" && row.task_id.is_none());
+                // Slice 3.6: a running loop or split is also pending for
+                // evaluation — a loop re-enters its body or exits, a
+                // split completes once its branches settle.
+                let pending = row.status == "waiting"
+                    || (row.status == "blocked" && row.task_id.is_none())
+                    || (matches!(step.kind, StepKind::Loop { .. } | StepKind::Split { .. })
+                        && row.status == "running");
                 if pending && (unselected.contains(*key) || (settled && !votes.is_empty()
                     && votes.iter().all(|dep| rows[*dep].status == "skipped")))
                 {
@@ -1215,6 +2084,15 @@ fn advance_run_in(
                     || (!votes.is_empty() && !votes.iter().any(|dep| rows[*dep].status == "done"))
                 {
                     continue;
+                }
+                // Slice 3.6: a loop body step only moves while its loop
+                // is running; before the loop starts (or after it exits)
+                // it waits. The skip branch above still applies, so a
+                // routed loop cannot strand its body.
+                if let Some(loop_key) = parents.get(*key) {
+                    if rows[loop_key.as_str()].status != "running" {
+                        continue;
+                    }
                 }
                 match &step.kind {
                     StepKind::Script { .. } => {
@@ -1307,8 +2185,431 @@ fn advance_run_in(
                         c.execute("UPDATE workflow_step_runs SET status='gate',decision_id=?2,updated_at=?3 WHERE id=?1",
                             params![row.id,new_uuid(),now])?;
                     }
+                    StepKind::Loop { body_steps, until, max_iterations, feedback_input, .. } => {
+                        if row.status == "waiting" {
+                            // First entry: iteration 1 body rows already
+                            // exist from run start; the loop starts running.
+                            c.execute("UPDATE workflow_step_runs SET status='running',updated_at=?2 WHERE id=?1",
+                                params![row.id, now])?;
+                        } else {
+                            // Running: an iteration completes only when
+                            // every body step of this iteration settled.
+                            // A failed body step is not settled — the
+                            // run is blocked on it until the operator
+                            // resumes, and the loop must not evaluate
+                            // `until` over a partial iteration.
+                            let current: Vec<&WorkflowStepRunRow> = rows
+                                .values()
+                                .filter(|body| {
+                                    body.parent_step_key.as_deref() == Some(*key)
+                                        && body.iteration == row.iteration
+                                })
+                                .collect();
+                            if current.len() != body_steps.len()
+                                || current.iter().any(|body| {
+                                    !matches!(body.status.as_str(), "done" | "skipped" | "excluded")
+                                })
+                            {
+                                continue;
+                            }
+                            let body_keys: Vec<&str> =
+                                body_steps.iter().map(|s| s.key.as_str()).collect();
+                            let body_outputs = loop_body_outputs_in(
+                                c, &run.id, key, &body_keys, row.iteration,
+                            )?;
+                            let feedback = feedback_input.as_ref().map(|_| {
+                                Value::Object(body_outputs.clone().into_iter().collect())
+                            });
+                            let holds = eval_loop_until(until, &body_outputs);
+                            let value =
+                                Value::Object(body_outputs.into_iter().collect());
+                            if holds {
+                                // Exit: the loop's output is the final
+                                // iteration's body outputs as one object.
+                                if let Some(schema) = &step.output_schema {
+                                    if let Err(error) = super::workflows::validate_against_schema(&value, schema) {
+                                        let reason = format!("Loop {key} output does not satisfy its output_schema: {error}");
+                                        if fail_control_step_in(c, run, row, step, &reason, now, &mut blocker, &mut changed)? {
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                }
+                                set_step_done(c, row, &value.to_string(), now)?;
+                            } else if row.iteration >= *max_iterations as i64 {
+                                // Hitting max_iterations follows the
+                                // step's failure policy.
+                                let reason = format!("Loop {key} hit max_iterations {max_iterations} without until holding");
+                                if fail_control_step_in(c, run, row, step, &reason, now, &mut blocker, &mut changed)? {
+                                    break;
+                                }
+                                continue;
+                            } else {
+                                // Next iteration: fresh body rows at
+                                // iteration + 1, carrying the previous
+                                // iteration's outputs as feedback when
+                                // the loop declares a feedback_input.
+                                let next = row.iteration + 1;
+                                c.execute("UPDATE workflow_step_runs SET iteration=?2,updated_at=?3 WHERE id=?1",
+                                    params![row.id, next, now])?;
+                                for body in body_steps {
+                                    insert_step_in(c, &run.id, body, 1, 1, None, None, next, Some(key), feedback.as_ref(), now)?;
+                                }
+                            }
+                        }
+                    }
+                    StepKind::Split { .. } => {
+                        if row.status == "waiting" {
+                            // Fan out, once: if branch rows already
+                            // exist the split fanned out on an earlier
+                            // tick and only needs to start running.
+                            let existing = branch_rows_in(c, &run.id, key)?;
+                            if !existing.is_empty() {
+                                c.execute("UPDATE workflow_step_runs SET status='running',updated_at=?2 WHERE id=?1",
+                                    params![row.id, now])?;
+                            } else {
+                                match fan_out_items(run, step, &upstream) {
+                                    Ok(items) if items.is_empty() => {
+                                        match step.kind.effective_on_empty() {
+                                            super::workflows::SplitOnEmpty::SkipJoin => {
+                                                set_step_done(c, row, &json!({"branches": [], "on_empty": "skip_join"}).to_string(), now)?;
+                                            }
+                                            super::workflows::SplitOnEmpty::Fail => {
+                                                let reason = format!("Split {key} fanned out to zero items");
+                                                if fail_control_step_in(c, run, row, step, &reason, now, &mut blocker, &mut changed)? {
+                                                    break;
+                                                }
+                                                continue;
+                                            }
+                                            super::workflows::SplitOnEmpty::Pause => {
+                                                c.execute("UPDATE workflow_step_runs SET status='blocked',updated_at=?2 WHERE id=?1",
+                                                    params![row.id, now])?;
+                                                blocker = Some(("blocked", format!("Split {key} fanned out to zero items; on_empty is pause")));
+                                                changed = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    Ok(items) => {
+                                        // A heterogeneous split needs
+                                        // one branch definition per item;
+                                        // a homogeneous split reuses its
+                                        // one definition for every item.
+                                        let defs = step.kind.split_branches();
+                                        if defs.len() > 1 && items.len() != defs.len() {
+                                            let reason = format!(
+                                                "Split {key} fanned out to {} items for {} branch definitions",
+                                                items.len(),
+                                                defs.len()
+                                            );
+                                            if fail_control_step_in(c, run, row, step, &reason, now, &mut blocker, &mut changed)? {
+                                                break;
+                                            }
+                                            continue;
+                                        }
+                                        // A branch input that fails its
+                                        // input_schema fails the split
+                                        // through its failure policy.
+                                        let mut invalid = None;
+                                        for (index, item) in items.iter().enumerate() {
+                                            let def = defs
+                                                .get(index)
+                                                .copied()
+                                                .or_else(|| defs.first().copied());
+                                            if let Some(schema) = def.and_then(|def| def.input_schema.as_ref()) {
+                                                if let Err(error) = super::workflows::validate_against_schema(item, schema) {
+                                                    invalid = Some(format!(
+                                                        "Split {key} branch {index} input does not satisfy its input_schema: {error}"
+                                                    ));
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if let Some(reason) = invalid {
+                                            if fail_control_step_in(c, run, row, step, &reason, now, &mut blocker, &mut changed)? {
+                                                break;
+                                            }
+                                            continue;
+                                        }
+                                        for (index, item) in items.iter().enumerate() {
+                                            insert_branch_row_in(c, &run.id, key, &index.to_string(), item, 1, now)?;
+                                        }
+                                        c.execute("UPDATE workflow_step_runs SET status='running',updated_at=?2 WHERE id=?1",
+                                            params![row.id, now])?;
+                                    }
+                                    Err(reason) => {
+                                        if fail_control_step_in(c, run, row, step, &reason, now, &mut blocker, &mut changed)? {
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                        } else {
+                            // Running: complete once every branch
+                            // settled. A failed branch is not settled —
+                            // the run is blocked on it until the
+                            // operator resumes, and the split must not
+                            // complete without it.
+                            let branches = branch_rows_in(c, &run.id, key)?;
+                            if branches.iter().any(|branch| {
+                                !matches!(branch.status.as_str(), "done" | "skipped" | "excluded")
+                            }) {
+                                continue;
+                            }
+                            let value = json!({
+                                "branches": branches.iter().map(|branch| branch.branch_key.clone()).collect::<Vec<_>>(),
+                                "excluded": branches.iter().filter(|branch| branch.status == "excluded").map(|branch| branch.branch_key.clone()).collect::<Vec<_>>(),
+                            });
+                            if let Some(schema) = &step.output_schema {
+                                if let Err(error) = super::workflows::validate_against_schema(&value, schema) {
+                                    let reason = format!("Split {key} output does not satisfy its output_schema: {error}");
+                                    if fail_control_step_in(c, run, row, step, &reason, now, &mut blocker, &mut changed)? {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                            }
+                            set_step_done(c, row, &value.to_string(), now)?;
+                        }
+                    }
+                    StepKind::Join { strategy, result_schema, .. } => {
+                        // The split this join collects (validated:
+                        // exactly one).
+                        let split_key = step
+                            .depends_on
+                            .iter()
+                            .find(|dep| {
+                                definitions
+                                    .get(dep.as_str())
+                                    .is_some_and(|other| matches!(other.kind, StepKind::Split { .. }))
+                            })
+                            .ok_or_else(|| {
+                                internal(format!("Join {key} has no split to collect"))
+                            })?;
+                        let split_step = definitions[split_key.as_str()];
+                        let branches = branch_rows_in(c, &run.id, split_key)?;
+                        if branches.is_empty() {
+                            // Zero branches: the split's on_empty already
+                            // decided what happens. SkipJoin completes the
+                            // join with the empty result — verify gives
+                            // [], reconcile gives {} — so the steps after
+                            // the join still run. A skipped join would
+                            // strand them: the walk skips any step whose
+                            // prerequisites are all skipped.
+                            match split_step.kind.effective_on_empty() {
+                                super::workflows::SplitOnEmpty::SkipJoin => {
+                                    let joined = reconcile_join_outputs(*strategy, &[]);
+                                    if let Some(schema) = result_schema {
+                                        if let Err(error) = super::workflows::validate_against_schema(&joined, schema) {
+                                            let reason = format!("Join {key} result does not satisfy its result_schema: {error}");
+                                            if fail_control_step_in(c, run, row, step, &reason, now, &mut blocker, &mut changed)? {
+                                                break;
+                                            }
+                                            continue;
+                                        }
+                                    }
+                                    if let Some(schema) = &step.output_schema {
+                                        if let Err(error) = super::workflows::validate_against_schema(&joined, schema) {
+                                            let reason = format!("Join {key} result does not satisfy its output_schema: {error}");
+                                            if fail_control_step_in(c, run, row, step, &reason, now, &mut blocker, &mut changed)? {
+                                                break;
+                                            }
+                                            continue;
+                                        }
+                                    }
+                                    set_step_done(c, row, &joined.to_string(), now)?;
+                                }
+                                super::workflows::SplitOnEmpty::Fail => {
+                                    let reason = format!("Join {key} has no branches to collect");
+                                    if fail_control_step_in(c, run, row, step, &reason, now, &mut blocker, &mut changed)? {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                super::workflows::SplitOnEmpty::Pause => {
+                                    c.execute("UPDATE workflow_step_runs SET status='blocked',updated_at=?2 WHERE id=?1",
+                                        params![row.id, now])?;
+                                    blocker = Some(("blocked", format!("Join {key} has no branches to collect; the split paused for the operator")));
+                                    changed = true;
+                                    break;
+                                }
+                            }
+                        } else {
+                            let mut outputs: Vec<(String, Value)> = Vec::new();
+                            let mut excluded: Vec<String> = Vec::new();
+                            for branch in &branches {
+                                match branch.status.as_str() {
+                                    "done" => outputs.push((
+                                        branch.branch_key.clone(),
+                                        branch_output_value(c, branch)?,
+                                    )),
+                                    "skipped" => {}
+                                    "excluded" => excluded.push(branch.branch_key.clone()),
+                                    // A failed or unsettled branch reaches
+                                    // the join only when its failure was
+                                    // never decided — fail closed.
+                                    other => {
+                                        return Err(internal(format!(
+                                            "Join {key} reached with {other} branch {}",
+                                            branch.branch_key
+                                        )));
+                                    }
+                                }
+                            }
+                            let joined = reconcile_join_outputs(*strategy, &outputs);
+                            if let Some(schema) = result_schema {
+                                if let Err(error) = super::workflows::validate_against_schema(&joined, schema) {
+                                    let reason = format!("Join {key} result does not satisfy its result_schema: {error}");
+                                    if fail_control_step_in(c, run, row, step, &reason, now, &mut blocker, &mut changed)? {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                            }
+                            if let Some(schema) = &step.output_schema {
+                                if let Err(error) = super::workflows::validate_against_schema(&joined, schema) {
+                                    let reason = format!("Join {key} result does not satisfy its output_schema: {error}");
+                                    if fail_control_step_in(c, run, row, step, &reason, now, &mut blocker, &mut changed)? {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                            }
+                            if !excluded.is_empty() {
+                                Store::audit_in(
+                                    c,
+                                    "system",
+                                    "workflow.join_excluded",
+                                    &run.id,
+                                    &json!({"step_key": key, "excluded": excluded}).to_string(),
+                                )?;
+                            }
+                            set_step_done(c, row, &joined.to_string(), now)?;
+                        }
+                    }
+                    StepKind::Wait { event_key, correlation_key, timeout_seconds, .. } => {
+                        // Subscribe once per step row; the row stays
+                        // 'waiting' while it sleeps. An existing
+                        // subscription (any status) means this row
+                        // already subscribed — re-subscribing after a
+                        // timeout would re-arm the wait.
+                        let subscribed: bool = c.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM event_subscriptions WHERE run_id=?1 AND step_row_id=?2)",
+                            params![run.id, row.id],
+                            |r| r.get(0),
+                        )?;
+                        if subscribed {
+                            continue;
+                        }
+                        let event_key = render_step_template(event_key, &run.inputs, &upstream);
+                        let correlation_key = correlation_key
+                            .as_deref()
+                            .map(|template| render_step_template(template, &run.inputs, &upstream));
+                        let deadline =
+                            timeout_seconds.map(|seconds| now + (seconds as i64) * 1000);
+                        c.execute(
+                            "INSERT INTO event_subscriptions(id,run_id,step_row_id,step_key,event_key,correlation_key,deadline_ms,status,created_at,delivered_at) VALUES(?1,?2,?3,?4,?5,?6,?7,'active',?8,NULL)",
+                            params![new_uuid(), run.id, row.id, *key, event_key, correlation_key, deadline, now],
+                        )?;
+                    }
                 }
                 progressed = true;
+            }
+            if blocker.is_none() {
+                // Slice 3.6: branch rows are not definition steps, so
+                // the walk above never materialises them. A waiting
+                // branch row whose split is running gets its task here,
+                // with the same role binding and blocking as a task step.
+                let branch_rows = current_steps(c, &run.id)?;
+                let branch_upstream = outputs(&branch_rows);
+                for branch in branch_rows
+                    .values()
+                    .filter(|row| !row.branch_key.is_empty() && row.status == "waiting")
+                {
+                    let Some(split_key) = branch.parent_step_key.as_deref() else {
+                        continue;
+                    };
+                    let Some(split_row) = branch_rows.get(split_key) else {
+                        continue;
+                    };
+                    if split_row.status != "running" {
+                        continue;
+                    }
+                    let Some(step) = branch_step_for_row(&definitions, branch) else {
+                        continue;
+                    };
+                    let StepKind::Task {
+                        role,
+                        title,
+                        brief,
+                        done_when,
+                        isolation,
+                        ..
+                    } = &step.kind
+                    else {
+                        continue;
+                    };
+                    let created = (|| {
+                        let agent = resolve_workflow_role_in(c, role)?;
+                        materialise_task_step_in(
+                            c,
+                            run,
+                            branch,
+                            &step,
+                            &branch.step_key,
+                            &definitions,
+                            &branch_rows,
+                            &branch_upstream,
+                            agent.id,
+                            title,
+                            brief,
+                            done_when,
+                            &None,
+                            isolation,
+                            &None,
+                            &None,
+                            &None,
+                            &[],
+                            now,
+                        )
+                    })();
+                    match created {
+                        Ok(StepMaterialise::Created(_)) => {
+                            progressed = true;
+                        }
+                        Ok(StepMaterialise::Blocked(reason)) => {
+                            if branch.status != "blocked" {
+                                c.execute("UPDATE workflow_step_runs SET status='blocked',updated_at=?2 WHERE id=?1",
+                                    params![branch.id, now])?;
+                                changed = true;
+                            }
+                            blocker = Some(("blocked", reason));
+                            break;
+                        }
+                        Err(error)
+                            if matches!(
+                                (error.status, error.code.as_str()),
+                                (400, "BAD_REQUEST") | (404, "NOT_FOUND")
+                            ) =>
+                        {
+                            if branch.status != "blocked" {
+                                c.execute("UPDATE workflow_step_runs SET status='blocked',updated_at=?2 WHERE id=?1",
+                                    params![branch.id, now])?;
+                                changed = true;
+                            }
+                            blocker = Some((
+                                "blocked",
+                                format!(
+                                    "Branch {} cannot bind its role: {error}",
+                                    branch.step_key
+                                ),
+                            ));
+                            break;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
             }
             changed |= progressed;
             if !progressed || blocker.is_some() {
@@ -1319,10 +2620,22 @@ fn advance_run_in(
     let rows = current_steps(c, &run.id)?;
     let status = if let Some((status, _)) = &blocker {
         *status
-    } else if rows.values().all(|row| matches!(row.status.as_str(), "done" | "skipped")) {
+    } else if rows.values().all(|row| matches!(row.status.as_str(), "done" | "skipped" | "excluded")) {
         "completed"
     } else if rows.values().any(|row| row.status == "gate") {
         "gate"
+    } else if rows
+        .values()
+        .all(|row| !matches!(row.status.as_str(), "running" | "ready" | "blocked" | "gate"))
+        && c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM event_subscriptions WHERE run_id=?1 AND status='active')",
+            [&run.id],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        // Slice 3.6: nothing is executing and a wait is sleeping — the
+        // run waits on its event, consuming nothing.
+        "waiting"
     } else {
         "running"
     };
@@ -1333,13 +2646,13 @@ fn advance_run_in(
     // state, so gate -> running -> completed is two legal moves, not one
     // illegal jump. Accept the composed move, but only for the states the
     // engine can derive (running/gate/blocked/completed/failed/
-    // compensating): a derived paused/waiting/awaiting_human is still
+    // compensating/waiting): a derived paused/awaiting_human is still
     // rejected, since only an operator action or a later slice may
     // produce those.
     if status != run.status {
         validate_engine_move(&run.status, status)?;
     }
-    if status == "failed" || status == "compensating" {
+    if status == "failed" || status == "compensating" || status == "cancelled" {
         cancel_steps_in(c, rows.into_values(), now)?;
     }
     if changed || run.status != status || run.error != error {
@@ -1350,7 +2663,7 @@ fn advance_run_in(
                 status,
                 error,
                 now,
-                matches!(status, "completed" | "failed").then_some(now)
+                matches!(status, "completed" | "failed" | "cancelled").then_some(now)
             ],
         )?;
         Store::audit_in(
@@ -1376,6 +2689,15 @@ fn cancel_steps_in(
     now: i64,
 ) -> Result<()> {
     for row in rows {
+        // Slice 3.6: a cancelled wait row's subscription is cancelled
+        // with it — otherwise an event for the dead row could deliver
+        // into a subscription nothing will ever wake from.
+        if row.kind == "wait" {
+            c.execute(
+                "UPDATE event_subscriptions SET status='cancelled' WHERE run_id=?1 AND step_row_id=?2 AND status='active'",
+                params![row.run_id, row.id],
+            )?;
+        }
         if let Some(task) = row.task_id.filter(|_| row.status != "done") {
             let team = Store::task_tree_ids_in(c, task)?;
             // A completed report may still have a live native reservation or taskless children.
@@ -1396,7 +2718,7 @@ fn cancel_steps_in(
         }
         if row.kind == "script" && matches!(row.status.as_str(), "running" | "waiting_for_cleanup" | "cancelling") {
             c.execute("UPDATE workflow_step_runs SET status='cancelling',updated_at=?2 WHERE id=?1",params![row.id,now])?;
-        } else if !matches!(row.status.as_str(), "done" | "failed" | "skipped") {
+        } else if !matches!(row.status.as_str(), "done" | "failed" | "skipped" | "excluded") {
             c.execute("UPDATE workflow_step_runs SET status='cancelled',decision_id=NULL,updated_at=?2,completed_at=?2 WHERE id=?1",
                 params![row.id,now])?;
         }
@@ -1605,10 +2927,37 @@ impl Store {
             Store::close_task_attempt_in(c, task, now, None, Some(message), "failed")?;
             let mut definitions = BTreeMap::new();
             definition_steps(&run.definition.steps, &mut definitions);
-            let step = definitions
-                .get(step_key.as_str())
-                .ok_or_else(|| internal("Missing step definition"))?;
-            match apply_step_failure_in(c, &run, &row, step, Some(task), message, now)? {
+            let step = effective_step(&definitions, &row);
+            if !row.branch_key.is_empty() {
+                // Slice 3.6: a branch launch failure goes through its
+                // join, like any branch failure.
+                let join = join_for_split(
+                    &definitions,
+                    row.parent_step_key.as_deref().unwrap_or(""),
+                )
+                .ok_or_else(|| internal("Branch without a join"))?;
+                return match handle_branch_failure_in(
+                    c, &run, &row, &step, join, Some(task), message, now,
+                )? {
+                    BranchFailure::Retry => Ok(true),
+                    BranchFailure::Absorbed => {
+                        c.execute(
+                            "UPDATE workflow_step_runs SET status='excluded',note=?2,updated_at=?3,completed_at=?3 WHERE id=?1",
+                            params![step_run_id, format!("Excluded from the join: {message}"), now],
+                        )?;
+                        Ok(true)
+                    }
+                    BranchFailure::Blocker(status, reason) => {
+                        c.execute(
+                            "UPDATE workflow_step_runs SET status='failed',updated_at=?2,completed_at=?2 WHERE id=?1",
+                            params![step_run_id, now],
+                        )?;
+                        persist_run_blocker_in(c, &run, status, &reason, now)?;
+                        Ok(true)
+                    }
+                };
+            }
+            match apply_step_failure_in(c, &run, &row, &step, Some(task), message, now)? {
                 None => Ok(true),
                 Some((status, reason)) => {
                     c.execute(
@@ -1817,7 +3166,14 @@ impl Store {
                 params![id,workflow.id,workflow.revision,serde_json::to_string(&workflow.definition)?,workspace_id,request_id,inputs.to_string(),now_ms])?;
             let mut definitions = BTreeMap::new();
             definition_steps(&workflow.definition.steps, &mut definitions);
-            for step in definitions.values() { insert_step_in(c, &id, step, 1, 1, None, None, now_ms)?; }
+            // Slice 3.6: loop body rows start at iteration 1 under their
+            // loop; every other row is a top-level row.
+            let mut parents = BTreeMap::new();
+            super::workflows::loop_body_parents(&workflow.definition.steps, &mut parents);
+            for step in definitions.values() {
+                insert_step_in(c, &id, step, 1, 1, None, None, 1,
+                    parents.get(step.key.as_str()).map(String::as_str), None, now_ms)?;
+            }
             advance_run_in(c, &run_in(c, &id)?, now_ms, false, &|_| false)?;
             Self::audit_in(c, "operator", "workflow.start", &id, &json!({"workflow_id":workflow_id,"request_id":request_id}).to_string())?;
             run_in(c, &id)
@@ -1836,13 +3192,14 @@ impl Store {
         occupied: impl Fn(&str) -> bool,
     ) -> Result<usize> {
         let count = self.tx(|c| {
-            // Paused, failed, waiting and awaiting_human runs are not
-            // advanced by the tick: paused and failed runs move only on
-            // an operator resume, and the other states have no producer
-            // yet (later slices). A compensating run IS advanced: its
-            // pass-2 finalisation runs here (see advance_run_in).
-            // See also the tick() comment in runner.
-            let mut st = c.prepare(&format!("SELECT {RUN_COLS} FROM workflow_runs WHERE status IN ('pending','running','gate','blocked','compensating') ORDER BY created_at,id"))?;
+            // Paused, failed and awaiting_human runs are not advanced
+            // by the tick: paused and failed runs move only on an
+            // operator resume, and awaiting_human has no producer yet
+            // (a later slice). A waiting run IS advanced: its waits
+            // wake on an event or time out here. A compensating run IS
+            // advanced: its pass-2 finalisation runs here (see
+            // advance_run_in). See also the tick() comment in runner.
+            let mut st = c.prepare(&format!("SELECT {RUN_COLS} FROM workflow_runs WHERE status IN ('pending','running','gate','blocked','compensating','waiting') ORDER BY created_at,id"))?;
             let rows = st.query_map([], run_row)?.collect::<std::result::Result<Vec<_>, _>>()?;
             let mut changed = 0;
             for row in rows {
@@ -1854,6 +3211,53 @@ impl Store {
             self.notify();
         }
         Ok(count)
+    }
+
+    /// Slice 3.6: deliver one event into the wait subscriptions.
+    /// `event_id` is the emitter's id for the event; a re-delivery of
+    /// the same id for the same subscription is ignored (the dedup).
+    /// An event matches a subscription when the event_key matches and
+    /// the subscription's correlation_key is absent or equal to the
+    /// event's. Only active subscriptions match — a delivered, expired
+    /// or cancelled subscription never wakes twice. Returns the run ids
+    /// that received the event; the tick wakes their waits. The full
+    /// bus (Connection sources, triggers, operator injection) arrives
+    /// in slice 3.9; this is the internal entry point it will use.
+    pub(crate) fn emit_workflow_event(
+        &self,
+        event_key: &str,
+        correlation_key: Option<&str>,
+        event_id: &str,
+        payload: &Value,
+    ) -> Result<Vec<String>> {
+        let runs = self.tx(|c| {
+            let mut st = c.prepare(
+                "SELECT id,run_id FROM event_subscriptions WHERE event_key=?1 AND status='active'
+                 AND (correlation_key IS NULL OR correlation_key=?2)",
+            )?;
+            let subscriptions = st
+                .query_map(params![event_key, correlation_key], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            drop(st);
+            let now = now_ms();
+            let mut runs = Vec::new();
+            for (id, run_id) in subscriptions {
+                let inserted = c.execute(
+                    "INSERT OR IGNORE INTO event_deliveries(subscription_id,event_id,payload,delivered_at) VALUES(?1,?2,?3,?4)",
+                    params![id, event_id, payload.to_string(), now],
+                )?;
+                if inserted == 1 {
+                    runs.push(run_id);
+                }
+            }
+            Ok(runs)
+        })?;
+        if !runs.is_empty() {
+            self.notify();
+        }
+        Ok(runs)
     }
 
     pub fn decide_workflow_gate(
@@ -1937,52 +3341,27 @@ impl Store {
                     if !send_back_targets.contains(target_step) {
                         return Err(bad("Send-back target must be declared by this gate"));
                     }
-                    let mut invalidated = BTreeSet::from([target_step.as_str()]);
-                    if let StepKind::Parallel { steps } = &definitions[target_step.as_str()].kind {
-                        let mut children = BTreeMap::new();
-                        definition_steps(steps, &mut children);
-                        invalidated.extend(children.keys().copied());
-                    }
-                    loop {
-                        let before = invalidated.len();
-                        for (key, step) in &definitions {
-                            if step.depends_on.iter().any(|dep| invalidated.contains(dep.as_str())) {
-                                invalidated.insert(key);
-                            }
-                        }
-                        if invalidated.len() == before { break; }
-                    }
                     // Slice 3.3: a send-back is feedback-driven rework,
-                    // so it bumps the TASK, not the attempt. Each
-                    // invalidated step starts a new generation at attempt
-                    // 1, and the new task revises the task the old row
-                    // bound (the feedback travels as the row note, already
-                    // appended to the new brief on materialisation). The
-                    // max_attempts budget counts rework: the new
-                    // generation (or, for a mission step, the new task's
-                    // revision depth — the two track each other) must stay
-                    // within the limit, exactly as the old attempt counter
-                    // did. Taskless steps count generations; migrated rows
-                    // count whichever is larger, so old send-backs keep
-                    // counting.
-                    let limit = run.definition.attempt_limit();
-                    let mut generations = BTreeMap::new();
-                    for key in &invalidated {
-                        let row = &rows[*key];
-                        let task_depth = match row.task_id {
-                            Some(task) => Store::task_revision_depth_in(c, task)?,
-                            None => 0,
-                        };
-                        let depth = task_depth.max(row.generation);
-                        if !override_attempt_limit && depth + 1 > limit {
-                            return Err(conflict("ATTEMPT_LIMIT_REACHED", format!(
-                                "Sending back {target_step} would exceed this workflow's max_attempts ({limit}); approve, stop, or explicitly override the limit")));
-                        }
-                        generations.insert(*key, row.generation.checked_add(1).ok_or_else(|| internal("Workflow generation overflow"))?);
-                    }
-                    cancel_steps_in(c, rows.values().filter(|row| invalidated.contains(row.step_key.as_str())).cloned(), now_ms)?;
-                    for (key, generation) in generations {
-                        insert_step_in(c, run_id, definitions[key], generation, 1, rows[key].task_id, note, now_ms)?;
+                    // so it bumps the TASK, not the attempt — see
+                    // `rework_from_in`, which invalidates the target
+                    // and everything downstream of it (plus loop bodies
+                    // and split branches), cancels the old rows and
+                    // inserts fresh generations. The max_attempts budget
+                    // counts rework; exceeding it rejects the decision
+                    // unless the operator explicitly overrides it.
+                    let over = rework_from_in(
+                        c,
+                        &run,
+                        &definitions,
+                        target_step,
+                        note,
+                        now_ms,
+                        !override_attempt_limit,
+                    )?;
+                    if !over.is_empty() {
+                        return Err(conflict("ATTEMPT_LIMIT_REACHED", format!(
+                            "Sending back {target_step} would exceed this workflow's max_attempts ({}); approve, stop, or explicitly override the limit",
+                            run.definition.attempt_limit())));
                     }
                 }
             }
@@ -2078,6 +3457,59 @@ impl Store {
                 let rows = current_steps(c, id)?;
                 let mut definitions = BTreeMap::new();
                 definition_steps(&run.definition.steps, &mut definitions);
+                let mut parents = BTreeMap::new();
+                super::workflows::loop_body_parents(&run.definition.steps, &mut parents);
+                // Slice 3.6: a failed or cancelled loop restarts first,
+                // at iteration 1 with fresh body rows; body rows of a
+                // restarted loop are covered by those fresh rows, not
+                // recreated individually below.
+                let mut restarted_loops = BTreeSet::new();
+                for row in rows.values() {
+                    if !matches!(row.status.as_str(), "failed" | "cancelled")
+                        || row.kind != "loop"
+                    {
+                        continue;
+                    }
+                    restarted_loops.insert(row.step_key.clone());
+                    let generation = row
+                        .generation
+                        .checked_add(1)
+                        .ok_or_else(|| internal("Workflow generation overflow"))?;
+                    insert_step_in(
+                        c,
+                        id,
+                        definitions[row.step_key.as_str()],
+                        generation,
+                        1,
+                        row.task_id,
+                        row.note.as_deref(),
+                        1,
+                        None,
+                        None,
+                        now_ms,
+                    )?;
+                    for (body_key, loop_key) in &parents {
+                        if loop_key != &row.step_key {
+                            continue;
+                        }
+                        let revises = rows
+                            .get(body_key.as_str())
+                            .and_then(|body| body.task_id);
+                        insert_step_in(
+                            c,
+                            id,
+                            definitions[body_key.as_str()],
+                            generation,
+                            1,
+                            revises,
+                            row.note.as_deref(),
+                            1,
+                            Some(loop_key),
+                            None,
+                            now_ms,
+                        )?;
+                    }
+                }
                 for row in rows.values() {
                     if matches!(row.status.as_str(), "failed" | "cancelled") {
                         // Slice 3.3: resume is rework from the failed
@@ -2088,6 +3520,32 @@ impl Store {
                             .generation
                             .checked_add(1)
                             .ok_or_else(|| internal("Workflow generation overflow"))?;
+                        if row.kind == "loop" {
+                            continue;
+                        }
+                        if let Some(parent) = &row.parent_step_key {
+                            if restarted_loops.contains(parent) {
+                                continue;
+                            }
+                        }
+                        if !row.branch_key.is_empty() {
+                            // Slice 3.6: a failed branch row restarts
+                            // from its item, at a new generation; the
+                            // branch phase re-materialises it.
+                            let input = row.input.clone().unwrap_or(Value::Null);
+                            insert_branch_row_in(
+                                c,
+                                id,
+                                row.parent_step_key.as_deref().unwrap_or(""),
+                                &row.branch_key,
+                                &input,
+                                generation,
+                                now_ms,
+                            )?;
+                            continue;
+                        }
+                        // Slice 3.6: a body row keeps its iteration,
+                        // parent and feedback input on resume.
                         insert_step_in(
                             c,
                             id,
@@ -2096,6 +3554,9 @@ impl Store {
                             1,
                             row.task_id,
                             row.note.as_deref(),
+                            row.iteration,
+                            row.parent_step_key.as_deref(),
+                            row.input.as_ref(),
                             now_ms,
                         )?;
                     }
@@ -5477,5 +6938,577 @@ mod tests {
             GateAction::SendBack { target_step: "spec".into(), note: None, override_attempt_limit: false }, 40)
             .unwrap();
         assert_eq!(step(&s, &run.id, "spec")["generation"], 2);
+    }
+
+    // Slice 3.6 helpers: a version 2 definition, a run started with
+    // explicit inputs and request id, and a full settle of one step.
+    fn v2def(steps: Value) -> Value {
+        json!({"version":2,"steps":steps})
+    }
+
+    fn create_def(s: &Store, def: Value) -> WorkflowRow {
+        s.create_workflow(&json!({"name":"T","definition":def}), 0)
+            .unwrap()
+    }
+
+    fn start_def(
+        s: &Store,
+        dir: &std::path::Path,
+        def: &WorkflowRow,
+        inputs: Value,
+        request: &str,
+    ) -> WorkflowRunRow {
+        s.start_workflow_run(&def.id, dir.to_str().unwrap(), &inputs, request, 10)
+            .unwrap()
+    }
+
+    fn settle(s: &Store, run: &str, key: &str, result: &str) {
+        let task = step(s, run, key)["task_id"].as_i64().unwrap();
+        let (owner, native) = native(s, task);
+        s.complete_task(task, Some(&owner.id), result).unwrap();
+        s.advance_workflow_runs(20).unwrap();
+        s.finish_run(native, Some(0), "ok", |_, _| String::new())
+            .unwrap();
+        s.advance_workflow_runs(30).unwrap();
+    }
+
+    fn task_brief(s: &Store, run: &str, key: &str) -> String {
+        let task_id = step(s, run, key)["task_id"].as_i64().unwrap();
+        s.db()
+            .query_row("SELECT brief FROM tasks WHERE id=?1", [task_id], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap()
+    }
+
+    fn loop_def(max_iterations: u32, failure_policy: Option<&str>) -> Value {
+        let mut loop_step = json!({
+            "key":"polish","kind":"loop","depends_on":["spec"],
+            "body_steps":[task("reviewer", &[])],
+            "until":{"all":[{"step":"reviewer","path":"verdict","equals":"approved"}]},
+            "max_iterations":max_iterations,"feedback_input":"previous"});
+        if let Some(policy) = failure_policy {
+            loop_step["failure_policy"] = json!(policy);
+        }
+        v2def(json!([
+            task("spec", &[]),
+            loop_step,
+            task("ship", &["polish"]),
+        ]))
+    }
+
+    #[test]
+    fn loop_repeats_until_until_holds_and_exits() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let def = create_def(&s, loop_def(3, None));
+        let run = start_def(&s, dir.path(), &def, json!({}), "req-1");
+        settle(&s, &run.id, "spec", "Spec done");
+        assert_eq!(step(&s, &run.id, "polish")["status"], "running");
+        assert_eq!(step(&s, &run.id, "polish")["iteration"], 1);
+        settle(&s, &run.id, "reviewer", r#"{"verdict": "changes"}"#);
+        // The loop re-entered: iteration 2, and the new reviewer task
+        // carries the previous iteration's outputs as feedback.
+        assert_eq!(step(&s, &run.id, "polish")["iteration"], 2);
+        assert_eq!(step(&s, &run.id, "reviewer")["iteration"], 2);
+        assert_eq!(step(&s, &run.id, "reviewer")["parent_step_key"], "polish");
+        let brief = task_brief(&s, &run.id, "reviewer");
+        assert!(brief.contains("Loop feedback (previous):"), "{brief}");
+        assert!(brief.contains("changes"), "{brief}");
+        settle(&s, &run.id, "reviewer", r#"{"verdict": "approved"}"#);
+        assert_eq!(step(&s, &run.id, "polish")["status"], "done");
+        assert!(
+            step(&s, &run.id, "polish")["output_summary"]
+                .as_str()
+                .unwrap()
+                .contains("approved")
+        );
+        assert_eq!(step(&s, &run.id, "ship")["status"], "running");
+        settle(&s, &run.id, "ship", "Shipped");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "completed");
+    }
+
+    #[test]
+    fn loop_max_iterations_follows_failure_policy() {
+        // fail_run (the default): the run fails at max_iterations.
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let def = create_def(&s, loop_def(2, None));
+        let run = start_def(&s, dir.path(), &def, json!({}), "req-1");
+        settle(&s, &run.id, "spec", "Spec done");
+        settle(&s, &run.id, "reviewer", r#"{"verdict": "changes"}"#);
+        assert_eq!(step(&s, &run.id, "polish")["iteration"], 2);
+        settle(&s, &run.id, "reviewer", r#"{"verdict": "changes"}"#);
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "failed");
+        assert!(
+            s.workflow_run(&run.id).unwrap()["error"]
+                .as_str()
+                .unwrap()
+                .contains("max_iterations")
+        );
+        // pause_for_operator: the run blocks, and resuming restarts
+        // the loop at iteration 1 in a fresh generation.
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let def = create_def(&s, loop_def(2, Some("pause_for_operator")));
+        let run = start_def(&s, dir.path(), &def, json!({}), "req-1");
+        settle(&s, &run.id, "spec", "Spec done");
+        settle(&s, &run.id, "reviewer", r#"{"verdict": "changes"}"#);
+        settle(&s, &run.id, "reviewer", r#"{"verdict": "changes"}"#);
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "blocked");
+        let resumed = s.resume_workflow_run(&run.id, 100).unwrap();
+        assert_eq!(resumed.status, "running");
+        assert_eq!(step(&s, &run.id, "polish")["iteration"], 1);
+        assert_eq!(step(&s, &run.id, "polish")["generation"], 2);
+        settle(&s, &run.id, "reviewer", r#"{"verdict": "approved"}"#);
+        settle(&s, &run.id, "ship", "Shipped");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "completed");
+    }
+
+    fn split_def(on_empty: &str, on_branch_failure: &str) -> Value {
+        v2def(json!([
+            task("fetch", &[]),
+            {"key":"fan","kind":"split","depends_on":["fetch"],
+                "fan_out_source":"{{inputs.items}}",
+                "branch":{"role":"writer","output_schema":{"type":"string"}},
+                "on_empty":on_empty},
+            {"key":"collect","kind":"join","depends_on":["fan"],
+                "strategy":"verify","result_schema":{"type":"array"},
+                "on_branch_failure":on_branch_failure},
+            task("ship", &["collect"]),
+        ]))
+    }
+
+    #[test]
+    fn split_fans_out_per_item_and_join_verifies() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let def = create_def(&s, split_def("skip_join", "fail"));
+        let run = start_def(
+            &s,
+            dir.path(),
+            &def,
+            json!({"items":["a","b","c"]}),
+            "req-1",
+        );
+        settle(&s, &run.id, "fetch", "Fetched");
+        // One branch task per item, each seeing its own item.
+        for index in 0..3 {
+            let key = format!("fan:{index}");
+            assert_eq!(step(&s, &run.id, &key)["status"], "running");
+            assert_eq!(step(&s, &run.id, &key)["parent_step_key"], "fan");
+            assert_eq!(step(&s, &run.id, &key)["branch_key"], index.to_string());
+        }
+        let brief = task_brief(&s, &run.id, "fan:1");
+        assert!(brief.contains("Item: b"), "{brief}");
+        settle(&s, &run.id, "fan:0", r#""a-out""#);
+        settle(&s, &run.id, "fan:1", r#""b-out""#);
+        settle(&s, &run.id, "fan:2", r#""c-out""#);
+        assert_eq!(step(&s, &run.id, "fan")["status"], "done");
+        assert_eq!(step(&s, &run.id, "collect")["status"], "done");
+        assert_eq!(
+            step(&s, &run.id, "collect")["output_summary"],
+            r#"["a-out","b-out","c-out"]"#
+        );
+        settle(&s, &run.id, "ship", "Shipped");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "completed");
+    }
+
+    #[test]
+    fn split_fixed_cardinality_and_zero_items_skip_join() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let def = create_def(
+            &s,
+            v2def(json!([
+                task("fetch", &[]),
+                {"key":"fan","kind":"split","depends_on":["fetch"],
+                    "cardinality":2,"branch":{"role":"writer"},"on_empty":"skip_join"},
+                {"key":"collect","kind":"join","depends_on":["fan"],
+                    "strategy":"verify","result_schema":{"type":"array"}},
+                task("ship", &["collect"]),
+            ])),
+        );
+        let run = start_def(&s, dir.path(), &def, json!({}), "req-1");
+        settle(&s, &run.id, "fetch", "Fetched");
+        assert_eq!(step(&s, &run.id, "fan:0")["status"], "running");
+        assert_eq!(step(&s, &run.id, "fan:1")["status"], "running");
+        let brief = task_brief(&s, &run.id, "fan:0");
+        assert!(brief.contains("branch_index"), "{brief}");
+        settle(&s, &run.id, "fan:0", "zero");
+        settle(&s, &run.id, "fan:1", "one");
+        assert_eq!(step(&s, &run.id, "collect")["status"], "done");
+        settle(&s, &run.id, "ship", "Shipped");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "completed");
+        // Zero items with skip_join: the split completes with no
+        // branches and the join completes with the empty result, so
+        // the steps after the join still run.
+        let def = create_def(&s, split_def("skip_join", "fail"));
+        let run = start_def(
+            &s,
+            dir.path(),
+            &def,
+            json!({"items":[]}),
+            "req-2",
+        );
+        settle(&s, &run.id, "fetch", "Fetched");
+        assert_eq!(step(&s, &run.id, "fan")["status"], "done");
+        assert!(
+            step(&s, &run.id, "fan")["output_summary"]
+                .as_str()
+                .unwrap()
+                .contains("skip_join")
+        );
+        assert_eq!(step(&s, &run.id, "collect")["status"], "done");
+        assert_eq!(step(&s, &run.id, "collect")["output_summary"], "[]");
+        assert_eq!(step(&s, &run.id, "ship")["status"], "running");
+        settle(&s, &run.id, "ship", "Shipped");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "completed");
+    }
+
+    #[test]
+    fn split_on_empty_fail_and_pause_follow_the_split_policy() {
+        // fail: zero items fail the run.
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let def = create_def(&s, split_def("fail", "fail"));
+        let run = start_def(&s, dir.path(), &def, json!({"items":[]}), "req-1");
+        settle(&s, &run.id, "fetch", "Fetched");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "failed");
+        assert!(
+            s.workflow_run(&run.id).unwrap()["error"]
+                .as_str()
+                .unwrap()
+                .contains("zero items")
+        );
+        // pause: zero items block the run.
+        let def = create_def(&s, split_def("pause", "fail"));
+        let run = start_def(&s, dir.path(), &def, json!({"items":[]}), "req-2");
+        settle(&s, &run.id, "fetch", "Fetched");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "blocked");
+        assert!(
+            s.workflow_run(&run.id).unwrap()["error"]
+                .as_str()
+                .unwrap()
+                .contains("zero items")
+        );
+    }
+
+    #[test]
+    fn join_excludes_failed_branch_and_fails_run_on_fail_mode() {
+        // exclude: the branch whose output misses its schema is
+        // excluded and the join collects the rest.
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let def = create_def(&s, split_def("skip_join", "exclude"));
+        let run = start_def(
+            &s,
+            dir.path(),
+            &def,
+            json!({"items":["a","b"]}),
+            "req-1",
+        );
+        settle(&s, &run.id, "fetch", "Fetched");
+        settle(&s, &run.id, "fan:0", r#""a-out""#);
+        settle(&s, &run.id, "fan:1", r#"{"not": "a string"}"#);
+        assert_eq!(step(&s, &run.id, "fan:1")["status"], "excluded");
+        assert_eq!(step(&s, &run.id, "collect")["status"], "done");
+        assert_eq!(
+            step(&s, &run.id, "collect")["output_summary"],
+            r#"["a-out"]"#
+        );
+        settle(&s, &run.id, "ship", "Shipped");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "completed");
+        // fail: the same mismatch fails the run.
+        let def = create_def(&s, split_def("skip_join", "fail"));
+        let run = start_def(
+            &s,
+            dir.path(),
+            &def,
+            json!({"items":["a","b"]}),
+            "req-2",
+        );
+        settle(&s, &run.id, "fetch", "Fetched");
+        settle(&s, &run.id, "fan:0", r#""a-out""#);
+        settle(&s, &run.id, "fan:1", r#"{"not": "a string"}"#);
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "failed");
+    }
+
+    #[test]
+    fn join_pause_blocks_run_and_resume_reruns_the_branch() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let def = create_def(&s, split_def("skip_join", "pause"));
+        let run = start_def(
+            &s,
+            dir.path(),
+            &def,
+            json!({"items":["a","b"]}),
+            "req-1",
+        );
+        settle(&s, &run.id, "fetch", "Fetched");
+        settle(&s, &run.id, "fan:0", r#""a-out""#);
+        settle(&s, &run.id, "fan:1", r#"{"not": "a string"}"#);
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "blocked");
+        assert_eq!(step(&s, &run.id, "fan:1")["status"], "failed");
+        let resumed = s.resume_workflow_run(&run.id, 100).unwrap();
+        assert_eq!(resumed.status, "running");
+        // The failed branch restarts from its stored item.
+        assert_eq!(step(&s, &run.id, "fan:1")["status"], "running");
+        assert_eq!(step(&s, &run.id, "fan:1")["generation"], 2);
+        settle(&s, &run.id, "fan:1", r#""b-out""#);
+        assert_eq!(step(&s, &run.id, "collect")["status"], "done");
+        assert_eq!(
+            step(&s, &run.id, "collect")["output_summary"],
+            r#"["a-out","b-out"]"#
+        );
+        settle(&s, &run.id, "ship", "Shipped");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "completed");
+    }
+
+    #[test]
+    fn join_reconcile_merges_branch_objects() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let def = create_def(
+            &s,
+            v2def(json!([
+                task("fetch", &[]),
+                {"key":"fan","kind":"split","depends_on":["fetch"],
+                    "fan_out_source":"{{inputs.items}}",
+                    "branch":{"role":"writer","output_schema":{"type":"object"}},
+                    "on_empty":"skip_join"},
+                {"key":"collect","kind":"join","depends_on":["fan"],
+                    "strategy":"reconcile","result_schema":{"type":"object","required":["a","b"]}},
+                task("ship", &["collect"]),
+            ])),
+        );
+        let run = start_def(
+            &s,
+            dir.path(),
+            &def,
+            json!({"items":["a","b"]}),
+            "req-1",
+        );
+        settle(&s, &run.id, "fetch", "Fetched");
+        settle(&s, &run.id, "fan:0", r#"{"a": 1}"#);
+        settle(&s, &run.id, "fan:1", r#"{"b": 2}"#);
+        assert_eq!(step(&s, &run.id, "collect")["status"], "done");
+        assert_eq!(
+            step(&s, &run.id, "collect")["output_summary"],
+            r#"{"a":1,"b":2}"#
+        );
+        settle(&s, &run.id, "ship", "Shipped");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "completed");
+    }
+
+    #[test]
+    fn split_branch_input_schema_mismatch_fails_split() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let def = create_def(
+            &s,
+            v2def(json!([
+                task("fetch", &[]),
+                {"key":"fan","kind":"split","depends_on":["fetch"],
+                    "fan_out_source":"{{inputs.items}}",
+                    "branch":{"role":"writer","input_schema":{"type":"object","required":["id"]}},
+                    "on_empty":"skip_join"},
+                {"key":"collect","kind":"join","depends_on":["fan"]},
+                task("ship", &["collect"]),
+            ])),
+        );
+        let run = start_def(
+            &s,
+            dir.path(),
+            &def,
+            json!({"items":["not-an-object"]}),
+            "req-1",
+        );
+        settle(&s, &run.id, "fetch", "Fetched");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "failed");
+        assert!(
+            s.workflow_run(&run.id).unwrap()["error"]
+                .as_str()
+                .unwrap()
+                .contains("input_schema")
+        );
+    }
+
+    fn wait_def(on_timeout: Value) -> Value {
+        v2def(json!([
+            task("fetch", &[]),
+            {"key":"hold","kind":"wait","depends_on":["fetch"],
+                "event_key":"reply_received","correlation_key":"{{inputs.ticket}}",
+                "timeout_seconds":60,"on_timeout":on_timeout},
+            task("act", &["hold"]),
+        ]))
+    }
+
+    #[test]
+    fn wait_wakes_on_event_and_dedups_redelivery() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let def = create_def(&s, wait_def(json!("escalate")));
+        let run = start_def(
+            &s,
+            dir.path(),
+            &def,
+            json!({"ticket":"T-1"}),
+            "req-1",
+        );
+        settle(&s, &run.id, "fetch", "Fetched");
+        // The run sleeps, consuming nothing, until the event arrives.
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "waiting");
+        let woken = s
+            .emit_workflow_event(
+                "reply_received",
+                Some("T-1"),
+                "e1",
+                &json!({"summary": "Reply arrived"}),
+            )
+            .unwrap();
+        assert_eq!(woken, vec![run.id.clone()]);
+        s.advance_workflow_runs(40).unwrap();
+        assert_eq!(step(&s, &run.id, "hold")["status"], "done");
+        assert!(
+            step(&s, &run.id, "hold")["output_summary"]
+                .as_str()
+                .unwrap()
+                .contains("Reply arrived")
+        );
+        assert_eq!(step(&s, &run.id, "act")["status"], "running");
+        // A redelivery of the same event id never wakes twice.
+        let woken = s
+            .emit_workflow_event(
+                "reply_received",
+                Some("T-1"),
+                "e1",
+                &json!({"summary": "Reply arrived"}),
+            )
+            .unwrap();
+        assert!(woken.is_empty());
+        settle(&s, &run.id, "act", "Acted");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "completed");
+    }
+
+    #[test]
+    fn wait_timeout_escalates_and_late_event_still_wakes() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let def = create_def(&s, wait_def(json!("escalate")));
+        let run = start_def(
+            &s,
+            dir.path(),
+            &def,
+            json!({"ticket":"T-1"}),
+            "req-1",
+        );
+        settle(&s, &run.id, "fetch", "Fetched");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "waiting");
+        // Past the 60 s deadline the run blocks for the operator.
+        s.advance_workflow_runs(70_000).unwrap();
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "blocked");
+        assert!(
+            s.workflow_run(&run.id).unwrap()["error"]
+                .as_str()
+                .unwrap()
+                .contains("timed out")
+        );
+        // The subscription stays active, so a late event still wakes it.
+        s.emit_workflow_event(
+            "reply_received",
+            Some("T-1"),
+            "e2",
+            &json!({"summary": "Late reply"}),
+        )
+        .unwrap();
+        s.advance_workflow_runs(71_000).unwrap();
+        assert_eq!(step(&s, &run.id, "hold")["status"], "done");
+        assert_eq!(step(&s, &run.id, "act")["status"], "running");
+        settle(&s, &run.id, "act", "Acted");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "completed");
+    }
+
+    #[test]
+    fn wait_timeout_routes_to_one_successor_only() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let def = create_def(
+            &s,
+            v2def(json!([
+                task("fetch", &[]),
+                {"key":"hold","kind":"wait","depends_on":["fetch"],
+                    "event_key":"reply_received","timeout_seconds":60,
+                    "on_timeout":{"route":"escalate"}},
+                task("escalate", &["hold"]),
+                task("act", &["hold"]),
+            ])),
+        );
+        let run = start_def(&s, dir.path(), &def, json!({}), "req-1");
+        settle(&s, &run.id, "fetch", "Fetched");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "waiting");
+        s.advance_workflow_runs(70_000).unwrap();
+        // The wait completed onto the escalate branch only; the other
+        // successor was skipped.
+        assert_eq!(step(&s, &run.id, "hold")["status"], "done");
+        assert_eq!(step(&s, &run.id, "hold")["route"], "escalate");
+        assert_eq!(step(&s, &run.id, "escalate")["status"], "running");
+        assert_eq!(step(&s, &run.id, "act")["status"], "skipped");
+        settle(&s, &run.id, "escalate", "Escalated");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "completed");
+    }
+
+    #[test]
+    fn wait_timeout_routes_back_to_upstream_step() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let def = create_def(
+            &s,
+            v2def(json!([
+                task("fetch", &[]),
+                {"key":"hold","kind":"wait","depends_on":["fetch"],
+                    "event_key":"reply_received","timeout_seconds":60,
+                    "on_timeout":{"route":"fetch"},"route_back_to":["fetch"]},
+                task("act", &["hold"]),
+            ])),
+        );
+        let run = start_def(&s, dir.path(), &def, json!({}), "req-1");
+        settle(&s, &run.id, "fetch", "Fetched");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "waiting");
+        s.advance_workflow_runs(70_000).unwrap();
+        // The timeout reworked the fetch and the hold into a fresh
+        // generation; the fetch is running again.
+        assert_eq!(step(&s, &run.id, "fetch")["generation"], 2);
+        assert_eq!(step(&s, &run.id, "fetch")["status"], "running");
+        assert_eq!(step(&s, &run.id, "hold")["generation"], 2);
+        settle(&s, &run.id, "fetch", "Fetched again");
+        assert_eq!(step(&s, &run.id, "hold")["status"], "waiting");
+        s.emit_workflow_event(
+            "reply_received",
+            None,
+            "e3",
+            &json!({"summary": "Reply"}),
+        )
+        .unwrap();
+        s.advance_workflow_runs(80_000).unwrap();
+        assert_eq!(step(&s, &run.id, "hold")["status"], "done");
+        assert_eq!(step(&s, &run.id, "act")["status"], "running");
+        settle(&s, &run.id, "act", "Acted");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "completed");
     }
 }

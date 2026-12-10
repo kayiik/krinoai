@@ -758,7 +758,8 @@ impl Runner {
             self.store.reconcile_routines_with_occupancy(now_ms(), |id| procs.contains_key(id))?;
             // The run state machine (ontology p.25) is advanced here, but
             // only for live runs: advance_workflow_runs_with_occupancy
-            // picks up pending/running/gate/blocked runs, plus
+            // picks up pending/running/gate/blocked runs, plus waiting
+            // runs (their waits wake on an event or time out here) and
             // compensating runs, which the tick finalises to failed
             // (compensated) or failed (compensation impossible,
             // escalated). Paused and failed runs move only on an operator
