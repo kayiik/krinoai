@@ -1,4 +1,9 @@
 //! Live workflow state that skills report.
+//!
+//! Deprecated for ontology work (docs/ontology-naming.md): this is the
+//! legacy skill-reported progress card (`sessions.workflow`), not the
+//! ontology Workflow/Run model, which lives in `workflows.rs` and
+//! `workflow_runs.rs`. Do not build new ontology behaviour on this module.
 use super::*;
 
 const WORKFLOW_STATES: [&str; 5] = ["active", "blocked", "complete", "failed", "cancelled"];

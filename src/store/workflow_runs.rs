@@ -1,4 +1,13 @@
 //! Immutable workflow executions built from ordinary mission receipts.
+//!
+//! Ontology naming (docs/ontology-naming.md): a `WorkflowRunRow`
+//! (`workflow_runs`) is the ontology Run — one execution of a pinned
+//! `WorkflowDef` revision. The native CLI receipt log (`runs`) keeps its
+//! name and is a different thing. A `WorkflowStepRunRow` is the runtime
+//! state of one step slot for one run; its `attempt` is the Attempt
+//! counter of the task bound to that row (see 3.3), not a send-back
+//! count. Run states and their legal transitions are the ontology p.25
+//! state machine; see `validate_run_transition`.
 #![allow(dead_code)] // Operator routes consume the public runtime interfaces in Task 8.
 
 use super::*;
@@ -36,6 +45,13 @@ pub struct WorkflowStepRunRow {
     pub run_id: String,
     pub step_key: String,
     pub kind: String,
+    /// Attempt counter of the task bound to this row (ontology Attempt).
+    /// It does not count send-backs: feedback-driven rework creates a new
+    /// task and a new step row (see `generation`, slice 3.3), while a
+    /// transient retry is a new attempt of the same task.
+    /// NOTE (slice 3.2): until 3.3 lands, this column still counts
+    /// send-backs; the 3.3 migration rewrites old rows so generation takes
+    /// the old value and this resets to 1.
     pub attempt: i64,
     pub status: String,
     pub task_id: Option<i64>,
@@ -287,6 +303,12 @@ pub struct StepOutput {
     pub status: String,
 }
 
+/// A gate decision. Ontology mapping (docs/ontology-naming.md):
+/// `SendBack` is request-changes and `Stop` is cancel; there is no outcome
+/// called "reject". A gate decision is recorded on the step row
+/// (`decision_id` + `output_summary`) and in the audit log — never in the
+/// `approvals` table, which holds operator grants (dir_access, git_push,
+/// external_publish, api_mutation), not gate approvals.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum GateAction {

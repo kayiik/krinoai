@@ -1,4 +1,10 @@
 //! Versioned workflow definitions, separate from session progress cards.
+//!
+//! Ontology naming (docs/ontology-naming.md): a `WorkflowDef` is the user
+//! template in the global library (no workspace/project on the template);
+//! a `WorkflowStep` is a slot in that template and does no work itself.
+//! `max_attempts` is a send-back budget (how many revising tasks one step
+//! may get), not a retry limit.
 #![allow(dead_code)] // Consumed by the subsequent workflow runtime and operator API tasks.
 
 use super::*;
@@ -20,6 +26,10 @@ pub struct WorkflowRow {
 #[serde(deny_unknown_fields)]
 pub struct WorkflowDef {
     pub steps: Vec<WorkflowStep>,
+    /// Send-back budget: how many revising tasks one step may get (default
+    /// 10). This is NOT a retry limit — transient retries are counted in
+    /// `task_attempts`, and the per-step retry limit belongs to the failure
+    /// policy (later slice). See docs/ontology-naming.md.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_attempts: Option<u32>,
 }
@@ -78,6 +88,9 @@ pub enum StepKind {
     },
     Gate {
         prompt: String,
+        /// Ontology `route_back_to`: the steps this gate may route back to
+        /// on request-changes (SendBack). A target must be declared here
+        /// and be a strict upstream ancestor; see `decide_workflow_gate`.
         send_back_targets: Vec<String>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         routes: BTreeMap<String, Vec<String>>,

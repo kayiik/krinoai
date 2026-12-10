@@ -1,4 +1,12 @@
 //! Tasks with dependencies and owners, and exclusive claims (the Krino coordination core).
+//!
+//! Ontology naming (docs/ontology-naming.md): a `tasks` row is the Task —
+//! the smallest unit of work, one owner, one input, one saved output, one
+//! checkable done condition. A Mission is a `tasks` row with a completion
+//! contract (`done_when`, owner, priority); it is not a new entity. A
+//! feedback-driven rework is a new tasks row linked by
+//! `revises_task_id`; a transient retry is a new `task_attempts` row for
+//! the same task, never a new task.
 use super::*;
 
 #[derive(Debug,serde::Serialize)]
