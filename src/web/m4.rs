@@ -18,6 +18,7 @@ pub(super) fn routes() -> Router<Shared> {
         .route("/api/workflow-runs/{id}/pause", post(pause_workflow_run))
         .route("/api/workflow-runs/{id}/resume", post(resume_workflow_run))
         .route("/api/workflow-runs/{id}/cancel", post(cancel_workflow_run))
+        .route("/api/events", post(emit_event))
         .route("/api/approvals", get(approvals))
         .route("/api/approvals/{id}", get(approval_receipt))
         .route("/api/approvals/{id}/decision", post(decide_approval))
@@ -374,6 +375,29 @@ async fn cancel_workflow_run(
     blocking(move || {
         let run = app.store.cancel_workflow_run(&id, note.as_deref(), now_ms())?;
         Ok(Json(json!({"run":app.store.workflow_run(&run.id)?})))
+    })
+    .await
+}
+
+/// Slice 3.9: operator injection of an event on the bus. This is the
+/// only end-to-end way to wake a wait on an external event (a reply, a
+/// comment, a payment) until Connection sources arrive: the operator
+/// injects it, the bus delivers it to matching waits and triggers.
+async fn emit_event(
+    State(app): State<Shared>,
+    h: HeaderMap,
+    bytes: Bytes,
+) -> ApiResult {
+    operator(&app, &h)?;
+    let input = body(&bytes, &["event_key", "correlation_key", "payload"])?;
+    let event_key = req_str(&input, "event_key")?.to_owned();
+    let correlation_key = input["correlation_key"].as_str().map(str::to_owned);
+    let payload = input.get("payload").cloned().unwrap_or(Value::Null);
+    blocking(move || {
+        let emitted = app
+            .store
+            .emit_event(&event_key, correlation_key.as_deref(), &payload)?;
+        Ok(Json(json!({"event": emitted})))
     })
     .await
 }

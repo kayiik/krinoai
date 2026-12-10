@@ -775,6 +775,15 @@ impl Runner {
             if let Err(error) = self.store.sweep_overdue_human_tasks(now_ms()) {
                 eprintln!("krino: overdue human task sweep failed: {}", error.message);
             }
+            // Slice 3.9: the event bus — deliver due internal events
+            // to workflow triggers (completion, gate resolution,
+            // overdue, operator injection). Waits already woke in the
+            // advance above; this starts the runs the events trigger,
+            // including runs whose triggering event arrived while the
+            // store was down (their triggers were never processed).
+            if let Err(error) = self.store.process_pending_triggers(now_ms()) {
+                eprintln!("krino: workflow trigger sweep failed: {}", error.message);
+            }
         }
         self.store.materialize_routines(now_ms(), &crate::clock::local::OsLocalZone)?;
         self.dispatch_scripts(max)?;

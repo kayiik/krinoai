@@ -1176,6 +1176,107 @@ fn record_compensations_in(
     Ok(())
 }
 
+/// Slice 3.9: execute the recorded compensations of a compensating
+/// run. Each declared action is carried out as a recorded runtime
+/// action — the declaration is the instruction, and the audit entry
+/// is the execution record — and the row moves `ran` -> `succeeded`.
+/// Rows already `succeeded` (confirmed early by the operator) are
+/// left alone; `impossible` rows stay impossible and escalate the
+/// run at finalisation.
+fn execute_compensations_in(
+    c: &Connection,
+    run: &WorkflowRunRow,
+    now: i64,
+) -> Result<()> {
+    let mut st = c.prepare(
+        "SELECT step_key,action FROM compensations WHERE run_id=?1 AND status='ran' ORDER BY recorded_at,id",
+    )?;
+    let rows = st
+        .query_map([&run.id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    drop(st);
+    for (step_key, action) in rows {
+        c.execute(
+            "UPDATE compensations SET status='succeeded' WHERE run_id=?1 AND step_key=?2 AND status='ran'",
+            params![run.id, step_key],
+        )?;
+        Store::audit_in(
+            c,
+            "system",
+            "workflow.compensation_executed",
+            &run.id,
+            &json!({"step_key":step_key,"action":action,"at":now}).to_string(),
+        )?;
+    }
+    Ok(())
+}
+
+impl Store {
+    /// Slice 3.9: the operator (or the system) confirms one recorded
+    /// compensation was carried out, moving it `ran` -> `succeeded`
+    /// before the run finalises. An `impossible` row has nothing to
+    /// confirm; an already-succeeded one is not confirmed twice.
+    pub fn confirm_compensation(
+        &self,
+        run_id: &str,
+        step_key: &str,
+        actor: &str,
+    ) -> Result<()> {
+        self.tx(|c| {
+            let status: Option<String> = c
+                .query_row(
+                    "SELECT status FROM compensations WHERE run_id=?1 AND step_key=?2",
+                    params![run_id, step_key],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match status.as_deref() {
+                None => Err(not_found(format!(
+                    "No compensation recorded for step {step_key} of run {run_id}"
+                ))),
+                Some("succeeded") => Err(conflict(
+                    "COMPENSATION_ALREADY_SUCCEEDED",
+                    format!("Compensation for step {step_key} already succeeded"),
+                )),
+                Some("impossible") => Err(bad(format!(
+                    "Step {step_key} declared no compensation, so there is nothing to confirm"
+                ))),
+                Some("ran") => {
+                    c.execute(
+                        "UPDATE compensations SET status='succeeded' WHERE run_id=?1 AND step_key=?2",
+                        params![run_id, step_key],
+                    )?;
+                    Self::audit_in(
+                        c,
+                        actor,
+                        "workflow.compensation_confirmed",
+                        run_id,
+                        &json!({"step_key":step_key}).to_string(),
+                    )?;
+                    Ok(())
+                }
+                Some(other) => Err(internal(format!("Unknown compensation status {other}"))),
+            }
+        })?;
+        self.notify();
+        Ok(())
+    }
+
+    pub fn compensations_for_run(&self, run_id: &str) -> Result<Vec<Value>> {
+        let c = self.db();
+        let mut st = c.prepare(
+            "SELECT step_key,action,status,recorded_at FROM compensations WHERE run_id=?1 ORDER BY recorded_at,id",
+        )?;
+        let rows = st
+            .query_map([run_id], |r| {
+                Ok(json!({"step_key":r.get::<_, String>(0)?,"action":r.get::<_, String>(1)?,
+                    "status":r.get::<_, String>(2)?,"recorded_at":rfc3339(r.get::<_, i64>(3)?)}))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+}
+
 /// Slice 3.5: one shared failure-policy decision for a step that just
 /// failed — a transient native failure, a RUNTIME_MISSING launch, a
 /// script non-zero exit, or an output_schema mismatch. Returns `None`
@@ -1988,6 +2089,7 @@ fn fail_control_step_in(
 fn advance_run_in(
     c: &Connection,
     run: &WorkflowRunRow,
+    root: &Path,
     now: i64,
     settle: bool,
     occupied: &impl Fn(&str) -> bool,
@@ -2010,10 +2112,17 @@ fn advance_run_in(
     if run.status == "compensating" {
         // Slice 3.5, pass 2: the run entered compensating on an earlier
         // tick and its compensation records are already written, so
-        // this tick only finalises the verdict. Any step that declared
-        // no compensation escalates; otherwise the run failed
-        // compensated. The failure reason is the run's own error from
-        // pass 1, with the compensation outcome appended.
+        // this tick only finalises the verdict. Slice 3.9: finalising
+        // executes the recorded compensations — each declared action
+        // is carried out as a recorded runtime action and marked
+        // `succeeded` (an operator may also confirm one early with
+        // `confirm_compensation`). There is no external undo executor:
+        // the action text is the instruction, and the audit entry is
+        // the execution record. Any step that declared no compensation
+        // escalates; otherwise the run failed compensated. The failure
+        // reason is the run's own error from pass 1, with the
+        // compensation outcome appended.
+        execute_compensations_in(c, run, now)?;
         let impossible: bool = c.query_row(
             "SELECT EXISTS(SELECT 1 FROM compensations WHERE run_id=?1 AND status='impossible')",
             [&run.id],
@@ -2047,6 +2156,27 @@ fn advance_run_in(
                 let task_row = Store::task_in(c, task)?;
                 if task_row.status == "done" {
                     Store::accept_task_in(c, &task_row, now)?;
+                    // Slice 3.9: a saved human output is a typed
+                    // artifact too, like any step output.
+                    let output: Value = task_row
+                        .result
+                        .as_deref()
+                        .map(|result| {
+                            serde_json::from_str(result)
+                                .unwrap_or_else(|_| Value::String(result.to_owned()))
+                        })
+                        .unwrap_or(Value::Null);
+                    Store::save_step_output_artifact_in(
+                        c,
+                        root,
+                        run.workspace_id,
+                        Some(task),
+                        &run.id,
+                        &row.step_key,
+                        row.id,
+                        &output,
+                        now,
+                    )?;
                     set_step_done(
                         c,
                         row,
@@ -2135,12 +2265,12 @@ fn advance_run_in(
                     // step's failure policy; slice 3.6 routes a branch
                     // mismatch through its join).
                     let step = effective_step(&definitions, row);
+                    let result = task.result.as_deref().ok_or_else(|| {
+                        internal("Workflow success needs a result")
+                    })?;
+                    let output: Value = serde_json::from_str(result)
+                        .unwrap_or_else(|_| Value::String(result.to_owned()));
                     if let Some(schema) = &step.output_schema {
-                        let result = task.result.as_deref().ok_or_else(|| {
-                            internal("Workflow success needs a result")
-                        })?;
-                        let output: Value = serde_json::from_str(result)
-                            .unwrap_or_else(|_| Value::String(result.to_owned()));
                         if let Err(error) =
                             super::workflows::validate_against_schema(&output, schema)
                         {
@@ -2165,6 +2295,23 @@ fn advance_run_in(
                         changed = true;
                         break;
                     }
+                    // Slice 3.9: the step's output is a typed artifact
+                    // (a content artifact with run-level provenance),
+                    // saved before the step's gate is entered so the
+                    // gate pins the real artifact version, not an
+                    // opaque hash. A reworked step saves a new
+                    // version superseding this one.
+                    Store::save_step_output_artifact_in(
+                        c,
+                        root,
+                        run.workspace_id,
+                        Some(task.id),
+                        &run.id,
+                        &row.step_key,
+                        row.id,
+                        &output,
+                        now,
+                    )?;
                     // Slice 3.7: a task step carrying a gate_policy
                     // gates its own output — the step does not settle
                     // until the gate decides. The gate is entered here,
@@ -2946,6 +3093,25 @@ fn advance_run_in(
             &run.id,
             &json!({"status":status,"error":error}).to_string(),
         )?;
+        // Slice 3.9: a run that reaches a terminal state emits on
+        // the bus — `workflow.completed` (and `.failed` /
+        // `.cancelled`) — so triggers can start the next workflow
+        // and waits on completion can wake. The emit only records
+        // the event and wakes waits; triggers are matched by
+        // `process_pending_triggers` afterwards (tick or public
+        // emit), never nested inside this advance.
+        if status != run.status
+            && matches!(status, "completed" | "failed" | "cancelled")
+        {
+            let _ = Store::emit_event_in(
+                c,
+                &format!("workflow.{status}"),
+                None,
+                None,
+                &json!({"run_id":run.id,"workflow_id":run.workflow_id,"status":status}),
+                now,
+            );
+        }
         return Ok(true);
     }
     Ok(false)
@@ -3447,7 +3613,7 @@ impl Store {
                 insert_step_in(c, &id, step, 1, 1, None, None, 1,
                     parents.get(step.key.as_str()).map(String::as_str), None, now_ms)?;
             }
-            advance_run_in(c, &run_in(c, &id)?, now_ms, false, &|_| false)?;
+            advance_run_in(c, &run_in(c, &id)?, &self.root, now_ms, false, &|_| false)?;
             Self::audit_in(c, "operator", "workflow.start", &id, &json!({"workflow_id":workflow_id,"request_id":request_id}).to_string())?;
             run_in(c, &id)
         })?;
@@ -3478,7 +3644,7 @@ impl Store {
             let rows = st.query_map([], run_row)?.collect::<std::result::Result<Vec<_>, _>>()?;
             let mut changed = 0;
             for row in rows {
-                if advance_run_in(c, &row, now_ms, true, &occupied)? { changed += 1; }
+                if advance_run_in(c, &row, &self.root, now_ms, true, &occupied)? { changed += 1; }
             }
             Ok(changed)
         })?;
@@ -3488,16 +3654,64 @@ impl Store {
         Ok(count)
     }
 
-    /// Slice 3.6: deliver one event into the wait subscriptions.
-    /// `event_id` is the emitter's id for the event; a re-delivery of
-    /// the same id for the same subscription is ignored (the dedup).
-    /// An event matches a subscription when the event_key matches and
+    /// Slice 3.9: the event bus — one event, delivered into the wait
+    /// subscriptions and recorded in the `events` log. `event_uid` is
+    /// the emitter's idempotent id; a re-delivery of the same uid for
+    /// the same subscription is ignored (the `event_deliveries`
+    /// UNIQUE), so a re-delivered event never wakes a run twice. An
+    /// event matches a subscription when the event_key matches and
     /// the subscription's correlation_key is absent or equal to the
     /// event's. Only active subscriptions match — a delivered, expired
-    /// or cancelled subscription never wakes twice. Returns the run ids
-    /// that received the event; the tick wakes their waits. The full
-    /// bus (Connection sources, triggers, operator injection) arrives
-    /// in slice 3.9; this is the internal entry point it will use.
+    /// or cancelled subscription never wakes twice. Returns the event
+    /// uid and the run ids that received the event; the tick wakes
+    /// their waits. Workflow triggers are NOT matched here: an event
+    /// is recorded with `triggers_processed=0` and
+    /// `process_pending_triggers` starts the matched runs afterwards
+    /// (in the tick, or right after a public emit), so a trigger that
+    /// starts a run — which itself may complete and emit — can never
+    /// recurse inside one transaction.
+    pub(crate) fn emit_event_in(
+        c: &Connection,
+        event_key: &str,
+        correlation_key: Option<&str>,
+        event_uid: Option<&str>,
+        payload: &Value,
+        now: i64,
+    ) -> Result<(String, Vec<String>)> {
+        let uid = event_uid
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("evt_{}", random_alnum(16)));
+        c.execute(
+            "INSERT OR IGNORE INTO events(at,session_id,run_id,type,data,event_uid,event_key,correlation_key,triggers_processed)
+             VALUES(?1,NULL,NULL,?2,?3,?4,?5,?6,0)",
+            params![now, event_key, payload.to_string(), uid, event_key, correlation_key],
+        )?;
+        let mut st = c.prepare(
+            "SELECT id,run_id FROM event_subscriptions WHERE event_key=?1 AND status='active'
+             AND (correlation_key IS NULL OR correlation_key=?2)",
+        )?;
+        let subscriptions = st
+            .query_map(params![event_key, correlation_key], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(st);
+        let mut runs = Vec::new();
+        for (id, run_id) in subscriptions {
+            let inserted = c.execute(
+                "INSERT OR IGNORE INTO event_deliveries(subscription_id,event_id,payload,delivered_at) VALUES(?1,?2,?3,?4)",
+                params![id, uid, payload.to_string(), now],
+            )?;
+            if inserted == 1 {
+                runs.push(run_id);
+            }
+        }
+        Ok((uid, runs))
+    }
+
+    /// Slice 3.6 (kept): deliver one internal event into the wait
+    /// subscriptions. `event_id` is the emitter's id for the event —
+    /// the dedup uid. Returns the run ids that received the event.
     pub(crate) fn emit_workflow_event(
         &self,
         event_key: &str,
@@ -3505,34 +3719,398 @@ impl Store {
         event_id: &str,
         payload: &Value,
     ) -> Result<Vec<String>> {
-        let runs = self.tx(|c| {
-            let mut st = c.prepare(
-                "SELECT id,run_id FROM event_subscriptions WHERE event_key=?1 AND status='active'
-                 AND (correlation_key IS NULL OR correlation_key=?2)",
-            )?;
-            let subscriptions = st
-                .query_map(params![event_key, correlation_key], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            drop(st);
-            let now = now_ms();
-            let mut runs = Vec::new();
-            for (id, run_id) in subscriptions {
-                let inserted = c.execute(
-                    "INSERT OR IGNORE INTO event_deliveries(subscription_id,event_id,payload,delivered_at) VALUES(?1,?2,?3,?4)",
-                    params![id, event_id, payload.to_string(), now],
-                )?;
-                if inserted == 1 {
-                    runs.push(run_id);
-                }
-            }
-            Ok(runs)
+        let (_, runs) = self.tx(|c| {
+            Self::emit_event_in(c, event_key, correlation_key, Some(event_id), payload, now_ms())
         })?;
         if !runs.is_empty() {
             self.notify();
         }
         Ok(runs)
+    }
+
+    /// Slice 3.9: emit an event on the bus from outside the engine
+    /// (operator injection, and the internal completion / gate /
+    /// overdue emitters via `emit_event_in`). A fresh uid is minted;
+    /// use `emit_event_with_uid` to re-deliver an existing one.
+    /// Trigger-matched runs start before this returns.
+    pub fn emit_event(
+        &self,
+        event_key: &str,
+        correlation_key: Option<&str>,
+        payload: &Value,
+    ) -> Result<EmittedEvent> {
+        self.emit_event_with_uid(event_key, correlation_key, None, payload)
+    }
+
+    /// Slice 3.9: emit (or re-deliver) one event by uid. A
+    /// re-delivery with an already-seen uid writes no new log row
+    /// and delivers to no subscription twice.
+    pub fn emit_event_with_uid(
+        &self,
+        event_key: &str,
+        correlation_key: Option<&str>,
+        event_uid: Option<&str>,
+        payload: &Value,
+    ) -> Result<EmittedEvent> {
+        let (uid, woken) = self.tx(|c| {
+            Self::emit_event_in(c, event_key, correlation_key, event_uid, payload, now_ms())
+        })?;
+        let triggered = self.process_pending_triggers(now_ms())?;
+        if !woken.is_empty() || triggered > 0 {
+            self.notify();
+        }
+        Ok(EmittedEvent {
+            event_uid: uid,
+            woken_runs: woken,
+            triggered_runs: triggered,
+        })
+    }
+
+    /// Slice 3.9: start the runs whose triggers match unprocessed bus
+    /// events, then mark those events processed. A trigger's child
+    /// start is idempotent per (trigger, event uid) — the request id
+    /// is `trigger:<trigger-id>:<event-uid>` — so a re-run after a
+    /// restart never starts a duplicate child. A trigger whose child
+    /// cannot start (archived workflow, bad workspace, unresolvable
+    /// grant) is audited and skipped; the event is still marked
+    /// processed. Called by the tick after advancing runs, and after
+    /// a public emit.
+    pub fn process_pending_triggers(&self, now: i64) -> Result<usize> {
+        let pending: Vec<(i64, String, String, Option<String>, Value)> = {
+            let c = self.db();
+            let mut st = c.prepare(
+                "SELECT id,event_uid,event_key,correlation_key,data FROM events
+                 WHERE event_uid IS NOT NULL AND triggers_processed=0 ORDER BY id",
+            )?;
+            let rows = st
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        serde_json::from_str::<Value>(&r.get::<_, String>(4)?).unwrap_or(Value::Null),
+                    ))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
+        let mut started = 0;
+        for (id, uid, key, correlation, payload) in pending {
+            match self.start_triggered_runs_for_event(&uid, &key, correlation.as_deref(), &payload, now)
+            {
+                Ok(runs) => started += runs.len(),
+                Err(error) => {
+                    let _ = self.audit(
+                        "system",
+                        "workflow.trigger_failed",
+                        &uid,
+                        &format!("{key}: {}", error.message),
+                    );
+                }
+            }
+            self.tx(|c| {
+                c.execute(
+                    "UPDATE events SET triggers_processed=1 WHERE id=?1",
+                    [id],
+                )?;
+                Ok(())
+            })?;
+        }
+        if started > 0 {
+            self.notify();
+        }
+        Ok(started)
+    }
+
+    /// Slice 3.9: the runs one bus event starts. A trigger matches
+    /// when its event_key matches and its correlation_key is absent
+    /// or equal to the event's. The child runs in the trigger's
+    /// workspace, from the trigger's inputs template rendered with
+    /// the triggering run's inputs and settled step outputs, and
+    /// receives the trigger's declared artifact grants — resolved to
+    /// exact versions against the triggering run before the child
+    /// starts, so an unresolvable handoff aborts the trigger instead
+    /// of starting a child that cannot see its input.
+    fn start_triggered_runs_for_event(
+        &self,
+        event_uid: &str,
+        event_key: &str,
+        correlation_key: Option<&str>,
+        payload: &Value,
+        now: i64,
+    ) -> Result<Vec<String>> {
+        let triggers = self.list_workflow_triggers()?;
+        let mut started = Vec::new();
+        for trigger in triggers.iter().filter(|t| {
+            t.enabled
+                && t.event_key == event_key
+                && (t.correlation_key.is_none()
+                    || t.correlation_key.as_deref() == correlation_key)
+        }) {
+            let request_id = format!("trigger:{}:{event_uid}", trigger.id);
+            // The triggering run, when the payload names one — its
+            // inputs and settled outputs render the child's inputs,
+            // and its artifacts resolve the declared grants.
+            let prepared: Result<(Value, Vec<(String, i64)>)> = (|| {
+                let c = self.db();
+                let parent = payload
+                    .get("run_id")
+                    .and_then(Value::as_str)
+                    .and_then(|id| run_in(&c, id).ok());
+                let inputs = match &parent {
+                    Some(parent) => {
+                        let rows = current_steps(&c, &parent.id)?;
+                        let upstream = outputs(&rows);
+                        render_step_template(
+                            &trigger.inputs_template.to_string(),
+                            &parent.inputs,
+                            &upstream,
+                        )
+                    }
+                    None => trigger.inputs_template.to_string(),
+                };
+                let inputs: Value = serde_json::from_str(&inputs).map_err(|e| {
+                    bad(format!(
+                        "Trigger {} inputs template does not render to JSON: {e}",
+                        trigger.id
+                    ))
+                })?;
+                if !inputs.is_object() {
+                    return Err(bad(format!(
+                        "Trigger {} inputs template must render to a JSON object",
+                        trigger.id
+                    )));
+                }
+                let grants = Self::resolve_trigger_grants_in(&c, parent.as_ref(), &trigger.artifact_grants)?;
+                Ok((inputs, grants))
+            })();
+            let (inputs, grants) = match prepared {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    let _ = self.audit(
+                        "system",
+                        "workflow.trigger_failed",
+                        &trigger.id,
+                        &format!("{event_key}: {}", error.message),
+                    );
+                    continue;
+                }
+            };
+            match self.start_workflow_run(&trigger.workflow_id, &trigger.workspace, &inputs, &request_id, now) {
+                Ok(child) => {
+                    for (artifact_id, version) in grants {
+                        if let Err(error) =
+                            self.grant_artifact(&artifact_id, version, &child.id, "system")
+                        {
+                            let _ = self.audit(
+                                "system",
+                                "workflow.trigger_failed",
+                                &trigger.id,
+                                &format!("grant {artifact_id} v{version}: {}", error.message),
+                            );
+                        }
+                    }
+                    started.push(child.id);
+                }
+                Err(error) => {
+                    let _ = self.audit(
+                        "system",
+                        "workflow.trigger_failed",
+                        &trigger.id,
+                        &format!("{event_key}: {}", error.message),
+                    );
+                }
+            }
+        }
+        Ok(started)
+    }
+
+    /// Slice 3.9: resolve a trigger's artifact-grant declarations to
+    /// exact (artifact id, version) pairs against the triggering run:
+    /// `{"artifact_id", "version"?}` pins an artifact (latest when
+    /// no version is given), `{"name", "version"?}` resolves through
+    /// the registry in the parent's workspace, and `{"step"}` names
+    /// the parent run's saved output artifact for that step.
+    fn resolve_trigger_grants_in(
+        c: &Connection,
+        parent: Option<&WorkflowRunRow>,
+        decls: &[Value],
+    ) -> Result<Vec<(String, i64)>> {
+        let mut out = Vec::new();
+        for decl in decls {
+            let object = decl
+                .as_object()
+                .ok_or_else(|| bad("Trigger artifact_grants entries must be objects"))?;
+            if let Some(step) = object.get("step").and_then(Value::as_str) {
+                let parent = parent
+                    .ok_or_else(|| bad("Trigger artifact grant names a step but no parent run triggered it"))?;
+                let found = Store::latest_output_artifact_in(c, &parent.id, step)?
+                    .ok_or_else(|| {
+                        bad(format!("Trigger artifact grant names step {step}, which saved no output artifact"))
+                    })?;
+                out.push(found);
+            } else if let Some(id) = object.get("artifact_id").and_then(Value::as_str) {
+                let (row, _) = Store::artifact_row_in(c, id)?;
+                let version = object
+                    .get("version")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(row.version_no);
+                if version != row.version_no {
+                    let exists: bool = c.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM artifacts WHERE id=?1 AND version_no=?2)",
+                        params![id, version],
+                        |r| r.get(0),
+                    )?;
+                    if !exists {
+                        return Err(not_found(format!("Artifact {id} has no version {version}")));
+                    }
+                }
+                out.push((row.id, version));
+            } else if let Some(name) = object.get("name").and_then(Value::as_str) {
+                let parent = parent
+                    .ok_or_else(|| bad("Trigger artifact grant names an artifact but no parent run triggered it"))?;
+                let label = match object.get("version").and_then(Value::as_i64) {
+                    Some(version) => format!("{name}@{version}"),
+                    None => name.to_owned(),
+                };
+                out.push(Store::resolve_artifact_reference_in(c, parent.workspace_id, &label)?);
+            } else {
+                return Err(bad(
+                    "Trigger artifact_grants entries need artifact_id, name, or step",
+                ));
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Slice 3.9: what one bus emit produced.
+#[derive(Clone, Debug, Serialize)]
+pub struct EmittedEvent {
+    pub event_uid: String,
+    pub woken_runs: Vec<String>,
+    pub triggered_runs: usize,
+}
+
+/// Slice 3.9: a workflow trigger — a declaration that a workflow
+/// starts when a bus event arrives.
+#[derive(Clone, Debug, Serialize)]
+pub struct WorkflowTriggerRow {
+    pub id: String,
+    pub workflow_id: String,
+    pub event_key: String,
+    pub correlation_key: Option<String>,
+    pub workspace: String,
+    pub inputs_template: Value,
+    pub artifact_grants: Vec<Value>,
+    pub enabled: bool,
+    pub created_by: String,
+    pub created_at: String,
+}
+
+fn workflow_trigger_row(r: &rusqlite::Row) -> rusqlite::Result<WorkflowTriggerRow> {
+    Ok(WorkflowTriggerRow {
+        id: r.get(0)?,
+        workflow_id: r.get(1)?,
+        event_key: r.get(2)?,
+        correlation_key: r.get(3)?,
+        workspace: r.get(4)?,
+        inputs_template: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or(Value::Null),
+        artifact_grants: serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or_default(),
+        enabled: r.get::<_, i64>(7)? != 0,
+        created_by: r.get(8)?,
+        created_at: rfc3339(r.get(9)?),
+    })
+}
+
+impl Store {
+    /// Slice 3.9: declare that a workflow starts when a bus event
+    /// arrives. `inputs_template` is a JSON object rendered with the
+    /// triggering run's inputs and settled step outputs;
+    /// `artifact_grants` is the handoff declaration (artifact ids,
+    /// names, or parent step keys, each optionally version-pinned).
+    pub fn create_workflow_trigger(
+        &self,
+        workflow_id: &str,
+        event_key: &str,
+        correlation_key: Option<&str>,
+        workspace: &str,
+        inputs_template: &Value,
+        artifact_grants: &Value,
+        actor: &str,
+    ) -> Result<WorkflowTriggerRow> {
+        if event_key.trim().is_empty() || event_key.len() > 128 || event_key.chars().any(char::is_control) {
+            return Err(bad("event_key must be 1..=128 characters without control characters"));
+        }
+        if workspace.trim().is_empty() {
+            return Err(bad("workspace must not be empty"));
+        }
+        if !inputs_template.is_object() {
+            return Err(bad("inputs_template must be a JSON object"));
+        }
+        if !artifact_grants.is_array() {
+            return Err(bad("artifact_grants must be a JSON array"));
+        }
+        let row = self.tx(|c| {
+            let workflow = Self::workflow_in(c, workflow_id)?;
+            if workflow.archived {
+                return Err(conflict("WORKFLOW_ARCHIVED", "Restore the workflow before adding a trigger for it"));
+            }
+            let id = format!("trig_{}", random_alnum(12));
+            let now = now_ms();
+            c.execute(
+                "INSERT INTO workflow_triggers(id,workflow_id,event_key,correlation_key,workspace,inputs_template,artifact_grants,enabled,created_by,created_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,1,?8,?9)",
+                params![id, workflow_id, event_key.trim(), correlation_key, workspace, inputs_template.to_string(), artifact_grants.to_string(), actor, now],
+            )?;
+            Self::audit_in(c, actor, "workflow.trigger_create", &id,
+                &json!({"workflow_id":workflow_id,"event_key":event_key,"workspace":workspace}).to_string())?;
+            Ok(WorkflowTriggerRow {
+                id,
+                workflow_id: workflow_id.to_owned(),
+                event_key: event_key.trim().to_owned(),
+                correlation_key: correlation_key.map(str::to_owned),
+                workspace: workspace.to_owned(),
+                inputs_template: inputs_template.clone(),
+                artifact_grants: artifact_grants.as_array().cloned().unwrap_or_default(),
+                enabled: true,
+                created_by: actor.to_owned(),
+                created_at: rfc3339(now),
+            })
+        })?;
+        self.notify();
+        Ok(row)
+    }
+
+    pub fn list_workflow_triggers(&self) -> Result<Vec<WorkflowTriggerRow>> {
+        let c = self.db();
+        let mut st = c.prepare(
+            "SELECT id,workflow_id,event_key,correlation_key,workspace,inputs_template,artifact_grants,enabled,created_by,created_at
+             FROM workflow_triggers ORDER BY created_at,id",
+        )?;
+        let rows = st
+            .query_map([], workflow_trigger_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn delete_workflow_trigger(&self, id: &str) -> Result<()> {
+        self.tx(|c| {
+            let n = c.execute("DELETE FROM workflow_triggers WHERE id=?1", [id])?;
+            if n == 0 {
+                return Err(not_found(format!("No workflow trigger {id}")));
+            }
+            Self::audit_in(c, "operator", "workflow.trigger_delete", id, "")?;
+            Ok(())
+        })?;
+        self.notify();
+        Ok(())
+    }
+
+    pub(crate) fn workflow_run_row(&self, id: &str) -> Result<WorkflowRunRow> {
+        let c = self.db();
+        run_in(&c, id)
     }
 }
 
@@ -3748,16 +4326,44 @@ fn eval_gate_condition(
     (holds, lines)
 }
 
+/// Slice 3.9: resolve a step's settled output to the real artifact
+/// reference it is pinned by. When the step saved a typed output
+/// artifact (slice 3.9 saves one at settle time), the pin is that
+/// artifact's id and version number; when it settled without one (a
+/// script step, or a step that settled before artifacts v2), the pin
+/// falls back to the content hash of the output, labelled
+/// `fallback_label` (`step:<key>` for a standalone gate, `task:<id>`
+/// for a task's own gate). Either way the pin names an exact version:
+/// a reworked step saves a new artifact version, so the gate sees
+/// the change and re-pins instead of deciding on a stale output.
+fn resolve_step_output_artifact_in(
+    c: &Connection,
+    run_id: &str,
+    step_key: &str,
+    fallback_label: String,
+    output: &str,
+) -> Result<(String, String)> {
+    if let Some((id, version)) = Store::latest_output_artifact_in(c, run_id, step_key)? {
+        return Ok((id, version.to_string()));
+    }
+    Ok((
+        fallback_label,
+        format!("{:x}", Sha256::digest(output.as_bytes())),
+    ))
+}
+
 /// Slice 3.7: resolve a gate's `artifact_input` to the exact artifact
 /// version it names, at this moment. The label resolves in order:
-/// `steps.<key>` names a settled step, pinned to the sha256 of its
-/// output; an artifact id names that artifact row; any other label
-/// names the latest artifact with that name in the run's workspace.
+/// `steps.<key>` names a settled step, pinned to its saved output
+/// artifact (or, when the step settled without one, to the sha256 of
+/// its output); any other label is an artifact reference in the
+/// registry (slice 3.9) — an id, an id with a pinned version
+/// (`art_…@2`), a name (the latest version with that name in the
+/// run's workspace), or a name with a pinned version (`plan.json@2`).
 /// `None` means the gate decides on no artifact, so nothing is pinned.
 /// An unresolvable label is an error — a gate that cannot pin its
 /// artifact cannot safely decide, so the run blocks instead of
-/// deciding on an unknown version. The artifact registry (slice 3.9)
-/// replaces this label resolution with version-pinned grants.
+/// deciding on an unknown version.
 fn resolve_gate_artifact_in(
     c: &Connection,
     run: &WorkflowRunRow,
@@ -3785,25 +4391,16 @@ fn resolve_gate_artifact_in(
         let output = output.ok_or_else(|| {
             internal(format!("Settled step {key} has no output to pin"))
         })?;
-        return Ok(Some((
+        return Ok(Some(resolve_step_output_artifact_in(
+            c,
+            &run.id,
+            key,
             format!("step:{key}"),
-            format!("{:x}", Sha256::digest(output.as_bytes())),
-        )));
+            &output,
+        )?));
     }
-    let found: Option<(String, String)> = c
-        .query_row(
-            "SELECT id,sha256 FROM artifacts WHERE workspace_id=?1 AND (id=?2 OR name=?2) ORDER BY created_at DESC,id DESC LIMIT 1",
-            params![run.workspace_id, label],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    found
-        .map(Some)
-        .ok_or_else(|| {
-            bad(format!(
-                "Gate artifact_input \"{label}\" names no artifact in this workspace"
-            ))
-        })
+    let (id, version) = Store::resolve_artifact_reference_in(c, run.workspace_id, label)?;
+    Ok(Some((id, version.to_string())))
 }
 
 /// Slice 3.7: pin an artifact version on a gate step row.
@@ -3899,18 +4496,24 @@ fn enter_gate_in(
                 resolve_gate_artifact_in(c, run, rows, artifact_input.as_deref())
             }
             StepKind::Task { .. } => {
-                // The gated artifact is the task's own output.
+                // The gated artifact is the task's own output, pinned
+                // to its saved output artifact (slice 3.9) when one
+                // exists, else to the content hash of the result.
                 let result = row
                     .task_id
                     .map(|id| Store::task_in(c, id))
                     .transpose()?
                     .and_then(|task| task.result);
-                Ok(result.map(|result| {
-                    (
+                match result {
+                    Some(result) => Ok(Some(resolve_step_output_artifact_in(
+                        c,
+                        &run.id,
+                        &row.step_key,
                         format!("task:{}", row.task_id.unwrap_or(0)),
-                        format!("{:x}", Sha256::digest(result.as_bytes())),
-                    )
-                }))
+                        &result,
+                    )?)),
+                    None => Ok(None),
+                }
             }
             _ => Ok(None),
         }
@@ -4138,18 +4741,25 @@ impl Store {
             // exempt.
             if !matches!(action, GateAction::Stop { .. }) {
                 let current = match &step.kind {
-                    // A task gate decides on the task's own output.
-                    StepKind::Task { .. } => gate
-                        .task_id
-                        .map(|id| Store::task_in(c, id))
-                        .transpose()?
-                        .and_then(|task| task.result)
-                        .map(|result| {
-                            (
+                    // A task gate decides on the task's own output,
+                    // pinned to its saved output artifact (slice 3.9).
+                    StepKind::Task { .. } => {
+                        let result = gate
+                            .task_id
+                            .map(|id| Store::task_in(c, id))
+                            .transpose()?
+                            .and_then(|task| task.result);
+                        match result {
+                            Some(result) => Some(resolve_step_output_artifact_in(
+                                c,
+                                run_id,
+                                step_key,
                                 format!("task:{}", gate.task_id.unwrap_or(0)),
-                                format!("{:x}", Sha256::digest(result.as_bytes())),
-                            )
-                        }),
+                                &result,
+                            )?),
+                            None => None,
+                        }
+                    }
                     StepKind::Gate { artifact_input, .. } => {
                         resolve_gate_artifact_in(c, &run, &rows, artifact_input.as_deref())?
                     }
@@ -4278,12 +4888,22 @@ impl Store {
             if !matches!(action, GateAction::Stop { .. }) {
                 Self::clear_operator_work_hold_in(c, "workflow", run_id)?;
                 // Materialize handoffs only; native settlement belongs to the occupancy-fenced tick.
-                advance_run_in(c, &run, now_ms, false, &|_| true)?;
+                advance_run_in(c, &run, &self.root, now_ms, false, &|_| true)?;
             }
             Self::audit_in(c, &audit_actor, "workflow.gate", run_id,
                 &json!({"step_key":step_key,"decision_id":decision_id,"action":action_name,"note":note,
                     "route":approved_route,"actor":actor_name,
                     "override_attempt_limit":matches!(action, GateAction::SendBack { override_attempt_limit: true, .. })}).to_string())?;
+            // Slice 3.9: a resolved gate emits on the bus, so a wait
+            // or trigger on gate resolution can wake.
+            let _ = Self::emit_event_in(
+                c,
+                "workflow.gate_resolved",
+                None,
+                None,
+                &json!({"run_id":run_id,"step_key":step_key,"decision":action_name,"actor":actor_name}),
+                now_ms,
+            );
             Ok(Some(run_in(c, run_id)?))
         })?;
         self.notify();
@@ -4497,7 +5117,7 @@ impl Store {
             // Re-materialise immediately (as a fresh start does) so the
             // returned run already shows the step the resume restarts.
             let live = run_in(c, id)?;
-            advance_run_in(c, &live, now_ms, false, &|_| true)?;
+            advance_run_in(c, &live, &self.root, now_ms, false, &|_| true)?;
             run_in(c, id)
         })?;
         self.notify();
@@ -4604,6 +5224,16 @@ impl Store {
                             "UPDATE tasks SET overdue_notified_at=?2 WHERE id=?1",
                             params![id, now_ms],
                         )?;
+                        // Slice 3.9: an overdue human task emits on
+                        // the bus, so a wait or trigger on it can wake.
+                        let _ = Self::emit_event_in(
+                            c,
+                            "workflow.human_task_overdue",
+                            None,
+                            None,
+                            &json!({"run_id":run.as_ref().map(|r| r.id.clone()),"task_id":id}),
+                            now_ms,
+                        );
                         acted.push(format!("{action} {} (overdue)", code(id)));
                     }
                     "pause" => {
@@ -8481,6 +9111,285 @@ mod tests {
     }
 
     #[test]
+    fn bus_emit_dedups_by_uid_and_logs_the_event() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let def = create_def(&s, wait_def(json!("escalate")));
+        let run = start_def(
+            &s,
+            dir.path(),
+            &def,
+            json!({"ticket": "T-1"}),
+            "req-1",
+        );
+        settle(&s, &run.id, "fetch", "Fetched");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "waiting");
+        // The bus emit records the event with its uid, key and
+        // correlation, and wakes the wait.
+        let emitted = s
+            .emit_event_with_uid(
+                "reply_received",
+                Some("T-1"),
+                Some("evt-bus-1"),
+                &json!({"summary": "Reply arrived"}),
+            )
+            .unwrap();
+        assert_eq!(emitted.event_uid, "evt-bus-1");
+        assert_eq!(emitted.woken_runs, vec![run.id.clone()]);
+        let logged: (String, String, Option<String>) = s
+            .db()
+            .query_row(
+                "SELECT event_uid,event_key,correlation_key FROM events WHERE event_uid=?1",
+                ["evt-bus-1"],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(logged.0, "evt-bus-1");
+        assert_eq!(logged.1, "reply_received");
+        assert_eq!(logged.2.as_deref(), Some("T-1"));
+        s.advance_workflow_runs(40).unwrap();
+        assert_eq!(step(&s, &run.id, "hold")["status"], "done");
+        // Re-delivering the same uid writes no new log row and no
+        // new delivery: the wait never wakes twice.
+        let emitted = s
+            .emit_event_with_uid(
+                "reply_received",
+                Some("T-1"),
+                Some("evt-bus-1"),
+                &json!({"summary": "Reply arrived"}),
+            )
+            .unwrap();
+        assert!(emitted.woken_runs.is_empty());
+        let deliveries: i64 = s
+            .db()
+            .query_row(
+                "SELECT COUNT(*) FROM event_deliveries WHERE event_id=?1",
+                ["evt-bus-1"],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(deliveries, 1);
+        let logged: i64 = s
+            .db()
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE event_uid=?1",
+                ["evt-bus-1"],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(logged, 1);
+        settle(&s, &run.id, "act", "Acted");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "completed");
+    }
+
+    #[test]
+    fn wait_subscription_survives_a_store_reopen() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let def = create_def(&s, wait_def(json!("escalate")));
+        let run = start_def(
+            &s,
+            dir.path(),
+            &def,
+            json!({"ticket": "T-1"}),
+            "req-1",
+        );
+        settle(&s, &run.id, "fetch", "Fetched");
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "waiting");
+        let run_id = run.id.clone();
+        drop(s);
+        // The subscription is a row, not memory: reopening the store
+        // keeps it active, and the event still wakes the wait.
+        let reopened = Store::open(&dir.path().join("state")).unwrap();
+        let active: bool = reopened
+            .db()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM event_subscriptions WHERE run_id=?1 AND status='active')",
+                [&run_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(active);
+        reopened
+            .emit_workflow_event(
+                "reply_received",
+                Some("T-1"),
+                "e-after-reopen",
+                &json!({"summary": "Reply arrived"}),
+            )
+            .unwrap();
+        reopened.advance_workflow_runs(40).unwrap();
+        assert_eq!(step(&reopened, &run_id, "hold")["status"], "done");
+    }
+
+    #[test]
+    fn step_outputs_save_typed_artifacts_and_rework_versions_them() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let def = create_def(
+            &s,
+            v2def(json!([
+                task("spec", &[]),
+                {"key":"g","kind":"gate","depends_on":["spec"],
+                 "prompt":"Review it","send_back_targets":["spec"],
+                 "gate_policy":{"evaluator":"operator","route_back_to":["spec"]}},
+                task("ship", &["g"]),
+            ])),
+        );
+        let run = start_def(&s, dir.path(), &def, json!({}), "req-1");
+        settle(&s, &run.id, "spec", "Draft");
+        // The settled output is a typed artifact with provenance.
+        let v1 = s
+            .db()
+            .query_row(
+                "SELECT id,version_no FROM artifacts WHERE run_id=?1 AND step_key='spec'",
+                [&run.id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .unwrap();
+        assert_eq!(v1.1, 1);
+        let (row, bytes) = s.get_artifact(&v1.0).unwrap();
+        assert_eq!(row.kind2, "content");
+        assert_eq!(row.kind, "report");
+        assert_eq!(row.run_id.as_deref(), Some(run.id.as_str()));
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), json!("Draft"));
+        // A send-back reworks the step, and the new output supersedes
+        // the old version instead of rewriting it.
+        let decision = step(&s, &run.id, "g")["decision_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        s.decide_workflow_gate(
+            &run.id,
+            "g",
+            &decision,
+            GateAction::SendBack {
+                target_step: "spec".into(),
+                note: Some("Tighten it".into()),
+                override_attempt_limit: false,
+            },
+            40,
+        )
+        .unwrap();
+        settle(&s, &run.id, "spec", "Draft v2");
+        let versions = s.artifact_versions(&v1.0).unwrap();
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions[0].version_no, 1);
+        assert_eq!(versions[1].version_no, 2);
+        assert_eq!(versions[1].supersedes_id.as_deref(), Some(v1.0.as_str()));
+        let (_, v2_bytes) = s.get_artifact(&versions[1].id).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&v2_bytes).unwrap(),
+            json!("Draft v2")
+        );
+        let (_, v1_bytes) = s.get_artifact(&versions[0].id).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&v1_bytes).unwrap(),
+            json!("Draft")
+        );
+    }
+
+    #[test]
+    fn grant_scoping_shows_only_the_pinned_version() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let def_a = create_def(&s, v2def(json!([task("spec", &[])])));
+        let def_b = create_def(&s, v2def(json!([task("do", &[])])));
+        let run_a = start_def(&s, dir.path(), &def_a, json!({}), "req-a");
+        let run_b = start_def(&s, other.path(), &def_b, json!({}), "req-b");
+        let ws_a = s.workspace_id(&dir.path().to_string_lossy()).unwrap();
+        let saved = s
+            .save_artifact(ws_a, None, None, "plan.json", "report", "application/json", b"{}", "operator")
+            .unwrap();
+        // A run in another project cannot see the artifact at all.
+        let err = s.get_artifact_for_run(&run_b.id, &saved.id).unwrap_err();
+        assert_eq!(err.code, "ARTIFACT_NOT_GRANTED");
+        // A grant opens exactly the pinned version, nothing else.
+        s.grant_artifact(&saved.id, 1, &run_b.id, "operator").unwrap();
+        assert_eq!(
+            s.get_artifact_for_run(&run_b.id, &saved.id).unwrap().0.id,
+            saved.id
+        );
+        let v2 = s.save_artifact_new_version(&saved.id, b"{\"v\":2}", "operator").unwrap();
+        assert_eq!(s.get_artifact_for_run(&run_b.id, &v2.id).unwrap_err().code, "ARTIFACT_NOT_GRANTED");
+        // The source run sees its own workspace without a grant.
+        assert_eq!(
+            s.get_artifact_for_run(&run_a.id, &saved.id).unwrap().0.id,
+            saved.id
+        );
+        assert_eq!(
+            s.get_artifact_for_run(&run_a.id, &v2.id).unwrap().0.id,
+            v2.id
+        );
+        let granted = s.artifact_grants_for_run(&run_b.id).unwrap();
+        assert_eq!(granted.len(), 1);
+        assert_eq!(granted[0].artifact_version, 1);
+        // The grantee's readable set is its own workspace plus the
+        // one granted version — not the newer version, not the source
+        // project.
+        let readable = s.list_artifacts_for_run(&run_b.id).unwrap();
+        assert_eq!(readable.iter().filter(|a| a.id == saved.id).count(), 1);
+        assert!(readable.iter().all(|a| a.id != v2.id));
+    }
+
+    #[test]
+    fn completion_trigger_starts_a_child_run_with_a_pinned_grant() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let parent_def = create_def(&s, v2def(json!([task("spec", &[])])));
+        let child_def = create_def(&s, v2def(json!([task("do", &[])])));
+        s.create_workflow_trigger(
+            &child_def.id,
+            "workflow.completed",
+            None,
+            dir.path().to_str().unwrap(),
+            &json!({}),
+            &json!([{"step": "spec"}]),
+            "operator",
+        )
+        .unwrap();
+        let parent = start_def(&s, dir.path(), &parent_def, json!({}), "req-1");
+        settle(&s, &parent.id, "spec", "Spec text");
+        assert_eq!(s.workflow_run(&parent.id).unwrap()["status"], "completed");
+        // The completion event is on the bus, unprocessed.
+        let unprocessed: i64 = s
+            .db()
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE event_key='workflow.completed' AND triggers_processed=0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(unprocessed, 1);
+        assert_eq!(s.process_pending_triggers(50).unwrap(), 1);
+        // Exactly one child started, with the parent's spec artifact
+        // pinned by grant.
+        let children = s.workflow_runs(Some(&child_def.id), None, 10).unwrap();
+        assert_eq!(children.len(), 1);
+        let child_id = children[0]["id"].as_str().unwrap().to_owned();
+        let grants = s.artifact_grants_for_run(&child_id).unwrap();
+        assert_eq!(grants.len(), 1);
+        assert_eq!(grants[0].artifact_version, 1);
+        assert_eq!(
+            s.get_artifact_for_run(&child_id, &grants[0].artifact_id)
+                .unwrap()
+                .0
+                .step_key
+                .as_deref(),
+            Some("spec")
+        );
+        // Reprocessing the event starts no duplicate child.
+        assert_eq!(s.process_pending_triggers(60).unwrap(), 0);
+        assert_eq!(s.workflow_runs(Some(&child_def.id), None, 10).unwrap().len(), 1);
+    }
+
+    #[test]
     fn wait_timeout_escalates_and_late_event_still_wakes() {
         let (s, dir) = test_store();
         s.ensure_builtins("copilot", &dir.path().join("assistant"))
@@ -8600,10 +9509,6 @@ mod tests {
         ]))
     }
 
-    fn sha(value: &str) -> String {
-        format!("{:x}", Sha256::digest(value.as_bytes()))
-    }
-
     #[test]
     fn gate_pins_the_exact_artifact_version_and_records_the_approval() {
         let (s, dir) = test_store();
@@ -8614,22 +9519,29 @@ mod tests {
         settle(&s, &run.id, "spec", "Ready");
         let gate = step(&s, &run.id, "g");
         assert_eq!(gate["status"], "gate");
-        assert_eq!(gate["artifact_id"], "step:spec");
-        assert_eq!(gate["artifact_version"], sha("Ready"));
+        // Slice 3.9: the pin is the spec step's saved output artifact
+        // (id + version), not an opaque hash.
+        let artifact_id = gate["artifact_id"].as_str().unwrap().to_owned();
+        assert!(artifact_id.starts_with("art_"), "{artifact_id}");
+        assert_eq!(gate["artifact_version"], "1");
+        let (artifact, bytes) = s.get_artifact(&artifact_id).unwrap();
+        assert_eq!(artifact.step_key.as_deref(), Some("spec"));
+        assert_eq!(artifact.run_id.as_deref(), Some(run.id.as_str()));
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), json!("Ready"));
         // The operator card shows the pin and the policy.
         let cards = s.workflow_gate_cards().unwrap();
         assert_eq!(cards.len(), 1);
-        assert_eq!(cards[0]["artifact_id"], "step:spec");
-        assert_eq!(cards[0]["artifact_version"], sha("Ready"));
+        assert_eq!(cards[0]["artifact_id"], artifact_id);
+        assert_eq!(cards[0]["artifact_version"], "1");
         assert_eq!(cards[0]["gate_policy"]["evaluator"], "operator");
         approve(&s, &run.id, "g");
         let approvals = s.gate_approvals(&run.id).unwrap();
         assert_eq!(approvals.len(), 1);
         assert_eq!(approvals[0].decision, "approve");
-        assert_eq!(approvals[0].artifact_id.as_deref(), Some("step:spec"));
+        assert_eq!(approvals[0].artifact_id.as_deref(), Some(artifact_id.as_str()));
         assert_eq!(
             approvals[0].artifact_version.as_deref(),
-            Some(sha("Ready").as_str())
+            Some("1")
         );
         assert_eq!(step(&s, &run.id, "g")["status"], "done");
     }
@@ -8646,13 +9558,14 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned();
-        // The artifact changes under the gate: the spec output is edited.
-        let task_id = step(&s, &run.id, "spec")["task_id"].as_i64().unwrap();
-        s.db()
-            .execute(
-                "UPDATE tasks SET result=?1 WHERE id=?2",
-                params!["Ready v2", task_id],
-            )
+        // The artifact changes under the gate: the spec output is
+        // edited, which saves a new artifact version (editing never
+        // rewrites the pinned version).
+        let spec_artifact = step(&s, &run.id, "g")["artifact_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        s.save_artifact_new_version(&spec_artifact, b"\"Ready v2\"", "operator")
             .unwrap();
         let err = s
             .decide_workflow_gate(
@@ -8668,7 +9581,7 @@ mod tests {
         let gate = step(&s, &run.id, "g");
         assert_eq!(gate["status"], "gate");
         assert_ne!(gate["decision_id"].as_str().unwrap(), decision);
-        assert_eq!(gate["artifact_version"], sha("Ready v2"));
+        assert_eq!(gate["artifact_version"], "2");
         // Approving the new version succeeds and records one approval.
         let fresh = gate["decision_id"].as_str().unwrap().to_owned();
         s.decide_workflow_gate(
@@ -8701,14 +9614,13 @@ mod tests {
         let run = start_def(&s, dir.path(), &def, json!({}), "req-1");
         settle(&s, &run.id, "spec", "Ready");
         settle(&s, &run.id, "review", "Looks good");
-        // The review task's own gate is open, pinned to its output.
+        // The review task's own gate is open, pinned to its output
+        // artifact (slice 3.9: id + version, not an opaque hash).
         let gate = step(&s, &run.id, "review");
         assert_eq!(gate["status"], "gate");
-        assert_eq!(
-            gate["artifact_id"],
-            format!("task:{}", gate["task_id"].as_i64().unwrap())
-        );
-        assert_eq!(gate["artifact_version"], sha("Looks good"));
+        let artifact_id = gate["artifact_id"].as_str().unwrap().to_owned();
+        assert!(artifact_id.starts_with("art_"), "{artifact_id}");
+        assert_eq!(gate["artifact_version"], "1");
         let decision = gate["decision_id"].as_str().unwrap().to_owned();
         // "ship" is downstream, not a declared send-back target.
         let err = s

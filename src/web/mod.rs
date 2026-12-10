@@ -1679,6 +1679,22 @@ async fn create_artifact(State(app): State<Shared>, h: HeaderMap, Json(b): Json<
         let name = req_str(&b, "name")?;
         let kind = b["kind"].as_str().unwrap_or("file");
         let mime = b["mime"].as_str().unwrap_or("text/plain; charset=utf-8");
+        // Slice 3.9: an external reference carries no content — the
+        // reference object is the artifact.
+        if let Some(reference) = b.get("reference").filter(|v| v.is_object()) {
+            let reference: ExternalReference = serde_json::from_value(reference.clone())
+                .map_err(|e| bad(format!("Invalid reference: {e}")))?;
+            let row = a.store.save_external_reference(
+                ws,
+                b["task_id"].as_i64(),
+                b["session_id"].as_str(),
+                name,
+                kind,
+                reference,
+                "operator",
+            )?;
+            return Ok(Json(json!({"artifact": row})));
+        }
         let bytes = if let Some(b64) = b["content_base64"].as_str() {
             use base64::Engine;
             base64::engine::general_purpose::STANDARD

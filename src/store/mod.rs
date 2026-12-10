@@ -146,8 +146,17 @@ CREATE TABLE IF NOT EXISTS schedules(
   failures INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS events(
   id INTEGER PRIMARY KEY, at INTEGER NOT NULL, session_id TEXT, run_id INTEGER, type TEXT NOT NULL,
-  data TEXT NOT NULL);
+  data TEXT NOT NULL,
+  -- Slice 3.9: the event bus. `event_uid` is the emitter's idempotent
+  -- id for the event (NULL for pre-bus log rows); `event_key` +
+  -- `correlation_key` are the subscription match keys, and
+  -- `triggers_processed` marks that workflow triggers were matched
+  -- for this event (a sweep in the tick covers events whose triggers
+  -- were not processed inline, e.g. after a restart).
+  event_uid TEXT, event_key TEXT, correlation_key TEXT,
+  triggers_processed INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS events_session ON events(session_id, id);
+CREATE UNIQUE INDEX IF NOT EXISTS events_uid ON events(event_uid) WHERE event_uid IS NOT NULL;
 CREATE TABLE IF NOT EXISTS audit(
   id INTEGER PRIMARY KEY, at INTEGER NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL,
   subject TEXT NOT NULL, detail TEXT NOT NULL, prev_hash TEXT NOT NULL, hash TEXT NOT NULL);
@@ -230,12 +239,14 @@ CREATE TABLE IF NOT EXISTS workflow_step_runs(
 -- creates one row per step row (one generation of the wait): event_key
 -- + correlation_key (which ticket, thread, campaign or run it
 -- concerns), an optional deadline in epoch ms, and a status of active
--- | delivered | expired | cancelled. Subscriptions survive restarts;
--- the full event bus (external Connection sources, triggers) arrives
--- in slice 3.9 — for now only internal emits via `emit_workflow_event`
--- deliver into them. A delivery is one matched event for one
--- subscription; the (subscription_id, event_id) UNIQUE is the dedup:
--- a re-delivered event id never wakes a run twice.
+-- | delivered | expired | cancelled. Subscriptions survive restarts.
+-- Slice 3.9 generalises them into the event bus: `source` is
+-- internal today (Connection sources arrive later), deliveries are
+-- recorded in `event_deliveries`, and the bus entry point is
+-- `emit_event_in` (workflow_runs.rs), which also writes the `events`
+-- log row. A delivery is one matched event for one subscription; the
+-- (subscription_id, event_id) UNIQUE is the dedup: event_id holds the
+-- event's uid, so a re-delivered event never wakes a run twice.
 -- Slice 3.7: the immutable Approval record (ontology p.17-18). A
 -- gate decision is recorded here — actor, timestamp, the exact
 -- artifact version decided on, decision (approve / request_changes /
@@ -277,6 +288,10 @@ CREATE TABLE IF NOT EXISTS event_subscriptions(
   step_key TEXT NOT NULL,
   event_key TEXT NOT NULL, correlation_key TEXT, deadline_ms INTEGER,
   status TEXT NOT NULL, created_at INTEGER NOT NULL, delivered_at INTEGER,
+  -- Slice 3.9: where the subscription listens. `internal` is the only
+  -- source today (workflow completion, gate resolution, overdue,
+  -- operator injection); Connection sources arrive in a later slice.
+  source TEXT NOT NULL DEFAULT 'internal',
   UNIQUE(run_id,step_row_id));
 CREATE TABLE IF NOT EXISTS event_deliveries(
   id INTEGER PRIMARY KEY AUTOINCREMENT, subscription_id TEXT NOT NULL,
@@ -325,9 +340,51 @@ CREATE TRIGGER IF NOT EXISTS workflow_ref_proofs_immutable BEFORE UPDATE ON work
 CREATE TABLE IF NOT EXISTS artifacts(
   id TEXT PRIMARY KEY, workspace_id INTEGER NOT NULL, task_id INTEGER, session_id TEXT,
   name TEXT NOT NULL, kind TEXT NOT NULL, mime TEXT NOT NULL, size_bytes INTEGER NOT NULL,
-  sha256 TEXT NOT NULL, storage_path TEXT NOT NULL, created_by TEXT NOT NULL, created_at INTEGER NOT NULL);
+  sha256 TEXT NOT NULL, storage_path TEXT NOT NULL, created_by TEXT NOT NULL, created_at INTEGER NOT NULL,
+  -- Slice 3.9: artifacts v2 (ontology p.17/24). `kind2` is content |
+  -- external_reference: a content artifact is a file or JSON value
+  -- with a content hash; an external reference is something that
+  -- happened in another system (system, external id / URL,
+  -- verification result, idempotency key in `reference`) and has no
+  -- content hash, no bytes and no storage path. `version_no` is the
+  -- version in the chain: editing creates a new version (a new row)
+  -- with `supersedes_id` pointing at the previous one; old versions
+  -- are immutable (see the trigger below) and stay addressable.
+  -- `run_id` / `step_key` are the run-level provenance: which run and
+  -- step produced this version.
+  kind2 TEXT NOT NULL DEFAULT 'content', reference TEXT,
+  version_no INTEGER NOT NULL DEFAULT 1, supersedes_id TEXT,
+  run_id TEXT, step_key TEXT);
 CREATE INDEX IF NOT EXISTS artifacts_task ON artifacts(task_id, created_at);
 CREATE INDEX IF NOT EXISTS artifacts_workspace ON artifacts(workspace_id, created_at);
+CREATE INDEX IF NOT EXISTS artifacts_version ON artifacts(workspace_id, name, version_no);
+CREATE INDEX IF NOT EXISTS artifacts_run ON artifacts(run_id, step_key, version_no);
+CREATE TRIGGER IF NOT EXISTS artifacts_immutable BEFORE UPDATE ON artifacts
+  BEGIN SELECT RAISE(ABORT, 'artifacts are immutable; editing creates a new version'); END;
+-- Slice 3.9: cross-project handoff (ontology p.24). A grant is an
+-- explicit, read-only, version-pinned grant of one artifact version
+-- to one child run. It never opens the whole source project: a run
+-- sees an out-of-project artifact only through a grant naming its
+-- exact version.
+CREATE TABLE IF NOT EXISTS artifact_grants(
+  id TEXT PRIMARY KEY, artifact_id TEXT NOT NULL, artifact_version INTEGER NOT NULL,
+  grantee_run_id TEXT NOT NULL, granted_by TEXT NOT NULL, granted_at INTEGER NOT NULL,
+  UNIQUE(artifact_id, artifact_version, grantee_run_id));
+CREATE INDEX IF NOT EXISTS artifact_grants_run ON artifact_grants(grantee_run_id, artifact_id);
+-- Slice 3.9: workflow triggers — a declaration that a workflow starts
+-- when a bus event arrives. `event_key` + `correlation_key` match
+-- the event; `workspace` is the project the child runs in;
+-- `inputs_template` is a JSON object rendered with the triggering
+-- run's inputs and settled step outputs; `artifact_grants` is the
+-- handoff declaration (see `start_triggered_runs_in`): pinned
+-- artifact ids, names, or parent step keys, resolved to exact
+-- versions and recorded as artifact_grants on the child run.
+CREATE TABLE IF NOT EXISTS workflow_triggers(
+  id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, event_key TEXT NOT NULL,
+  correlation_key TEXT, workspace TEXT NOT NULL,
+  inputs_template TEXT NOT NULL DEFAULT '{}', artifact_grants TEXT NOT NULL DEFAULT '[]',
+  enabled INTEGER NOT NULL DEFAULT 1, created_by TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS workflow_triggers_event ON workflow_triggers(event_key, enabled);
 CREATE TABLE IF NOT EXISTS operator_sessions (
     token_hash TEXT PRIMARY KEY,
     created_at INTEGER NOT NULL,
@@ -855,6 +912,19 @@ impl Store {
             ("tasks", "criteria", "TEXT"),
             ("workflow_step_runs", "artifact_id", "TEXT"),
             ("workflow_step_runs", "artifact_version", "TEXT"),
+            // Slice 3.9: artifacts v2 (kind2 / reference / versioning /
+            // provenance) and the event bus columns.
+            ("artifacts", "kind2", "TEXT NOT NULL DEFAULT 'content'"),
+            ("artifacts", "reference", "TEXT"),
+            ("artifacts", "version_no", "INTEGER NOT NULL DEFAULT 1"),
+            ("artifacts", "supersedes_id", "TEXT"),
+            ("artifacts", "run_id", "TEXT"),
+            ("artifacts", "step_key", "TEXT"),
+            ("events", "event_uid", "TEXT"),
+            ("events", "event_key", "TEXT"),
+            ("events", "correlation_key", "TEXT"),
+            ("events", "triggers_processed", "INTEGER NOT NULL DEFAULT 0"),
+            ("event_subscriptions", "source", "TEXT NOT NULL DEFAULT 'internal'"),
         ] {
             if !has_column(table, column)? {
                 conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind};"))?;
