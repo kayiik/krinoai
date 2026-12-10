@@ -789,6 +789,15 @@ fn binding_in(c: &Connection, run_id: &str, role: &str) -> Result<Option<RoleBin
 /// `not_same_agent_as` target) is never chosen. An unbound role is
 /// an error (400/404): the caller blocks the step or the run, never
 /// substitutes an unqualified agent.
+///
+/// GitHub Connections slice: a fresh binding also records the
+/// connection the role's agent works through. `requested_connection`
+/// is the explicit per-role connection from the run start (validated:
+/// exists, active, same workspace, agent granted — anything else is
+/// CONNECTION_NOT_GRANTED / CONNECTION_REVOKED, never a silent
+/// substitution). Without one, the agent's grants decide: exactly
+/// one grant wins, several are ambiguous (NULL — the step blocks
+/// with CONNECTION_MISSING so the operator picks), zero is NULL.
 fn resolve_role_binding_in(
     c: &Connection,
     run_id: &str,
@@ -797,6 +806,7 @@ fn resolve_role_binding_in(
     exclude_agent: Option<&str>,
     bound_by: &str,
     now: i64,
+    requested_connection: Option<&str>,
 ) -> Result<AgentRow> {
     let role = role.trim();
     if let Some(binding) = binding_in(c, run_id, role)? {
@@ -883,17 +893,93 @@ fn resolve_role_binding_in(
             )))
         }
     };
+    let workspace_id: i64 = c.query_row(
+        "SELECT workspace_id FROM workflow_runs WHERE id=?1",
+        [run_id],
+        |r| r.get(0),
+    )?;
+    let connection_id =
+        Store::resolve_connection_for_agent_in(c, &agent.id, workspace_id, requested_connection)?;
     c.execute(
         "INSERT INTO run_role_bindings(run_id,role,agent_id,bound_at,bound_by,connection_id)
-         VALUES(?1,?2,?3,?4,?5,NULL)",
-        params![run_id, role, agent.id, now, bound_by],
+         VALUES(?1,?2,?3,?4,?5,?6)",
+        params![run_id, role, agent.id, now, bound_by, connection_id],
     )?;
     Store::audit_in(
         c,
         bound_by,
         "workflow.role_bound",
         run_id,
-        &json!({"role":role,"agent_id":agent.id}).to_string(),
+        &json!({"role":role,"agent_id":agent.id,"connection_id":connection_id}).to_string(),
+    )?;
+    Ok(agent)
+}
+
+/// GitHub Connections slice: bind a role directly to one explicit
+/// agent (a run-start `bindings` entry naming `agent_id`), recording
+/// the connection the same way `resolve_role_binding_in` does. The
+/// agent must exist, not be archived or the Assistant, and satisfy
+/// the role requirement when one is declared.
+#[allow(clippy::too_many_arguments)]
+fn bind_role_to_agent_in(
+    c: &Connection,
+    run_id: &str,
+    role: &str,
+    agent_id: &str,
+    requirement: Option<&super::workflows::RoleRequirement>,
+    exclude_agent: Option<&str>,
+    bound_by: &str,
+    now: i64,
+    requested_connection: Option<&str>,
+) -> Result<AgentRow> {
+    let role = role.trim();
+    if let Some(binding) = binding_in(c, run_id, role)? {
+        if binding.agent_id != agent_id {
+            return Err(bad(format!(
+                "Role \"{role}\" is already bound to {}, not {agent_id}",
+                binding.agent_id
+            )));
+        }
+        return Store::agent_in(c, &binding.agent_id);
+    }
+    let agent = Store::agent_in(c, agent_id)?;
+    if agent.archived || agent.is_assistant() {
+        return Err(bad(format!(
+            "Role \"{role}\" cannot bind to an archived or assistant agent"
+        )));
+    }
+    if exclude_agent == Some(agent.id.as_str()) {
+        return Err(bad(format!(
+            "Role \"{role}\" cannot bind to {}, which its not_same_agent_as step already uses",
+            agent.id
+        )));
+    }
+    if let Some(requirement) = requirement {
+        if !agent_satisfies_requirement_in(c, &agent, requirement)? {
+            return Err(bad(format!(
+                "Role \"{role}\" cannot bind to {}, which does not satisfy its role_requirement",
+                agent.id
+            )));
+        }
+    }
+    let workspace_id: i64 = c.query_row(
+        "SELECT workspace_id FROM workflow_runs WHERE id=?1",
+        [run_id],
+        |r| r.get(0),
+    )?;
+    let connection_id =
+        Store::resolve_connection_for_agent_in(c, &agent.id, workspace_id, requested_connection)?;
+    c.execute(
+        "INSERT INTO run_role_bindings(run_id,role,agent_id,bound_at,bound_by,connection_id)
+         VALUES(?1,?2,?3,?4,?5,?6)",
+        params![run_id, role, agent.id, now, bound_by, connection_id],
+    )?;
+    Store::audit_in(
+        c,
+        bound_by,
+        "workflow.role_bound",
+        run_id,
+        &json!({"role":role,"agent_id":agent.id,"connection_id":connection_id}).to_string(),
     )?;
     Ok(agent)
 }
@@ -988,7 +1074,12 @@ struct UnboundRole {
 /// (`not_same_agent_as`) apply between roles bound in this pass; a
 /// role whose exclusion target binds later is re-checked at
 /// materialisation, which is authoritative.
-fn bind_run_roles_in(c: &Connection, run: &WorkflowRunRow, now: i64) -> Result<Vec<UnboundRole>> {
+fn bind_run_roles_in(
+    c: &Connection,
+    run: &WorkflowRunRow,
+    now: i64,
+    requested: &RunConnectionRequest,
+) -> Result<Vec<UnboundRole>> {
     let mut definitions = BTreeMap::new();
     definition_steps(&run.definition.steps, &mut definitions);
     let mut unbound = Vec::new();
@@ -999,6 +1090,7 @@ fn bind_run_roles_in(c: &Connection, run: &WorkflowRunRow, now: i64) -> Result<V
                 role_requirement,
                 constraints,
                 gate_policy,
+                connection_kind,
                 ..
             } => {
                 let exclude = constraints
@@ -1009,16 +1101,40 @@ fn bind_run_roles_in(c: &Connection, run: &WorkflowRunRow, now: i64) -> Result<V
                             .ok()
                             .flatten()
                     });
-                let agent = match resolve_role_binding_in(
-                    c,
-                    &run.id,
-                    role,
-                    role_requirement.as_ref(),
-                    exclude.as_deref(),
-                    "system",
-                    now,
-                ) {
+                let requested_connection = requested.connection_for_role(role);
+                let agent = match requested.agent_for_role(role) {
+                    Some(agent_id) => bind_role_to_agent_in(
+                        c,
+                        &run.id,
+                        role,
+                        agent_id,
+                        role_requirement.as_ref(),
+                        exclude.as_deref(),
+                        "system",
+                        now,
+                        requested_connection,
+                    ),
+                    None => resolve_role_binding_in(
+                        c,
+                        &run.id,
+                        role,
+                        role_requirement.as_ref(),
+                        exclude.as_deref(),
+                        "system",
+                        now,
+                        requested_connection,
+                    ),
+                };
+                let agent = match agent {
                     Ok(agent) => agent,
+                    // An explicit connection that is revoked, in the
+                    // wrong workspace, or not granted to the agent is
+                    // a caller error (400/409), not a block: the run
+                    // never starts on a connection the operator
+                    // named but the agent may not use.
+                    Err(error) if error.code.starts_with("CONNECTION_") => {
+                        return Err(error);
+                    }
                     Err(error) => {
                         unbound.push(UnboundRole {
                             role: role.clone(),
@@ -1028,6 +1144,26 @@ fn bind_run_roles_in(c: &Connection, run: &WorkflowRunRow, now: i64) -> Result<V
                         continue;
                     }
                 };
+                // GitHub Connections slice: a step that declares
+                // connection_kind="github" with no connection
+                // resolved (no explicit binding, no unique agent
+                // grant, or several grants and no explicit pick)
+                // blocks the run with CONNECTION_MISSING — the
+                // operator picks a connection, then resumes.
+                if connection_kind.as_deref() == Some("github") {
+                    let bound = binding_in(c, &run.id, role)?;
+                    if bound.as_ref().and_then(|b| b.connection_id.as_ref()).is_none() {
+                        unbound.push(UnboundRole {
+                            role: role.clone(),
+                            step_keys: vec![step.key.clone()],
+                            reason: format!(
+                                "role \"{role}\": CONNECTION_MISSING: step {} needs a GitHub connection and none is bound (grant the agent exactly one connection, or name one in the run start bindings)",
+                                step.key
+                            ),
+                        });
+                        continue;
+                    }
+                }
                 // The gate's evaluator role binds with the producer
                 // excluded (ontology p.23: the producing role cannot
                 // also hold the evaluator role on the same step).
@@ -1041,6 +1177,7 @@ fn bind_run_roles_in(c: &Connection, run: &WorkflowRunRow, now: i64) -> Result<V
                             Some(&agent.id),
                             "system",
                             now,
+                            None,
                         ) {
                             unbound.push(UnboundRole {
                                 role: evaluator_role.to_owned(),
@@ -1064,7 +1201,11 @@ fn bind_run_roles_in(c: &Connection, run: &WorkflowRunRow, now: i64) -> Result<V
                         None,
                         "system",
                         now,
+                        requested.connection_for_role(&branch.role),
                     ) {
+                        if error.code.starts_with("CONNECTION_") {
+                            return Err(error);
+                        }
                         unbound.push(UnboundRole {
                             role: branch.role.clone(),
                             step_keys: vec![step.key.clone()],
@@ -1120,11 +1261,30 @@ impl Store {
     /// resumed so the next tick re-materialises with the new binding;
     /// a resume that still cannot bind (another role is unbound)
     /// leaves the run blocked, which the returned run shows.
+    ///
+    /// GitHub Connections slice: `connection_id` (Some) rebinds the
+    /// role onto that connection — validated (exists, active, same
+    /// workspace, new agent granted) or rejected with
+    /// CONNECTION_NOT_GRANTED and the binding unchanged; None keeps
+    /// the binding's current connection.
     pub fn rebind_workflow_role(
         &self,
         run_id: &str,
         role: &str,
         agent_id: &str,
+        actor: &str,
+        reason: Option<&str>,
+        now: i64,
+    ) -> Result<(RoleBindingRow, WorkflowRunRow)> {
+        self.rebind_workflow_role_with_connection(run_id, role, agent_id, None, actor, reason, now)
+    }
+
+    pub fn rebind_workflow_role_with_connection(
+        &self,
+        run_id: &str,
+        role: &str,
+        agent_id: &str,
+        connection_id: Option<&str>,
         actor: &str,
         reason: Option<&str>,
         now: i64,
@@ -1182,18 +1342,36 @@ impl Store {
                  VALUES(?1,?2,?3,?4,?5,?6,?7)",
                 params![run_id, role, old.as_ref().map(|b| &b.agent_id), agent.id, actor, reason, now],
             )?;
+            // GitHub Connections slice: validate a new connection
+            // against the NEW agent before touching the binding; a
+            // rejection leaves the old binding (agent and connection)
+            // exactly as it was. The ON CONFLICT clause sets
+            // connection_id from the excluded row — the pre-slice
+            // version dropped it here.
+            let new_connection: Option<String> = match connection_id {
+                Some(id) => {
+                    let conn = Store::validate_connection_for_agent_in(
+                        c,
+                        id,
+                        &agent.id,
+                        run.workspace_id,
+                    )?;
+                    Some(conn.id)
+                }
+                None => old.as_ref().and_then(|b| b.connection_id.clone()),
+            };
             c.execute(
                 "INSERT INTO run_role_bindings(run_id,role,agent_id,bound_at,bound_by,connection_id)
-                 VALUES(?1,?2,?3,?4,?5,NULL)
-                 ON CONFLICT(run_id,role) DO UPDATE SET agent_id=excluded.agent_id,bound_at=excluded.bound_at,bound_by=excluded.bound_by",
-                params![run_id, role, agent.id, now, actor],
+                 VALUES(?1,?2,?3,?4,?5,?6)
+                 ON CONFLICT(run_id,role) DO UPDATE SET agent_id=excluded.agent_id,bound_at=excluded.bound_at,bound_by=excluded.bound_by,connection_id=excluded.connection_id",
+                params![run_id, role, agent.id, now, actor, new_connection],
             )?;
             Self::audit_in(
                 c,
                 actor,
                 "workflow.role_rebound",
                 run_id,
-                &json!({"role":role,"old_agent_id":old.as_ref().map(|b| &b.agent_id),"new_agent_id":agent.id,"reason":reason}).to_string(),
+                &json!({"role":role,"old_agent_id":old.as_ref().map(|b| &b.agent_id),"new_agent_id":agent.id,"old_connection_id":old.as_ref().and_then(|b| b.connection_id.as_ref()),"new_connection_id":new_connection,"reason":reason}).to_string(),
             )?;
             Ok(run.status == "blocked")
         })?;
@@ -1302,6 +1480,66 @@ fn materialise_task_step_in(
     // Slice 3.8: the step's done condition is the task's completion
     // contract — its single declared criterion.
     let rendered_done_when = render_step_template(done_when, inputs_ref, upstream);
+    // GitHub Connections slice: the task carries the connection its
+    // step's role is bound to (Task) or the agent's unique grant
+    // (Mission). A revoked / ungranted connection blocks the step
+    // (retryable, like any other unmet prerequisite) instead of
+    // launching work that cannot reach GitHub; a repo named in the
+    // step input outside the connection's repo list blocks with
+    // CONNECTION_SCOPE_DENIED. The token itself is minted at launch.
+    let task_connection_id: Option<String> = match &step.kind {
+        StepKind::Task { role, .. } => binding_in(c, &run.id, role)?
+            .and_then(|b| b.connection_id),
+        StepKind::Mission { agent: agent_name, .. } => {
+            let agent_row = Store::agent_in(c, agent_name)?;
+            Store::resolve_connection_for_agent_in(c, &agent_row.id, run.workspace_id, None)?
+        }
+        _ => None,
+    };
+    if let Some(conn_id) = &task_connection_id {
+        let conn = Store::connection_in(c, conn_id)?;
+        let blocked_reason: Option<String> = (|| {
+            if conn.status == "revoked" {
+                return Some(format!(
+                    "Step {key} cannot start: connection {conn_id} was revoked (CONNECTION_REVOKED)"
+                ));
+            }
+            if conn.status != "active" {
+                return Some(format!(
+                    "Step {key} cannot start: connection {conn_id} is {} (CONNECTION_NOT_GRANTED)",
+                    conn.status
+                ));
+            }
+            if Store::validate_connection_for_agent_in(c, conn_id, &agent, run.workspace_id)
+                .is_err()
+            {
+                return Some(format!(
+                    "Step {key} cannot start: agent {agent} is not granted connection {conn_id} (CONNECTION_NOT_GRANTED)"
+                ));
+            }
+            let repo = inputs_ref
+                .get("repo")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    row.input
+                        .as_ref()
+                        .and_then(|v| v.get("repo"))
+                        .and_then(Value::as_str)
+                });
+            if let Some(repo) = repo {
+                if !Store::connection_allows_repo(&conn, repo) {
+                    return Some(format!(
+                        "Step {key} cannot start: repo {repo} is outside connection {conn_id}'s repo list (CONNECTION_SCOPE_DENIED)"
+                    ));
+                }
+            }
+            None
+        })();
+        if let Some(reason) = blocked_reason {
+            c.execute_batch("RELEASE workflow_materialize")?;
+            return Ok(StepMaterialise::Blocked(reason));
+        }
+    }
     let created = Store::create_tasks_in(
         c,
         &[NewTask {
@@ -1311,6 +1549,7 @@ fn materialise_task_step_in(
             done_when: Some(rendered_done_when.clone()),
             criteria: Some(json!([{"id":"done_when","text":rendered_done_when}])),
             agent_id: Some(agent),
+            connection_id: task_connection_id,
             permissions: permissions.clone(),
             isolation: isolation.clone(),
             model: model.clone(),
@@ -3058,6 +3297,7 @@ fn advance_run_in(
                                 exclude.as_deref(),
                                 "system",
                                 now,
+                                None,
                             )?;
                             // Slice 3.7: the producing agent can never
                             // be the evaluator (ontology p.23) — the
@@ -3075,6 +3315,7 @@ fn advance_run_in(
                                         Some(&agent.id),
                                         "system",
                                         now,
+                                        None,
                                     )?;
                                 }
                             }
@@ -3547,6 +3788,7 @@ fn advance_run_in(
                             None,
                             "system",
                             now,
+                            None,
                         )?;
                         materialise_task_step_in(
                             c,
@@ -4176,6 +4418,7 @@ fn start_workflow_run_in(
     parent_run_id: Option<&str>,
     mission_id: Option<i64>,
     check: impl FnOnce(&Connection, &WorkflowRow) -> Result<Option<Value>>,
+    requested: &RunConnectionRequest,
 ) -> Result<WorkflowRunRow> {
     if request_id.trim().is_empty() || request_id.chars().count() > 120 {
         return Err(bad("request_id must contain 1..=120 characters"));
@@ -4234,6 +4477,25 @@ fn start_workflow_run_in(
         }
     }
     let workspace_id = Store::workspace_id_in(c, workspace)?;
+    // GitHub Connections slice: the run's requested connections must
+    // exist, be active, and be in this workspace — before anything is
+    // inserted. A schedule/trigger run additionally needs a live trust
+    // grant covering them (manual starts are the operator's own
+    // approval, so they are exempt from the grant); a run that needs
+    // GitHub without one refuses with CONNECTION_NOT_GRANTED.
+    let requested_ids = requested.all_ids();
+    Store::validate_connection_ids_in(c, &requested_ids, workspace_id)?;
+    let needs_github = workflow.definition.needs_github() || !requested_ids.is_empty();
+    if needs_github
+        && trigger != "manual"
+        && trust
+            != Some(json!({"revision":workflow.revision,"definition":workflow.definition,"workspace":workspace}))
+    {
+        return Err(conflict(
+            "CONNECTION_NOT_GRANTED",
+            "No live trust grant covers this workflow revision and its connections for this workspace; grant trust for this revision first",
+        ));
+    }
     let id = new_uuid();
     if workflow.definition.has_scripts() {
         let stored: String = c.query_row(
@@ -4280,7 +4542,24 @@ fn start_workflow_run_in(
         )?;
     }
     let run = run_in(c, &id)?;
-    let unbound = bind_run_roles_in(c, &run, now_ms)?;
+    // A run-start binding may only name roles the definition
+    // declares; anything else is a caller error, not a silent extra.
+    {
+        let known = definition_role_names(&run.definition);
+        for role in requested
+            .bindings
+            .iter()
+            .map(|(r, _)| r)
+            .chain(requested.agent_bindings.iter().map(|(r, _)| r))
+        {
+            if !known.contains(role) {
+                return Err(bad(format!(
+                    "Role \"{role}\" is not declared by this workflow's definition"
+                )));
+            }
+        }
+    }
+    let unbound = bind_run_roles_in(c, &run, now_ms, requested)?;
     if !unbound.is_empty() {
         let reasons: Vec<&str> = unbound.iter().map(|u| u.reason.as_str()).collect();
         let reason = format!("Unbound role(s): {}", reasons.join("; "));
@@ -4316,6 +4595,35 @@ fn start_workflow_run_in(
             now_ms,
         )?;
     } else {
+        // GitHub Connections slice: a schedule/trigger run's grant
+        // must also cover the connections the bindings actually
+        // resolved to (an agent's unique grant is not in the
+        // request). A run whose bindings escape the grant never
+        // starts — the whole start rolls back with the transaction.
+        if trigger != "manual" && needs_github {
+            let grant = Store::live_trust_grant_in(
+                c,
+                workflow_id,
+                workflow.revision,
+                workspace_id,
+            )?;
+            let bound_ids: Vec<String> = c
+                .prepare(
+                    "SELECT connection_id FROM run_role_bindings WHERE run_id=?1 AND connection_id IS NOT NULL",
+                )?
+                .query_map([&id], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let covered = grant.as_ref().is_some_and(|g| {
+                requested_ids.iter().all(|id| g.connection_ids.contains(id))
+                    && bound_ids.iter().all(|id| g.connection_ids.contains(id))
+            });
+            if !covered {
+                return Err(conflict(
+                    "CONNECTION_NOT_GRANTED",
+                    "No live trust grant covers the connections this run would bind; grant trust for this revision first",
+                ));
+            }
+        }
         advance_run_in(c, &run, root, now_ms, false, &|_| false)?;
     }
     Store::audit_in(
@@ -4362,6 +4670,42 @@ impl Store {
         )
     }
 
+    /// GitHub Connections slice: start a run with explicit per-role
+    /// bindings and run-level connection ids (see
+    /// [`RunConnectionRequest`]).
+    pub(crate) fn start_workflow_run_with_trigger_and_connections(
+        &self,
+        workflow_id: &str,
+        workspace: &str,
+        inputs: &Value,
+        request_id: &str,
+        now_ms: i64,
+        trigger: &str,
+        parent_run_id: Option<&str>,
+        mission_id: Option<i64>,
+        check: impl FnOnce(&Connection, &WorkflowRow) -> Result<Option<Value>>,
+        requested: &RunConnectionRequest,
+    ) -> Result<WorkflowRunRow> {
+        let row = self.tx(|c| {
+            start_workflow_run_in(
+                c,
+                &self.root,
+                workflow_id,
+                workspace,
+                inputs,
+                request_id,
+                now_ms,
+                trigger,
+                parent_run_id,
+                mission_id,
+                check,
+                requested,
+            )
+        })?;
+        self.notify();
+        Ok(row)
+    }
+
     /// Slice 3.10: start a run with its trigger and parent recorded
     /// (ontology p.17/24: no run starts anonymously). A trigger start
     /// passes the same `check` the manual path uses; a child workflow
@@ -4380,23 +4724,18 @@ impl Store {
         mission_id: Option<i64>,
         check: impl FnOnce(&Connection, &WorkflowRow) -> Result<Option<Value>>,
     ) -> Result<WorkflowRunRow> {
-        let row = self.tx(|c| {
-            start_workflow_run_in(
-                c,
-                &self.root,
-                workflow_id,
-                workspace,
-                inputs,
-                request_id,
-                now_ms,
-                trigger,
-                parent_run_id,
-                mission_id,
-                check,
-            )
-        })?;
-        self.notify();
-        Ok(row)
+        self.start_workflow_run_with_trigger_and_connections(
+            workflow_id,
+            workspace,
+            inputs,
+            request_id,
+            now_ms,
+            trigger,
+            parent_run_id,
+            mission_id,
+            check,
+            &RunConnectionRequest::default(),
+        )
     }
 
     pub fn advance_workflow_runs(&self, now_ms: i64) -> Result<usize> {
@@ -4696,7 +5035,7 @@ impl Store {
                 .as_deref()
                 .and_then(|id| self.workflow_run_row(id).ok())
                 .and_then(|run| run.mission_id);
-            match self.start_workflow_run_with_trigger(
+            match self.start_workflow_run_with_trigger_and_connections(
                 &trigger.workflow_id,
                 &trigger.workspace,
                 &inputs,
@@ -4705,7 +5044,18 @@ impl Store {
                 trigger_kind,
                 parent_run_id.as_deref(),
                 mission_id,
-                |_, _| Ok(None),
+                {
+                    let requested = RunConnectionRequest {
+                        connection_ids: trigger.connection_ids.clone(),
+                        ..Default::default()
+                    };
+                    let workspace = trigger.workspace.clone();
+                    move |c, row| grant_trust_check_in(c, row, &workspace, &requested)
+                },
+                &RunConnectionRequest {
+                    connection_ids: trigger.connection_ids.clone(),
+                    ..Default::default()
+                },
             ) {
                 Ok(child) => {
                     for (artifact_id, version) in grants {
@@ -4816,6 +5166,11 @@ pub struct WorkflowTriggerRow {
     pub enabled: bool,
     pub created_by: String,
     pub created_at: String,
+    /// GitHub Connections slice: connections the triggered runs may
+    /// bind. A trigger naming a connection outside the workflow's
+    /// live trust grant starts no run (audited, event still
+    /// processed — the trigger is never disabled by a failed start).
+    pub connection_ids: Vec<String>,
 }
 
 fn workflow_trigger_row(r: &rusqlite::Row) -> rusqlite::Result<WorkflowTriggerRow> {
@@ -4830,6 +5185,10 @@ fn workflow_trigger_row(r: &rusqlite::Row) -> rusqlite::Result<WorkflowTriggerRo
         enabled: r.get::<_, i64>(7)? != 0,
         created_by: r.get(8)?,
         created_at: rfc3339(r.get(9)?),
+        connection_ids: serde_json::from_str(
+            &r.get::<_, Option<String>>(10)?.unwrap_or_else(|| "[]".into()),
+        )
+        .unwrap_or_default(),
     })
 }
 
@@ -4849,6 +5208,31 @@ impl Store {
         artifact_grants: &Value,
         actor: &str,
     ) -> Result<WorkflowTriggerRow> {
+        self.create_workflow_trigger_with_connections(
+            workflow_id,
+            event_key,
+            correlation_key,
+            workspace,
+            inputs_template,
+            artifact_grants,
+            &[],
+            actor,
+        )
+    }
+
+    /// GitHub Connections slice: as `create_workflow_trigger`, plus
+    /// the connections triggered runs may bind.
+    pub fn create_workflow_trigger_with_connections(
+        &self,
+        workflow_id: &str,
+        event_key: &str,
+        correlation_key: Option<&str>,
+        workspace: &str,
+        inputs_template: &Value,
+        artifact_grants: &Value,
+        connection_ids: &[String],
+        actor: &str,
+    ) -> Result<WorkflowTriggerRow> {
         if event_key.trim().is_empty() || event_key.len() > 128 || event_key.chars().any(char::is_control) {
             return Err(bad("event_key must be 1..=128 characters without control characters"));
         }
@@ -4866,15 +5250,17 @@ impl Store {
             if workflow.archived {
                 return Err(conflict("WORKFLOW_ARCHIVED", "Restore the workflow before adding a trigger for it"));
             }
+            let workspace_id = Self::workspace_id_in(c, workspace)?;
+            Self::validate_connection_ids_in(c, connection_ids, workspace_id)?;
             let id = format!("trig_{}", random_alnum(12));
             let now = now_ms();
             c.execute(
-                "INSERT INTO workflow_triggers(id,workflow_id,event_key,correlation_key,workspace,inputs_template,artifact_grants,enabled,created_by,created_at)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,1,?8,?9)",
-                params![id, workflow_id, event_key.trim(), correlation_key, workspace, inputs_template.to_string(), artifact_grants.to_string(), actor, now],
+                "INSERT INTO workflow_triggers(id,workflow_id,event_key,correlation_key,workspace,inputs_template,artifact_grants,enabled,created_by,created_at,connection_ids)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,1,?8,?9,?10)",
+                params![id, workflow_id, event_key.trim(), correlation_key, workspace, inputs_template.to_string(), artifact_grants.to_string(), actor, now, serde_json::to_string(connection_ids)?],
             )?;
             Self::audit_in(c, actor, "workflow.trigger_create", &id,
-                &json!({"workflow_id":workflow_id,"event_key":event_key,"workspace":workspace}).to_string())?;
+                &json!({"workflow_id":workflow_id,"event_key":event_key,"workspace":workspace,"connection_ids":connection_ids}).to_string())?;
             Ok(WorkflowTriggerRow {
                 id,
                 workflow_id: workflow_id.to_owned(),
@@ -4886,6 +5272,7 @@ impl Store {
                 enabled: true,
                 created_by: actor.to_owned(),
                 created_at: rfc3339(now),
+                connection_ids: connection_ids.to_vec(),
             })
         })?;
         self.notify();
@@ -4895,7 +5282,7 @@ impl Store {
     pub fn list_workflow_triggers(&self) -> Result<Vec<WorkflowTriggerRow>> {
         let c = self.db();
         let mut st = c.prepare(
-            "SELECT id,workflow_id,event_key,correlation_key,workspace,inputs_template,artifact_grants,enabled,created_by,created_at
+            "SELECT id,workflow_id,event_key,correlation_key,workspace,inputs_template,artifact_grants,enabled,created_by,created_at,connection_ids
              FROM workflow_triggers ORDER BY created_at,id",
         )?;
         let rows = st

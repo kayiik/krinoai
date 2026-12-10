@@ -1192,9 +1192,84 @@ impl Store {
     }
 }
 
+/// What a run start asks for in connections: per-role explicit
+/// bindings (`bindings: [{role, agent_id?, connection_id?}]`) and
+/// run-level connection ids (`connection_ids: [...]`). Templates
+/// never pin a concrete connection id; the binding picks it here.
+#[derive(Clone, Debug, Default)]
+pub struct RunConnectionRequest {
+    pub bindings: Vec<(String, Option<String>)>,
+    pub agent_bindings: Vec<(String, String)>,
+    pub connection_ids: Vec<String>,
+}
+
+impl RunConnectionRequest {
+    /// Every connection id the run may bind, deduplicated.
+    pub fn all_ids(&self) -> Vec<String> {
+        let mut out = self.connection_ids.clone();
+        for (_, conn) in &self.bindings {
+            if let Some(conn) = conn {
+                if !out.contains(conn) {
+                    out.push(conn.clone());
+                }
+            }
+        }
+        out
+    }
+
+    pub fn connection_for_role(&self, role: &str) -> Option<&str> {
+        self.bindings
+            .iter()
+            .find(|(r, _)| r == role)
+            .and_then(|(_, c)| c.as_deref())
+    }
+
+    pub fn agent_for_role(&self, role: &str) -> Option<&str> {
+        self.agent_bindings
+            .iter()
+            .find(|(r, _)| r == role)
+            .map(|(_, a)| a.as_str())
+    }
+}
+
+/// The trust check a schedule/trigger passes as the run-start
+/// `check` closure: returns the exact approved trust value IFF a
+/// live grant exists for (workflow, revision, workspace) and its
+/// connection list covers every connection the run will bind (and
+/// the grant carries script trust when the definition has scripts).
+/// Anything else returns None, so the run start refuses with
+/// SCRIPT_TRUST_REQUIRED / CONNECTION_NOT_GRANTED instead of
+/// starting an untrusted run.
+pub(crate) fn grant_trust_check_in(
+    c: &Connection,
+    workflow: &WorkflowRow,
+    workspace_path: &str,
+    requested: &RunConnectionRequest,
+) -> Result<Option<Value>> {
+    let workspace_id = Store::workspace_id_in(c, workspace_path)?;
+    let Some(grant) = Store::live_trust_grant_in(c, &workflow.id, workflow.revision, workspace_id)?
+    else {
+        return Ok(None);
+    };
+    if workflow.definition.has_scripts() && !grant.script_trust {
+        return Ok(None);
+    }
+    if !requested
+        .all_ids()
+        .iter()
+        .all(|id| grant.connection_ids.contains(id))
+    {
+        return Ok(None);
+    }
+    Ok(Some(json!({
+        "revision": workflow.revision,
+        "definition": workflow.definition,
+        "workspace": workspace_path,
+    })))
+}
+
 /// Parse a `connection_ids` JSON body field into a clean id list.
-pub fn parse_connection_ids(v: Option<&Value>) -> Result<Vec<String>> {
-    let Some(v) = v else { return Ok(vec![]) };
+pub fn parse_connection_ids(v: Option<&Value>) -> Result<Vec<String>> {    let Some(v) = v else { return Ok(vec![]) };
     if v.is_null() {
         return Ok(vec![]);
     }
@@ -1218,16 +1293,16 @@ pub fn parse_connection_ids(v: Option<&Value>) -> Result<Vec<String>> {
 }
 
 /// Parse per-role connection bindings from a run-start body:
-/// `[{"role": "...", "connection_id": "..."}]`.
-pub fn parse_role_bindings(v: Option<&Value>) -> Result<Vec<(String, Option<String>)>> {
-    let Some(v) = v else { return Ok(vec![]) };
+/// `[{"role": "...", "agent_id": "...", "connection_id": "..."}]`.
+pub fn parse_role_bindings(v: Option<&Value>) -> Result<RunConnectionRequest> {
+    let mut out = RunConnectionRequest::default();
+    let Some(v) = v else { return Ok(out) };
     if v.is_null() {
-        return Ok(vec![]);
+        return Ok(out);
     }
     let arr = v
         .as_array()
         .ok_or_else(|| bad("bindings must be a list of {role, agent_id?, connection_id?}"))?;
-    let mut out = Vec::new();
     for item in arr {
         let obj = item
             .as_object()
@@ -1247,7 +1322,16 @@ pub fn parse_role_bindings(v: Option<&Value>) -> Result<Vec<(String, Option<Stri
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        out.push((role, connection_id));
+        if let Some(agent_id) = obj
+            .get("agent_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        {
+            out.agent_bindings.push((role.clone(), agent_id));
+        }
+        out.bindings.push((role, connection_id));
     }
     Ok(out)
 }

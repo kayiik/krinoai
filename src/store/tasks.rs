@@ -132,9 +132,12 @@ pub struct TaskRow {
     /// — [{"id","text"}] — or None when the mission declares none.
     /// Only a `mission_verdicts` row moves the mission to achieved.
     pub criteria: Option<Value>,
+    /// GitHub Connections slice: the connection this task works
+    /// through, if any.
+    pub connection_id: Option<String>,
 }
 
-const TASK_COLS: &str = "t.id,t.workspace_id,w.path,t.title,t.brief,t.priority,t.status,t.parent_id,t.auto,t.tool,t.model,t.permissions,t.owner_session,t.note,t.result,t.handoff,t.created_by,t.reviewed,t.created_at,t.updated_at,t.completed_at,t.isolation,t.agent_id,t.done_when,t.origin,(SELECT json_object('routine_id',rr.routine_id,'run_id',rr.id,'definition_revision',rr.definition_revision,'status',rr.status,'reason',rr.reason) FROM routine_runs rr WHERE rr.task_id=t.id),t.outcome,t.workflow_step_run_id,t.stance,t.extra_addons,t.inherited_fields,t.refs,t.route,t.revises_task_id,t.owner_kind,t.due_at,t.on_overdue,t.overdue_notified_at,t.criteria";
+const TASK_COLS: &str = "t.id,t.workspace_id,w.path,t.title,t.brief,t.priority,t.status,t.parent_id,t.auto,t.tool,t.model,t.permissions,t.owner_session,t.note,t.result,t.handoff,t.created_by,t.reviewed,t.created_at,t.updated_at,t.completed_at,t.isolation,t.agent_id,t.done_when,t.origin,(SELECT json_object('routine_id',rr.routine_id,'run_id',rr.id,'definition_revision',rr.definition_revision,'status',rr.status,'reason',rr.reason) FROM routine_runs rr WHERE rr.task_id=t.id),t.outcome,t.workflow_step_run_id,t.stance,t.extra_addons,t.inherited_fields,t.refs,t.route,t.revises_task_id,t.owner_kind,t.due_at,t.on_overdue,t.overdue_notified_at,t.criteria,t.connection_id";
 
 fn task_row(r: &rusqlite::Row) -> rusqlite::Result<TaskRow> {
     Ok(TaskRow {
@@ -180,6 +183,7 @@ fn task_row(r: &rusqlite::Row) -> rusqlite::Result<TaskRow> {
         overdue_notified_at: r.get(37)?,
         criteria: r.get::<_, Option<String>>(38)?.map(|s| serde_json::from_str(&s).map_err(|e|
             rusqlite::Error::FromSqlConversionFailure(38, rusqlite::types::Type::Text, Box::new(e)))).transpose()?,
+        connection_id: r.get(39)?,
         routine: r.get::<_, Option<String>>(25)?.map(|s| serde_json::from_str(&s).map_err(|e|
             rusqlite::Error::FromSqlConversionFailure(25, rusqlite::types::Type::Text, Box::new(e)))).transpose()?,
     })
@@ -345,6 +349,10 @@ pub struct NewTask {
     /// Slice 3.8: the mission completion contract's declared criteria
     /// — [{"id","text"}] — or None when the mission declares none.
     pub criteria: Option<Value>,
+    /// GitHub Connections slice: the connection this task works
+    /// through (validated at creation: exists, active, same
+    /// workspace, agent granted when an agent is named).
+    pub connection_id: Option<String>,
 }
 
 pub enum ClaimOutcome {
@@ -824,15 +832,33 @@ impl Store {
                 None => None,
                 Some(criteria) => Some(Self::validate_criteria(criteria)?),
             };
+            // GitHub Connections slice: a task's connection must
+            // exist, be active, and be in this workspace; when an
+            // agent is named it must be granted the connection.
+            if let Some(conn_id) = &n.connection_id {
+                let conn = Self::connection_in(c, conn_id)?;
+                if conn.status == "revoked" {
+                    return Err(Error::new(409, "CONNECTION_REVOKED", format!("Connection {conn_id} was revoked")));
+                }
+                if conn.status != "active" {
+                    return Err(Error::new(409, "CONNECTION_NOT_GRANTED", format!("Connection {conn_id} is {}", conn.status)));
+                }
+                if conn.workspace_id != ws {
+                    return Err(bad("Connection is in a different workspace"));
+                }
+                if let Some(agent) = &agent_id {
+                    Self::validate_connection_for_agent_in(c, conn_id, agent, ws)?;
+                }
+            }
             let now = now_ms();
             c.execute(
-                "INSERT INTO tasks(workspace_id,title,brief,priority,parent_id,auto,tool,model,permissions,created_by,created_at,updated_at,isolation,agent_id,done_when,origin,stance,extra_addons,inherited_fields,revises_task_id,owner_kind,due_at,on_overdue,criteria)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)",
+                "INSERT INTO tasks(workspace_id,title,brief,priority,parent_id,auto,tool,model,permissions,created_by,created_at,updated_at,isolation,agent_id,done_when,origin,stance,extra_addons,inherited_fields,revises_task_id,owner_kind,due_at,on_overdue,criteria,connection_id)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)",
                 params![ws, title, n.brief, n.priority, n.parent_id, n.auto as i64, n.tool, n.model, n.permissions, n.created_by, now,
                     n.isolation.as_deref().filter(|i| *i == "worktree"), agent_id,
                     n.done_when.as_deref().map(str::trim).filter(|d| !d.is_empty()).map(|d| clip(d, 2000)), n.origin,
                     n.stance,serde_json::to_string(&n.extra_addons)?,n.inherited_fields,n.revises_task_id,
-                    owner_kind, n.due_at, n.on_overdue, criteria.as_ref().map(|v| v.to_string())],
+                    owner_kind, n.due_at, n.on_overdue, criteria.as_ref().map(|v| v.to_string()), n.connection_id],
             )?;
             let id = c.last_insert_rowid();
             if let Some(parent)=n.parent_id {

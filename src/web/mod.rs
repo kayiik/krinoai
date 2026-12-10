@@ -1007,6 +1007,15 @@ async fn create_task(State(app): State<Shared>, h: HeaderMap, Json(b): Json<Valu
             extra_addons: b.get("extra_addons").cloned().map(serde_json::from_value).transpose()?.unwrap_or_default(),
             inherited_fields: 0,
             revises_task_id: None,
+            // GitHub Connections slice: POST /api/tasks accepts a
+            // connection_id for the task's agent (validated in
+            // create_tasks_in).
+            connection_id: b
+                .get("connection_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
             // Slice 3.7: a task created here is owned by an agent, with
             // no human-task due date.
             owner_kind: Some("agent".into()),
@@ -1453,6 +1462,8 @@ async fn create_schedule(State(app): State<Shared>, h: HeaderMap, Json(b): Json<
             agent_id: agent.map(|g| g.id),
             workflow_id,
             target_kind: Some(target_kind),
+            // GitHub Connections slice: workflow-target only.
+            connection_ids: parse_connection_ids(b.get("connection_ids"))?,
         })?;
         Ok(Json(json!({"schedule": row.to_json()})))
     })

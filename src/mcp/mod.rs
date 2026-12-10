@@ -432,6 +432,10 @@ fn dispatch(app: &Shared, me: &SessionRow, name: &str, args: &Value, native_run:
                     on_overdue: None,
                     // Slice 3.8: no declared completion criteria.
                     criteria: None,
+                    // Delegation never carries a connection: the
+                    // operator grants connections to agents, and a
+                    // delegated task resolves its agent's grant.
+                    connection_id: None,
                 });
             }
             let made = store.create_tasks(batch)?;

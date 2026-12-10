@@ -143,9 +143,14 @@ pub struct ScheduleRow {
     /// needs no mission and is owned by the schedule's project.
     pub workflow_id: Option<String>,
     pub target_kind: String,
+    /// GitHub Connections slice: the connections a workflow-target
+    /// schedule's runs may bind (workflow-target only). A schedule
+    /// naming a connection outside the workflow's live trust grant
+    /// holds instead of starting.
+    pub connection_ids: Vec<String>,
 }
 
-const SCHED_COLS: &str = "s.id,s.name,s.prompt,s.workspace_id,w.path,s.spec,s.every_minutes,s.enabled,s.revision,s.tool,s.model,s.permissions,s.made_by,s.creator_session,s.session_id,s.next_run_at,s.last_run_at,s.failures,s.created_at,s.agent_id,s.blocked_reason,s.workflow_id,s.target_kind";
+const SCHED_COLS: &str = "s.id,s.name,s.prompt,s.workspace_id,w.path,s.spec,s.every_minutes,s.enabled,s.revision,s.tool,s.model,s.permissions,s.made_by,s.creator_session,s.session_id,s.next_run_at,s.last_run_at,s.failures,s.created_at,s.agent_id,s.blocked_reason,s.workflow_id,s.target_kind,s.connection_ids";
 
 fn sched_row(r: &rusqlite::Row) -> rusqlite::Result<ScheduleRow> {
     let spec: String = r.get(5)?;
@@ -173,6 +178,7 @@ fn sched_row(r: &rusqlite::Row) -> rusqlite::Result<ScheduleRow> {
         blocked_reason: r.get(20)?,
         workflow_id: r.get(21)?,
         target_kind: r.get::<_, Option<String>>(22)?.unwrap_or_else(|| "task".into()),
+        connection_ids: serde_json::from_str(&r.get::<_, Option<String>>(23)?.unwrap_or_else(|| "[]".into())).unwrap_or_default(),
     })
 }
 
@@ -204,6 +210,9 @@ pub struct NewSchedule {
     pub workflow_id: Option<String>,
     /// Slice 3.12: `task` (default) or `workflow`.
     pub target_kind: Option<String>,
+    /// GitHub Connections slice: connections a workflow-target
+    /// schedule's runs may bind.
+    pub connection_ids: Vec<String>,
 }
 
 /// Whether an agent may give a schedule this environment variable: a plain name that can't steer
@@ -255,6 +264,7 @@ impl ScheduleRow {
                 "next_run_at": opt_time(self.next_run_at), "overlap": "skip", "catch_up": "once",
                 "notify": "attention", "made_by": self.made_by,
                 "target_kind": self.target_kind, "workflow_id": self.workflow_id,
+                "connection_ids": self.connection_ids,
             }
         })
     }
@@ -268,6 +278,7 @@ impl ScheduleRow {
             "blocked_reason": self.blocked_reason,
             "env": self.env(), "revision": self.revision, "agent_id": self.agent_id,
             "target_kind": self.target_kind, "workflow_id": self.workflow_id,
+            "connection_ids": self.connection_ids,
             "repeat": self.spec.get("kind").cloned().unwrap_or(json!("interval")),
         })
     }
@@ -296,6 +307,12 @@ impl Store {
         if target_kind == "workflow" && n.workflow_id.as_deref().unwrap_or("").trim().is_empty() {
             return Err(bad("a workflow schedule needs a workflow_id"));
         }
+        // GitHub Connections slice: connection_ids are workflow-target
+        // only, and each must exist, be active, and be in this
+        // workspace (validated inside the transaction below).
+        if target_kind != "workflow" && !n.connection_ids.is_empty() {
+            return Err(bad("connection_ids are only for workflow-target schedules"));
+        }
         if let Some(p) = &n.permissions {
             check_permissions(p)?;
         }
@@ -322,12 +339,13 @@ impl Store {
             } else {
                 None
             };
+            Self::validate_connection_ids_in(c, &n.connection_ids, ws)?;
             c.execute(
-                "INSERT INTO schedules(id,name,prompt,workspace_id,spec,every_minutes,enabled,tool,model,permissions,made_by,creator_session,next_run_at,created_at,agent_id,workflow_id,target_kind)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+                "INSERT INTO schedules(id,name,prompt,workspace_id,spec,every_minutes,enabled,tool,model,permissions,made_by,creator_session,next_run_at,created_at,agent_id,workflow_id,target_kind,connection_ids)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
                 params![id, clip(n.name.trim(), 120), n.prompt, ws, n.spec.to_string(), every, enabled as i64,
                     n.tool, n.model, n.permissions, n.made_by, n.creator_session, next_run_at, now, agent_id,
-                    n.workflow_id, target_kind],
+                    n.workflow_id, target_kind, serde_json::to_string(&n.connection_ids)?],
             )?;
             Self::audit_in(c, n.creator_session.as_deref().unwrap_or("operator"), "schedule.create", &id, &n.name)?;
             Ok(())
@@ -442,6 +460,24 @@ impl Store {
         }
         if let Some(t) = patch.get("target_kind").and_then(Value::as_str) {
             s.spec["target_kind"] = json!(t);
+        }
+        // GitHub Connections slice: connection_ids live in the column,
+        // not the spec. Workflow-target only; each id must exist, be
+        // active, and be in the schedule's workspace.
+        if let Some(ids) = patch.get("connection_ids") {
+            let ids = parse_connection_ids(Some(ids))?;
+            if s.target_kind != "workflow" && !ids.is_empty() {
+                return Err(bad("connection_ids are only for workflow-target schedules"));
+            }
+            let ws = s.workspace_id;
+            self.tx(|c| {
+                Self::validate_connection_ids_in(c, &ids, ws)?;
+                c.execute(
+                    "UPDATE schedules SET connection_ids=?2 WHERE id=?1",
+                    params![id, serde_json::to_string(&ids)?],
+                )?;
+                Ok(())
+            })?;
         }
         let recover=patch.as_object().is_some_and(|p|p.len()==1 && p.get("enabled")==Some(&Value::Bool(true)));
         let updated = self.set_schedule_with_recovery(id, &s.spec, recover)?;
@@ -588,7 +624,16 @@ impl Store {
             };
             let occurrence = format!("schedule:{}:{}", sc.id, sc.next_run_at.unwrap_or(now_ms));
             let inputs = sc.workflow_inputs();
-            match self.start_workflow_run_with_trigger(
+            // GitHub Connections slice: the schedule's connection ids
+            // travel into the run, and the trust check loads the live
+            // grant for this workflow revision — a schedule without a
+            // covering grant holds instead of starting.
+            let requested = RunConnectionRequest {
+                connection_ids: sc.connection_ids.clone(),
+                ..Default::default()
+            };
+            let workspace = sc.workspace.clone();
+            match self.start_workflow_run_with_trigger_and_connections(
                 &workflow_id,
                 &sc.workspace,
                 &inputs,
@@ -597,7 +642,13 @@ impl Store {
                 "schedule",
                 None,
                 None,
-                |_, _| Ok(None),
+                {
+                    let requested = requested.clone();
+                    move |c, row| {
+                        grant_trust_check_in(c, row, &workspace, &requested)
+                    }
+                },
+                &requested,
             ) {
                 Ok(run) => {
                     self.schedule_advanced_with_zone(&sc.id, None, zone, now_ms)?;
@@ -608,13 +659,17 @@ impl Store {
                     if matches!(
                         error.code.as_str(),
                         "SCRIPT_TRUST_REQUIRED" | "TIER_NOT_SET_UP" | "UNKNOWN_MODEL_TIER"
+                            | "CONNECTION_MISSING" | "CONNECTION_NOT_GRANTED" | "CONNECTION_REVOKED"
                     ) =>
                 {
                     // A workflow that cannot start as configured
                     // holds its schedule, like an unmapped legacy
                     // schedule: the operator fixes the mapping
                     // instead of the tick retrying forever.
+                    // CONNECTION_* failures never count toward
+                    // pause_after_failures.
                     let _ = self.hold_schedule_occurrence(&sc, &error.message);
+                    let _ = self.audit("system", "schedule.workflow_failed", &sc.id, &error.message);
                 }
                 Err(error) => {
                     let _ = self.schedule_result(&sc.id, false);
