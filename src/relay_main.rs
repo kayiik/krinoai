@@ -21,6 +21,7 @@ mod mcp;
 mod relay;
 mod runner;
 mod store;
+mod tls;
 mod util;
 mod web;
 mod worktree;
@@ -48,6 +49,12 @@ enum Commands {
         bind: Option<IpAddr>,
         #[arg(long, default_value_t = 7879)]
         port: u16,
+        /// Serve HTTPS with a TLS listener (dual-stack IPv4+IPv6):
+        /// the identity under <state>/tls (operator-supplied
+        /// cert.pem/key.pem, else a generated self-signed pair).
+        /// KRINO_TLS=1 enables it too.
+        #[arg(long)]
+        tls: bool,
     },
     /// Create, list, or revoke relay keys (`krino_relay_...`).
     /// A key is minted here, on the relay host, and pasted into the
@@ -70,15 +77,19 @@ enum Commands {
     },
 }
 
-async fn serve(state: Option<PathBuf>, bind: Option<IpAddr>, port: u16) -> util::Result<()> {
+async fn serve(state: Option<PathBuf>, bind: Option<IpAddr>, port: u16, tls: bool) -> util::Result<()> {
     let bind: IpAddr = bind.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    let tls = tls
+        || std::env::var("KRINO_TLS")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
     let root = compat::startup_state(state)?;
     let root = std::path::absolute(root)?;
     std::fs::create_dir_all(&root)?;
     let store = store::Store::open(&root)?;
     let id = relay::server::relay_id(&store)?;
     let state = relay::server::RelayState::new(store, root, id);
-    relay::server::serve_relay(state, bind, port).await
+    relay::server::serve_relay(state, bind, port, tls).await
 }
 
 fn manage_key(
@@ -137,7 +148,7 @@ fn manage_key(
 async fn main() {
     let cli = Cli::parse();
     let result = match cli.command {
-        Commands::Serve { state, bind, port } => serve(state, bind, port).await,
+        Commands::Serve { state, bind, port, tls } => serve(state, bind, port, tls).await,
         Commands::Key { state, label, list, revoke, revoke_all } => {
             manage_key(state, label, list, revoke, revoke_all)
         }

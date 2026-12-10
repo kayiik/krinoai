@@ -535,6 +535,7 @@ CREATE TABLE IF NOT EXISTS machines(
   auth_kind TEXT NOT NULL DEFAULT 'relay_key' CHECK(auth_kind IN ('relay_key')),
   secret TEXT NOT NULL DEFAULT '', secret_env TEXT NOT NULL DEFAULT '',
   fingerprint TEXT, last_seen_at INTEGER,
+  tls_cert_pem TEXT NOT NULL DEFAULT '',
   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 "#;
 
@@ -1069,6 +1070,11 @@ impl Store {
             ("tasks", "completed_by", "TEXT"),
             ("workflow_step_runs", "artifact_id", "TEXT"),
             ("workflow_step_runs", "artifact_version", "TEXT"),
+            // TLS (A1): a machine may pin its relay's self-signed
+            // certificate PEM, so `https://` relays work without a
+            // publicly trusted certificate. The PEM is never in
+            // public JSON (only `has_tls_cert`).
+            ("machines", "tls_cert_pem", "TEXT NOT NULL DEFAULT ''"),
             // Slice 3.9: artifacts v2 (kind2 / reference / versioning /
             // provenance) and the event bus columns.
             ("artifacts", "kind2", "TEXT NOT NULL DEFAULT 'content'"),

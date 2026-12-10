@@ -33,6 +33,12 @@ pub struct RelayEndpoint {
     pub auth_header: Option<String>,
     pub default_workdir: Option<String>,
     pub machine_id: Option<String>,
+    /// PEM of the relay's self-signed certificate, pinned on the
+    /// machine record (`krino machine --tls-cert`). When set, the
+    /// relay client trusts exactly this certificate for `https://`
+    /// endpoints instead of the public WebPKI roots; when absent, a
+    /// remote `https://` relay needs a publicly trusted certificate.
+    pub tls_root_pem: Option<String>,
 }
 
 impl RelayEndpoint {
@@ -44,6 +50,7 @@ impl RelayEndpoint {
     pub fn from_runtime(rt: &RuntimeRow, store: Option<&Store>) -> Result<Self> {
         let machine_id = rt.config["machine_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
         let direct_url = rt.config["url"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+        let tls_root_pem: Option<String>;
         let (url, secret) = match (&machine_id, &direct_url) {
             (Some(mid), None) => {
                 let Some(store) = store else {
@@ -54,10 +61,20 @@ impl RelayEndpoint {
                 };
                 let m = store.machine(mid)?;
                 let secret = super::machines::resolve_machine_secret(&m)?;
+                tls_root_pem = if m.tls_cert_pem.trim().is_empty() {
+                    None
+                } else {
+                    Some(m.tls_cert_pem.clone())
+                };
                 (m.base_url.trim_end_matches('/').to_owned(), secret)
             }
             (None, Some(url)) => {
                 let secret = resolve_config_secret(rt)?;
+                tls_root_pem = rt.config["tls_cert_pem"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
                 (url.trim_end_matches('/').to_owned(), secret)
             }
             (Some(_), Some(_)) => {
@@ -88,6 +105,7 @@ impl RelayEndpoint {
             auth_header: Some(format!("Bearer {secret}")),
             default_workdir,
             machine_id,
+            tls_root_pem,
         })
     }
 
@@ -102,7 +120,16 @@ impl RelayEndpoint {
             auth_header: Some(format!("Bearer {secret}")),
             default_workdir: None,
             machine_id: None,
+            tls_root_pem: None,
         })
+    }
+
+    /// Pin the relay's self-signed certificate (PEM) for `https://`
+    /// endpoints. Without a pin, a remote relay needs a publicly
+    /// trusted certificate.
+    pub fn with_tls_root_pem(mut self, pem: String) -> Self {
+        self.tls_root_pem = Some(pem);
+        self
     }
 }
 
@@ -125,13 +152,27 @@ fn resolve_config_secret(rt: &RuntimeRow) -> Result<String> {
         .ok_or_else(|| bad(format!("No relay key configured for runtime \"{}\"", rt.name)))
 }
 
-fn agent_for(timeout: Option<Duration>) -> ureq::Agent {
-    ureq::Agent::config_builder()
+/// ureq agent for one relay endpoint. With a pinned relay
+/// certificate, the agent trusts exactly that certificate for
+/// `https://` (a self-signed relay cert); without one, the public
+/// WebPKI roots apply, so a remote relay needs a publicly trusted
+/// certificate. A bad pin is a caller error, never a silent
+/// trust-everything fallback.
+fn agent_for(timeout: Option<Duration>, tls_root_pem: Option<&str>) -> Result<ureq::Agent> {
+    let mut builder = ureq::Agent::config_builder()
         .proxy(None)
         .max_redirects(0)
-        .timeout_global(timeout)
-        .build()
-        .into()
+        .timeout_global(timeout);
+    if let Some(pem) = tls_root_pem.filter(|s| !s.trim().is_empty()) {
+        let cert = ureq::tls::Certificate::from_pem(pem.as_bytes())
+            .map_err(|e| bad(format!("Pinned relay certificate is not valid PEM: {e}")))?;
+        builder = builder.tls_config(
+            ureq::tls::TlsConfig::builder()
+                .root_certs(ureq::tls::RootCerts::new_with_certs(&[cert]))
+                .build(),
+        );
+    }
+    Ok(builder.build().into())
 }
 
 fn build_url(endpoint: &RelayEndpoint, path: &str) -> String {
@@ -139,7 +180,7 @@ fn build_url(endpoint: &RelayEndpoint, path: &str) -> String {
 }
 
 fn post_json(endpoint: &RelayEndpoint, path: &str, body: &Value) -> Result<Value> {
-    let agent = agent_for(Some(Duration::from_secs(60)));
+    let agent = agent_for(Some(Duration::from_secs(60)), endpoint.tls_root_pem.as_deref())?;
     let url = build_url(endpoint, path);
     let mut req = agent.post(&url);
     if let Some(h) = &endpoint.auth_header {
@@ -163,7 +204,7 @@ fn post_json(endpoint: &RelayEndpoint, path: &str, body: &Value) -> Result<Value
 }
 
 fn get_json(endpoint: &RelayEndpoint, path: &str) -> Result<Value> {
-    let agent = agent_for(Some(Duration::from_secs(30)));
+    let agent = agent_for(Some(Duration::from_secs(30)), endpoint.tls_root_pem.as_deref())?;
     let url = build_url(endpoint, path);
     let mut req = agent.get(&url);
     if let Some(h) = &endpoint.auth_header {
@@ -184,7 +225,7 @@ fn get_json(endpoint: &RelayEndpoint, path: &str) -> Result<Value> {
 }
 
 fn get_text(endpoint: &RelayEndpoint, path: &str) -> Result<String> {
-    let agent = agent_for(Some(Duration::from_secs(30)));
+    let agent = agent_for(Some(Duration::from_secs(30)), endpoint.tls_root_pem.as_deref())?;
     let url = build_url(endpoint, path);
     let mut req = agent.get(&url);
     if let Some(h) = &endpoint.auth_header {
@@ -616,5 +657,55 @@ mod tests {
         assert!(outcome.diff_patch.as_deref().unwrap_or("").contains("+fixed"));
         assert!(events.iter().any(|e| e["type"] == "TEXT_MESSAGE_CONTENT"));
         assert!(events.iter().any(|e| e["type"] == "RUN_FINISHED"));
+    }
+
+    #[test]
+    fn tls_relay_probe_needs_the_pinned_certificate() {
+        // A real relay server on TLS (self-signed identity, as
+        // `krino-relay serve --tls` mints): the client connects only
+        // with the pinned certificate, and refuses the same relay
+        // without the pin — no trust-everything fallback.
+        use std::net::IpAddr;
+        let relay_dir = tempfile::tempdir().unwrap();
+        let relay_root = relay_dir.path().join("relay-state");
+        let relay_store = Store::open(&relay_root).unwrap();
+        let (relay_key, _) =
+            crate::auth::generate_relay_key(&relay_store, "main-test").unwrap();
+        let relay_state = crate::relay::server::RelayState::new(
+            relay_store.clone(),
+            relay_root.clone(),
+            crate::relay::server::relay_id(&relay_store).unwrap(),
+        );
+        let identity = crate::tls::load_or_create_identity(&relay_root).unwrap();
+        let cert_pem = identity.cert_pem.clone();
+        let config = crate::tls::server_config(&identity).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let listener = rt
+            .block_on(crate::tls::TlsListener::bind(
+                IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                0,
+                config,
+            ))
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = rt.spawn(crate::relay::server::serve_relay_tls_on(
+            listener,
+            relay_state,
+        ));
+        let url = format!("https://127.0.0.1:{port}");
+        let pinned = RelayEndpoint::from_parts(&url, &relay_key)
+            .unwrap()
+            .with_tls_root_pem(cert_pem);
+        let probe = probe_relay(&pinned).unwrap();
+        assert_eq!(probe["ok"], true);
+        assert_eq!(probe["connected"], true);
+        // Same relay, same key, no pin: the self-signed certificate
+        // must not be trusted.
+        let unpinned = RelayEndpoint::from_parts(&url, &relay_key).unwrap();
+        assert!(
+            probe_relay(&unpinned).is_err(),
+            "an unpinned client must refuse a self-signed relay"
+        );
+        server.abort();
     }
 }

@@ -504,18 +504,36 @@ pub fn router(state: Arc<RelayState>) -> Router {
         .with_state(state)
 }
 
-/// Serve the relay until the process is killed. Plain TCP listener:
-/// Krino has no TLS listener yet, so remote relays must sit behind
-/// an operator-provided tunnel (see protocol.rs); loopback http is
-/// for local/test use, and `valid_server_url` refuses plaintext
-/// remote on the main side.
-pub async fn serve_relay(state: Arc<RelayState>, bind: IpAddr, port: u16) -> Result<()> {
-    let listener = tokio::net::TcpListener::bind((bind, port))
+/// Serve the relay until the process is killed. With `tls` the
+/// listener is HTTPS (dual-stack; identity under
+/// `<state>/tls`, operator-supplied or generated self-signed — see
+/// `crate::tls`); without it, plain TCP exactly as before.
+/// Loopback http is for local/test use, and `valid_server_url`
+/// refuses plaintext remote on the main side.
+pub async fn serve_relay(state: Arc<RelayState>, bind: IpAddr, port: u16, tls: bool) -> Result<()> {
+    if tls {
+        let identity = crate::tls::load_or_create_identity(&state.root)?;
+        let config = crate::tls::server_config(&identity)?;
+        let listener = crate::tls::TlsListener::bind(bind, port, config)
+            .await
+            .map_err(|e| bad(format!("Cannot listen with TLS on {bind}:{port} ({e})")))?;
+        let port = listener.local_addr()?.port();
+        println!("krino-relay {} listening on https://{bind}:{port} (relay_id {})", RELAY_VERSION, state.relay_id);
+        return serve_relay_tls_on(listener, state).await;
+    }
+    let listener = crate::tls::dual_stack_listener(bind, port)
         .await
         .map_err(|e| bad(format!("Cannot listen on {bind}:{port} ({e})")))?;
     let port = listener.local_addr()?.port();
     println!("krino-relay {} listening on {bind}:{port} (relay_id {})", RELAY_VERSION, state.relay_id);
     serve_relay_on(listener, state).await
+}
+
+/// Serve on an already-bound TLS listener (tests bind port 0 first
+/// to learn the port).
+pub async fn serve_relay_tls_on(listener: crate::tls::TlsListener, state: Arc<RelayState>) -> Result<()> {
+    axum::serve(listener, router(state)).await?;
+    Ok(())
 }
 
 /// Serve on an already-bound listener (tests bind port 0 first to
