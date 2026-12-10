@@ -1514,7 +1514,7 @@ mod tests {
         s.ensure_builtins("copilot", &d.path().join("assistant")).unwrap();
         let agent = s
             .create_agent(
-                &json!({"name": "Coder", "role": "Builds", "tool": "copilot", "project": d.path().to_string_lossy()}),
+                &json!({"name": "Builder", "role": "Builds", "tool": "copilot", "project": d.path().to_string_lossy()}),
                 "operator",
             )
             .unwrap();
@@ -1575,7 +1575,7 @@ mod tests {
         let ws = workspace(&s, &d);
         let wf = s
             .create_workflow(
-                &json!({"name":"W","definition":{"steps":[{"key":"t","kind":"task","role":"coder",
+                &json!({"name":"W","definition":{"version":2,"steps":[{"key":"t","kind":"task","role":"coder",
                     "title":"T","brief":"B","done_when":"Done","connection_kind":"github"}]}}),
                 now_ms(),
             )
