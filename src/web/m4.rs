@@ -906,7 +906,7 @@ async fn grant_workflow_trust(
     bytes: Bytes,
 ) -> ApiResult {
     let actor = operator(&app, &h)?;
-    let input = body(&bytes, &["workspace_id", "workspace", "connection_ids", "script_trust", "revision", "auto_send_kinds", "expires_at"])?;
+    let input = body(&bytes, &["workspace_id", "workspace", "connection_ids", "script_trust", "revision", "auto_send_kinds", "expires_at", "operator_scope"])?;
     let connection_ids = parse_connection_ids(input.get("connection_ids"))?;
     let script_trust = input.get("script_trust").and_then(Value::as_bool).unwrap_or(false);
     // Trust-relaxation auto-send: the action kinds this grant covers
@@ -932,7 +932,7 @@ async fn grant_workflow_trust(
                 Store::workspace_id_in(&app.store.db(), workspace)?
             }
         };
-        let grant = app.store.create_trust_grant(
+        let grant = app.store.create_trust_grant_scoped(
             &id,
             revision,
             workspace_id,
@@ -941,6 +941,7 @@ async fn grant_workflow_trust(
             &auto_send_kinds,
             expires_at,
             &actor,
+            input.get("operator_scope").and_then(Value::as_str),
         )?;
         Ok(Json(json!({"grant": grant})))
     })
@@ -962,7 +963,10 @@ async fn get_workflow_trust(
         let workflow = app.store.workflow(&id)?;
         let revision = revision.unwrap_or(workflow.revision);
         let grant = match workspace_id {
-            Some(ws) => app.store.live_trust_grant(&id, revision, ws)?,
+            Some(ws) => match q.get("operator_scope").map(String::as_str) {
+                Some(scope) => app.store.live_trust_grant_scoped(&id, revision, ws, Some(scope))?,
+                None => app.store.live_trust_grant(&id, revision, ws)?,
+            },
             None => None,
         };
         Ok(Json(json!({"grant": grant})))
@@ -977,7 +981,7 @@ async fn revoke_workflow_trust(
     bytes: Bytes,
 ) -> ApiResult {
     let actor = operator(&app, &h)?;
-    let input = body(&bytes, &["workspace_id", "workspace", "revision"])?;
+    let input = body(&bytes, &["workspace_id", "workspace", "revision", "operator_scope"])?;
     blocking(move || {
         let workflow = app.store.workflow(&id)?;
         let revision = input
@@ -991,7 +995,7 @@ async fn revoke_workflow_trust(
                 Store::workspace_id_in(&app.store.db(), workspace)?
             }
         };
-        app.store.revoke_trust_grant(&id, revision, workspace_id, &actor)?;
+        app.store.revoke_trust_grant_scoped(&id, revision, workspace_id, &actor, input.get("operator_scope").and_then(Value::as_str))?;
         Ok(Json(json!({"revoked": true})))
     })
     .await

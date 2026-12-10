@@ -150,6 +150,9 @@ pub struct TrustGrantRow {
     /// "trust"` gate may auto-approve under this grant. Empty means
     /// no auto-send — Guarded stays the default.
     pub auto_send_kinds: Vec<String>,
+    /// Multi-user: the operator this grant is scoped to (None:
+    /// unscoped — matches any caller).
+    pub operator_scope: Option<String>,
     pub granted_by: String,
     pub granted_at: String,
     pub expires_at: Option<String>,
@@ -169,6 +172,7 @@ fn trust_grant_row(r: &rusqlite::Row) -> rusqlite::Result<TrustGrantRow> {
         connection_ids,
         script_trust: r.get::<_, i64>(5)? != 0,
         auto_send_kinds,
+        operator_scope: r.get(11)?,
         granted_by: r.get(7)?,
         granted_at: rfc3339(r.get(8)?),
         expires_at: r.get::<_, Option<i64>>(9)?.map(rfc3339),
@@ -1024,7 +1028,40 @@ impl Store {
         expires_at: Option<i64>,
         actor: &str,
     ) -> Result<TrustGrantRow> {
+        self.create_trust_grant_scoped(
+            workflow_id,
+            definition_revision,
+            workspace_id,
+            connection_ids,
+            script_trust,
+            auto_send_kinds,
+            expires_at,
+            actor,
+            None,
+        )
+    }
+
+    /// Record (or replace) the live trust grant for one
+    /// (workflow, revision, workspace, operator scope). `operator_scope`
+    /// None is the legacy unscoped grant; Some(name) scopes the grant
+    /// to that operator (normalised, case-insensitive). Scoped grants
+    /// coexist with each other and with the unscoped grant.
+    pub fn create_trust_grant_scoped(
+        &self,
+        workflow_id: &str,
+        definition_revision: i64,
+        workspace_id: i64,
+        connection_ids: &[String],
+        script_trust: bool,
+        auto_send_kinds: &[String],
+        expires_at: Option<i64>,
+        actor: &str,
+        operator_scope: Option<&str>,
+    ) -> Result<TrustGrantRow> {
         validate_auto_send_kinds(auto_send_kinds)?;
+        let operator_scope = operator_scope
+            .map(crate::auth::normalize_person_name)
+            .transpose()?;
         let row = self.tx(|c| {
             let workflow = Self::workflow_in(c, workflow_id)?;
             if workflow.revision != definition_revision {
@@ -1035,26 +1072,45 @@ impl Store {
             }
             Self::validate_connection_ids_in(c, connection_ids, workspace_id)?;
             let now = now_ms();
-            let id = format!("tg_{}", random_alnum(12));
-            c.execute(
-                "INSERT INTO workflow_trust_grants(id,workflow_id,definition_revision,workspace_id,connection_ids,script_trust,auto_send_kinds,granted_by,granted_at,expires_at,revoked_at)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,NULL)
-                 ON CONFLICT(workflow_id,definition_revision,workspace_id) WHERE revoked_at IS NULL
-                 DO UPDATE SET connection_ids=excluded.connection_ids, script_trust=excluded.script_trust,
-                   auto_send_kinds=excluded.auto_send_kinds, expires_at=excluded.expires_at,
-                   granted_by=excluded.granted_by, granted_at=excluded.granted_at, id=excluded.id",
-                params![id, workflow_id, definition_revision, workspace_id,
-                    serde_json::to_string(connection_ids)?, script_trust as i64,
-                    serde_json::to_string(auto_send_kinds)?, actor, now, expires_at],
+            // Explicit replace, not ON CONFLICT: the live index is an
+            // expression index (COALESCE(operator_scope,'')), which an
+            // ON CONFLICT target cannot name. The replace lookup is
+            // exact-scope: creating a scoped grant must not overwrite
+            // the unscoped grant (or another operator's grant).
+            let existing = Self::live_trust_grant_exact_in(
+                c,
+                workflow_id,
+                definition_revision,
+                workspace_id,
+                operator_scope.as_deref(),
             )?;
+            let id = format!("tg_{}", random_alnum(12));
+            match existing {
+                Some(old) => {
+                    c.execute(
+                        "UPDATE workflow_trust_grants SET id=?2,connection_ids=?3,script_trust=?4,auto_send_kinds=?5,operator_scope=?6,granted_by=?7,granted_at=?8,expires_at=?9 WHERE id=?1",
+                        params![old.id, id, serde_json::to_string(connection_ids)?, script_trust as i64,
+                            serde_json::to_string(auto_send_kinds)?, operator_scope, actor, now, expires_at],
+                    )?;
+                }
+                None => {
+                    c.execute(
+                        "INSERT INTO workflow_trust_grants(id,workflow_id,definition_revision,workspace_id,connection_ids,script_trust,auto_send_kinds,operator_scope,granted_by,granted_at,expires_at,revoked_at)
+                         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,NULL)",
+                        params![id, workflow_id, definition_revision, workspace_id,
+                            serde_json::to_string(connection_ids)?, script_trust as i64,
+                            serde_json::to_string(auto_send_kinds)?, operator_scope, actor, now, expires_at],
+                    )?;
+                }
+            }
             Self::audit_in(
                 c,
                 actor,
                 "workflow.trust_grant",
                 workflow_id,
-                &json!({"revision":definition_revision,"workspace_id":workspace_id,"connection_ids":connection_ids,"script_trust":script_trust,"auto_send_kinds":auto_send_kinds,"expires_at":expires_at}).to_string(),
+                &json!({"revision":definition_revision,"workspace_id":workspace_id,"connection_ids":connection_ids,"script_trust":script_trust,"auto_send_kinds":auto_send_kinds,"expires_at":expires_at,"operator_scope":operator_scope}).to_string(),
             )?;
-            Self::live_trust_grant_in(c, workflow_id, definition_revision, workspace_id)?
+            Self::live_trust_grant_exact_in(c, workflow_id, definition_revision, workspace_id, operator_scope.as_deref())?
                 .ok_or_else(|| internal("Trust grant was not recorded"))
         })?;
         // Trust-relaxation auto-send: a (re-)grant resumes runs
@@ -1065,43 +1121,139 @@ impl Store {
         Ok(row)
     }
 
+    /// The live grant for one (workflow, revision, workspace) that a
+    /// caller with *proven* scope `caller_scope` may use. An unscoped
+    /// (NULL) grant matches any caller; a scoped grant matches only
+    /// its own scope. A caller that cannot prove a scope
+    /// (`caller_scope` None) matches only unscoped grants —
+    /// fail-closed: an unprovable caller never inherits another
+    /// operator's scoped grant. `live_trust_grant_in` is that
+    /// fail-closed read (no proven scope).
+    pub(crate) fn live_trust_grant_scoped_in(
+        c: &Connection,
+        workflow_id: &str,
+        definition_revision: i64,
+        workspace_id: i64,
+        caller_scope: Option<&str>,
+    ) -> Result<Option<TrustGrantRow>> {
+        // Two query shapes: the scoped one binds the caller's scope
+        // as ?5, the fail-closed one has no scope parameter at all
+        // (binding a 5th parameter to a 4-parameter query errors).
+        const COLS: &str = "SELECT id,workflow_id,definition_revision,workspace_id,connection_ids,script_trust,auto_send_kinds,granted_by,granted_at,expires_at,revoked_at,operator_scope FROM workflow_trust_grants";
+        Ok(match caller_scope {
+            Some(scope) => c
+                .query_row(
+                    &format!(
+                        "{COLS} WHERE workflow_id=?1 AND definition_revision=?2 AND workspace_id=?3 AND revoked_at IS NULL
+                           AND (expires_at IS NULL OR expires_at>?4) AND (operator_scope IS NULL OR operator_scope=?5 COLLATE NOCASE)
+                         ORDER BY operator_scope IS NOT NULL DESC LIMIT 1"
+                    ),
+                    params![workflow_id, definition_revision, workspace_id, now_ms(), scope],
+                    trust_grant_row,
+                )
+                .optional()?,
+            None => c
+                .query_row(
+                    &format!(
+                        "{COLS} WHERE workflow_id=?1 AND definition_revision=?2 AND workspace_id=?3 AND revoked_at IS NULL
+                           AND (expires_at IS NULL OR expires_at>?4) AND operator_scope IS NULL"
+                    ),
+                    params![workflow_id, definition_revision, workspace_id, now_ms()],
+                    trust_grant_row,
+                )
+                .optional()?,
+        })
+    }
+
+    /// Exact-scope live read (for grant replacement): None matches
+    /// only the unscoped grant, Some(scope) only that scope's grant.
+    pub(crate) fn live_trust_grant_exact_in(
+        c: &Connection,
+        workflow_id: &str,
+        definition_revision: i64,
+        workspace_id: i64,
+        operator_scope: Option<&str>,
+    ) -> Result<Option<TrustGrantRow>> {
+        const COLS: &str = "SELECT id,workflow_id,definition_revision,workspace_id,connection_ids,script_trust,auto_send_kinds,granted_by,granted_at,expires_at,revoked_at,operator_scope FROM workflow_trust_grants";
+        Ok(match operator_scope {
+            Some(scope) => c
+                .query_row(
+                    &format!(
+                        "{COLS} WHERE workflow_id=?1 AND definition_revision=?2 AND workspace_id=?3 AND revoked_at IS NULL
+                           AND (expires_at IS NULL OR expires_at>?4) AND operator_scope=?5 COLLATE NOCASE"
+                    ),
+                    params![workflow_id, definition_revision, workspace_id, now_ms(), scope],
+                    trust_grant_row,
+                )
+                .optional()?,
+            None => c
+                .query_row(
+                    &format!(
+                        "{COLS} WHERE workflow_id=?1 AND definition_revision=?2 AND workspace_id=?3 AND revoked_at IS NULL
+                           AND (expires_at IS NULL OR expires_at>?4) AND operator_scope IS NULL"
+                    ),
+                    params![workflow_id, definition_revision, workspace_id, now_ms()],
+                    trust_grant_row,
+                )
+                .optional()?,
+        })
+    }
+
     pub(crate) fn live_trust_grant_in(
         c: &Connection,
         workflow_id: &str,
         definition_revision: i64,
         workspace_id: i64,
     ) -> Result<Option<TrustGrantRow>> {
-        Ok(c.query_row(
-            "SELECT id,workflow_id,definition_revision,workspace_id,connection_ids,script_trust,auto_send_kinds,granted_by,granted_at,expires_at,revoked_at
-             FROM workflow_trust_grants
-             WHERE workflow_id=?1 AND definition_revision=?2 AND workspace_id=?3 AND revoked_at IS NULL
-               AND (expires_at IS NULL OR expires_at>?4)",
-            params![workflow_id, definition_revision, workspace_id, now_ms()],
-            trust_grant_row,
-        )
-        .optional()?)
+        Self::live_trust_grant_scoped_in(c, workflow_id, definition_revision, workspace_id, None)
     }
 
     /// Trust-relaxation auto-send: a live trust grant for this
     /// workflow and workspace at *any* revision, if one exists. Used
     /// only to tell a revision mismatch apart from "no grant at
     /// all" when a trust gate blocks — the gate still opens for a
-    /// human either way; the audit reason is what differs.
+    /// human either way; the audit reason is what differs. Same
+    /// scoping as the exact-revision read: an unprovable caller sees
+    /// only unscoped grants.
     pub(crate) fn live_trust_grant_any_revision_in(
         c: &Connection,
         workflow_id: &str,
         workspace_id: i64,
     ) -> Result<Option<TrustGrantRow>> {
-        Ok(c.query_row(
-            "SELECT id,workflow_id,definition_revision,workspace_id,connection_ids,script_trust,auto_send_kinds,granted_by,granted_at,expires_at,revoked_at
-             FROM workflow_trust_grants
-             WHERE workflow_id=?1 AND workspace_id=?2 AND revoked_at IS NULL
-               AND (expires_at IS NULL OR expires_at>?3)
-             ORDER BY definition_revision DESC LIMIT 1",
-            params![workflow_id, workspace_id, now_ms()],
-            trust_grant_row,
-        )
-        .optional()?)
+        Self::live_trust_grant_any_revision_scoped_in(c, workflow_id, workspace_id, None)
+    }
+
+    pub(crate) fn live_trust_grant_any_revision_scoped_in(
+        c: &Connection,
+        workflow_id: &str,
+        workspace_id: i64,
+        caller_scope: Option<&str>,
+    ) -> Result<Option<TrustGrantRow>> {
+        const COLS: &str = "SELECT id,workflow_id,definition_revision,workspace_id,connection_ids,script_trust,auto_send_kinds,granted_by,granted_at,expires_at,revoked_at,operator_scope FROM workflow_trust_grants";
+        Ok(match caller_scope {
+            Some(scope) => c
+                .query_row(
+                    &format!(
+                        "{COLS} WHERE workflow_id=?1 AND workspace_id=?2 AND revoked_at IS NULL
+                           AND (expires_at IS NULL OR expires_at>?3) AND (operator_scope IS NULL OR operator_scope=?4 COLLATE NOCASE)
+                         ORDER BY definition_revision DESC LIMIT 1"
+                    ),
+                    params![workflow_id, workspace_id, now_ms(), scope],
+                    trust_grant_row,
+                )
+                .optional()?,
+            None => c
+                .query_row(
+                    &format!(
+                        "{COLS} WHERE workflow_id=?1 AND workspace_id=?2 AND revoked_at IS NULL
+                           AND (expires_at IS NULL OR expires_at>?3) AND operator_scope IS NULL
+                         ORDER BY definition_revision DESC LIMIT 1"
+                    ),
+                    params![workflow_id, workspace_id, now_ms()],
+                    trust_grant_row,
+                )
+                .optional()?,
+        })
     }
 
     pub fn live_trust_grant(
@@ -1113,6 +1265,21 @@ impl Store {
         Self::live_trust_grant_in(&self.db(), workflow_id, definition_revision, workspace_id)
     }
 
+    /// The live grant a caller with proven scope may use (see
+    /// `live_trust_grant_scoped_in`).
+    pub fn live_trust_grant_scoped(
+        &self,
+        workflow_id: &str,
+        definition_revision: i64,
+        workspace_id: i64,
+        caller_scope: Option<&str>,
+    ) -> Result<Option<TrustGrantRow>> {
+        Self::live_trust_grant_scoped_in(&self.db(), workflow_id, definition_revision, workspace_id, caller_scope)
+    }
+
+    /// Revoke every live grant for one (workflow, revision,
+    /// workspace), whatever its scope — the legacy behaviour, so a
+    /// desk-wide revoke still clears scoped grants too.
     pub fn revoke_trust_grant(
         &self,
         workflow_id: &str,
@@ -1120,30 +1287,71 @@ impl Store {
         workspace_id: i64,
         actor: &str,
     ) -> Result<()> {
-        let grant = self.live_trust_grant(workflow_id, definition_revision, workspace_id)?;
-        self.tx(|c| {
-            c.execute(
-                "UPDATE workflow_trust_grants SET revoked_at=?4 WHERE workflow_id=?1 AND definition_revision=?2 AND workspace_id=?3 AND revoked_at IS NULL",
-                params![workflow_id, definition_revision, workspace_id, now_ms()],
+        self.revoke_trust_grant_scoped(workflow_id, definition_revision, workspace_id, actor, None)
+            .map(|_| ())
+    }
+
+    /// Revoke live grants for one (workflow, revision, workspace).
+    /// `operator_scope` None revokes all scopes; Some(scope) revokes
+    /// only that scope's grant (and the unscoped grant is untouched).
+    /// Returns the number of grants revoked.
+    pub fn revoke_trust_grant_scoped(
+        &self,
+        workflow_id: &str,
+        definition_revision: i64,
+        workspace_id: i64,
+        actor: &str,
+        operator_scope: Option<&str>,
+    ) -> Result<usize> {
+        let operator_scope = operator_scope
+            .map(crate::auth::normalize_person_name)
+            .transpose()?;
+        // Connections covered by every live grant this revoke will
+        // kill, so their relay leases die with them.
+        let covered: Vec<String> = {
+            let db = self.db();
+            let mut st = db.prepare(
+                "SELECT connection_ids FROM workflow_trust_grants WHERE workflow_id=?1 AND definition_revision=?2 AND workspace_id=?3 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?4)",
             )?;
+            let rows = st
+                .query_map(params![workflow_id, definition_revision, workspace_id, now_ms()], |r| {
+                    r.get::<_, String>(0)
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let mut ids = vec![];
+            for row in rows {
+                let list: Vec<String> = serde_json::from_str(&row).unwrap_or_default();
+                ids.extend(list);
+            }
+            ids
+        };
+        let revoked = self.tx(|c| {
+            let n = match &operator_scope {
+                Some(scope) => c.execute(
+                    "UPDATE workflow_trust_grants SET revoked_at=?4 WHERE workflow_id=?1 AND definition_revision=?2 AND workspace_id=?3 AND revoked_at IS NULL AND operator_scope=?5 COLLATE NOCASE",
+                    params![workflow_id, definition_revision, workspace_id, now_ms(), scope],
+                )?,
+                None => c.execute(
+                    "UPDATE workflow_trust_grants SET revoked_at=?4 WHERE workflow_id=?1 AND definition_revision=?2 AND workspace_id=?3 AND revoked_at IS NULL",
+                    params![workflow_id, definition_revision, workspace_id, now_ms()],
+                )?,
+            };
             Self::audit_in(
                 c,
                 actor,
                 "workflow.trust_grant_revoked",
                 workflow_id,
-                &json!({"revision":definition_revision,"workspace_id":workspace_id}).to_string(),
+                &json!({"revision":definition_revision,"workspace_id":workspace_id,"operator_scope":operator_scope}).to_string(),
             )?;
-            Ok(())
+            Ok(n)
         })?;
         // Relay slice: a revoked trust grant kills every live lease
         // for the connections it covered.
-        if let Some(grant) = grant {
-            for id in &grant.connection_ids {
-                self.revoke_relay_leases_for_connection(id);
-            }
+        for id in &covered {
+            self.revoke_relay_leases_for_connection(id);
         }
         self.notify();
-        Ok(())
+        Ok(revoked)
     }
 
     // ---- in-memory access tokens --------------------------------------
@@ -1742,6 +1950,65 @@ mod tests {
                 params![now_ms() - 1, grant.id],
             )
             .unwrap();
+        assert!(s.live_trust_grant(&wf.id, wf.revision, ws).unwrap().is_none());
+    }
+
+    #[test]
+    fn trust_grant_scoped_to_one_operator_matches_only_that_operator() {
+        let (s, d) = test_store();
+        let ws = workspace(&s, &d);
+        let wf = s
+            .create_workflow(
+                &json!({"name":"W","definition":{"version":2,"steps":[{"key":"t","kind":"task","role":"coder",
+                    "title":"T","brief":"B","done_when":"Done"}]}}),
+                now_ms(),
+            )
+            .unwrap();
+        // A scoped grant is invisible to a caller that cannot prove
+        // a scope (fail-closed) and to another operator.
+        let grant = s
+            .create_trust_grant_scoped(&wf.id, wf.revision, ws, &[], true, &[], None, "ada", Some("Ada"))
+            .unwrap();
+        assert_eq!(grant.operator_scope.as_deref(), Some("ada"));
+        assert!(s.live_trust_grant(&wf.id, wf.revision, ws).unwrap().is_none());
+        assert!(s
+            .live_trust_grant_scoped(&wf.id, wf.revision, ws, Some("bob"))
+            .unwrap()
+            .is_none());
+        assert!(s
+            .live_trust_grant_scoped(&wf.id, wf.revision, ws, Some("ADA"))
+            .unwrap()
+            .is_some());
+        // A scoped grant coexists with the unscoped grant for the
+        // same triple, and an unscoped grant matches any caller.
+        let unscoped = s
+            .create_trust_grant(&wf.id, wf.revision, ws, &[], true, &[], None, "operator")
+            .unwrap();
+        assert_eq!(unscoped.operator_scope, None);
+        assert!(s
+            .live_trust_grant_scoped(&wf.id, wf.revision, ws, Some("bob"))
+            .unwrap()
+            .is_some());
+        assert!(s.live_trust_grant(&wf.id, wf.revision, ws).unwrap().is_some());
+        // Re-granting the same scope replaces it without touching
+        // the unscoped grant; revoking one scope leaves the other.
+        let again = s
+            .create_trust_grant_scoped(&wf.id, wf.revision, ws, &[], false, &[], None, "ada", Some("ada"))
+            .unwrap();
+        assert!(!again.script_trust);
+        assert!(s.live_trust_grant(&wf.id, wf.revision, ws).unwrap().is_some());
+        assert_eq!(
+            s.revoke_trust_grant_scoped(&wf.id, wf.revision, ws, "ada", Some("ada")).unwrap(),
+            1
+        );
+        assert!(s
+            .live_trust_grant_scoped(&wf.id, wf.revision, ws, Some("ada"))
+            .unwrap()
+            .is_some(), "the unscoped grant still matches Ada after her scoped grant is revoked");
+        assert_eq!(
+            s.revoke_trust_grant_scoped(&wf.id, wf.revision, ws, "operator", None).unwrap(),
+            1
+        );
         assert!(s.live_trust_grant(&wf.id, wf.revision, ws).unwrap().is_none());
     }
 }

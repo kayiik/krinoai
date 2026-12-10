@@ -505,9 +505,13 @@ CREATE TABLE IF NOT EXISTS workflow_trust_grants(
   -- means no auto-send: Guarded stays the default, and an
   -- irreversible kind is covered only when named here explicitly.
   auto_send_kinds TEXT NOT NULL DEFAULT '[]',
+  -- Multi-user: the operator this grant is scoped to (NULL:
+  -- unscoped, matches any caller). Scoped grants coexist with each
+  -- other and with an unscoped grant for the same triple.
+  operator_scope TEXT,
   granted_by TEXT NOT NULL, granted_at INTEGER NOT NULL, expires_at INTEGER, revoked_at INTEGER);
 CREATE UNIQUE INDEX IF NOT EXISTS workflow_trust_grants_live
-  ON workflow_trust_grants(workflow_id,definition_revision,workspace_id) WHERE revoked_at IS NULL;
+  ON workflow_trust_grants(workflow_id,definition_revision,workspace_id,COALESCE(operator_scope,'')) WHERE revoked_at IS NULL;
 -- Relay slice (v1): a relay key is a labelled secret a Krino Relay
 -- host verifies, modelled exactly on operator MCP keys — the secret
 -- is returned once, only its sha256 is stored, max 20 active, per
@@ -1091,10 +1095,26 @@ impl Store {
             // Trust-relaxation auto-send slice: the action kinds a
             // trust grant covers.
             ("workflow_trust_grants", "auto_send_kinds", "TEXT NOT NULL DEFAULT '[]'"),
+            // Multi-user: per-operator trust-grant scope (NULL:
+            // unscoped, matches any caller).
+            ("workflow_trust_grants", "operator_scope", "TEXT"),
         ] {
             if !has_column(table, column)? {
                 conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind};"))?;
             }
+        }
+        // Multi-user: the live-grant unique index must tell scoped
+        // grants apart, so NULL scopes do not defeat uniqueness
+        // (COALESCE turns NULL into '' for the index only). A plain
+        // ALTER cannot change an index, so databases whose index
+        // predates the scope column get it rebuilt here — after the
+        // ALTER above added the column.
+        if has_column("workflow_trust_grants", "operator_scope")? {
+            conn.execute_batch(
+                "DROP INDEX IF EXISTS workflow_trust_grants_live;
+                 CREATE UNIQUE INDEX IF NOT EXISTS workflow_trust_grants_live
+                   ON workflow_trust_grants(workflow_id,definition_revision,workspace_id,COALESCE(operator_scope,'')) WHERE revoked_at IS NULL;",
+            )?;
         }
         // Slice 3.3: workflow_step_runs.attempt is now the Attempt counter
         // of the task bound to the row; send-back generations are
