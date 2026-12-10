@@ -16,6 +16,7 @@ mod auth;
 mod clock;
 mod compat;
 mod github;
+mod marketplace;
 mod mcp;
 mod relay;
 mod runner;

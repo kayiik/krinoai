@@ -7,6 +7,7 @@ mod desk;
 mod external_intents;
 mod knowledge;
 mod mail;
+mod marketplace_items;
 mod onboarding;
 mod questions;
 mod queues;
@@ -29,6 +30,8 @@ pub use artifacts::*;
 pub use connections::*;
 #[allow(unused_imports)]
 pub use external_intents::*;
+#[allow(unused_imports)]
+pub use marketplace_items::*;
 #[allow(unused_imports)]
 pub use onboarding::*;
 pub use questions::*;
@@ -203,6 +206,15 @@ CREATE TABLE IF NOT EXISTS addons(
   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS agent_addons(
   agent_id TEXT NOT NULL, addon_id TEXT NOT NULL, PRIMARY KEY(agent_id, addon_id));
+-- Marketplace v1 (opt-in add-ons / agents / packs): install state is
+-- distinct from library state, so activate/deactivate is reversible
+-- without deleting library rows. `catalogue` is "embedded" in v1; a
+-- Connection-backed catalogue is v2 work.
+CREATE TABLE IF NOT EXISTS marketplace_items(
+  item_id TEXT PRIMARY KEY, catalogue TEXT NOT NULL, version TEXT NOT NULL,
+  status TEXT NOT NULL CHECK(status IN ('active','inactive')),
+  addon_id TEXT, agent_id TEXT, workflow_id TEXT,
+  installed_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS routines(
   id TEXT PRIMARY KEY, name TEXT NOT NULL, workspace_id INTEGER NOT NULL REFERENCES workspaces(id),
   agent_id TEXT NOT NULL REFERENCES agents(id), mission TEXT NOT NULL, repeat TEXT NOT NULL,
