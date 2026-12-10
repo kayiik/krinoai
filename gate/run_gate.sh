@@ -59,8 +59,8 @@ export GATE_CLI_MODE_FILE="$ROOT/gate-cli-mode"
 
 cleanup() {
   echo "== stopping gate servers =="
-  kill "$MAIN_PID" "$RELAY_PID" 2>/dev/null
-  wait "$MAIN_PID" "$RELAY_PID" 2>/dev/null
+  kill "$MAIN_PID" "$RELAY_PID" $TLS_PID 2>/dev/null
+  wait "$MAIN_PID" "$RELAY_PID" $TLS_PID 2>/dev/null
   curl -s --max-time 2 "http://127.0.0.1:$MAIN_PORT/api/health" >/dev/null 2>&1 \
     && echo "WARN: main still answering on $MAIN_PORT" || echo "main down"
   curl -s --max-time 2 "http://127.0.0.1:$RELAY_PORT/relay/v1/health" >/dev/null 2>&1 \
@@ -68,6 +68,7 @@ cleanup() {
   pkill -f "gate_cli.sh" 2>/dev/null; true
 }
 trap cleanup EXIT
+TLS_PID=""; TLS_BASE=""
 
 # ---- relay first (main needs its key) ----
 HOME="$ROOT/home-relay" "$RELAY" serve --state "$ROOT/relay" --port "$RELAY_PORT" \
@@ -97,6 +98,31 @@ TOKEN=$(cat "$ROOT/main/operator.token")
 [ -n "$TOKEN" ] || { echo "FATAL: no operator token"; cat "$ROOT/logs/main.log"; exit 1; }
 echo "main up pid=$MAIN_PID"
 
+# ---- TLS positive probe server (S17b): only if this binary offers --tls ----
+# Detected from `serve --help`, not hard-coded to any branch. On clean HEAD
+# there is no --tls flag, so no server is started and S17b records SKIP.
+if "$KRINO" serve --help 2>&1 | grep -q -- "--tls"; then
+  echo "== binary offers --tls: starting TLS probe server on 7894 =="
+  mkdir -p "$ROOT/tls" "$ROOT/home-tls"
+  HOME="$ROOT/home-tls" USERPROFILE="$ROOT/home-tls" \
+    "$KRINO" serve --state "$ROOT/tls" --port 7894 --tls \
+    --copilot "$FAKE" --agency "$FAKE" --max-agents 1 \
+    > "$ROOT/logs/tls.log" 2>&1 &
+  TLS_PID=$!
+  for i in $(seq 1 30); do
+    curl -sk --max-time 2 "https://127.0.0.1:7894/api/health" >/dev/null 2>&1 && break
+    sleep 1
+  done
+  if curl -sk --max-time 2 "https://127.0.0.1:7894/api/health" | grep -q '"ok":true'; then
+    TLS_BASE="https://127.0.0.1:7894"; echo "TLS probe server up pid=$TLS_PID"
+  else
+    echo "WARN: --tls server did not answer https health (see $ROOT/logs/tls.log); S17b will fail, not skip"
+    TLS_BASE="https://127.0.0.1:7894"
+  fi
+else
+  echo "== binary has no --tls flag (A1 not landed in this tree): S17b will SKIP =="
+fi
+
 api() { # method path [json]
   curl -s -w "\n%{http_code}" -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
     -X "$1" "http://127.0.0.1:$MAIN_PORT$2" ${3:+--data "$3"} --max-time 60
@@ -122,6 +148,7 @@ python3 gate/gate_api.py --base "http://127.0.0.1:$MAIN_PORT" \
   --ws-main "$ROOT/ws-main" --ws-relay "$ROOT/ws-relay" \
   --relay-state "$ROOT/relay" --mode-file "$ROOT/gate-cli-mode" \
   --krino-bin "$PWD/$KRINO" --gate-root "$ROOT" \
+  --tls-base "$TLS_BASE" \
   --phase all --out gate/gate_results.json
 echo "== heavy checkpoint done; results: gate/gate_results.json =="
 python3 -c "

@@ -89,7 +89,8 @@ and spot-checks these filters.
 | S14 | Relay direct: GET /relay/v1/health without key → 401; with key → 200; POST /relay/v1/worktrees with key → 200, without → 401, bad repo → 400 | Exact status codes |
 | S15 | Relay mission via main (relay-writer agent) | Run ok; brief-named file created on the relay side |
 | S16 | IPv6 single-socket bind (`krino serve --bind ::1`) | /api/health on [::1] 200; 127.0.0.1 refused |
-| S17 | TLS handshake on 127.0.0.1 and ::1 | **EXPECTED FAIL on HEAD** — no TLS listener (A1 open). Checked by attempting a TLS handshake and recording refusal; flips to PASS when A1 lands. |
+| S17 | TLS handshake on 127.0.0.1 and ::1 (plaintext ports) | **EXPECTED FAIL on HEAD** — no TLS listener (A1 open). Checked by attempting a TLS handshake and recording refusal; flips to PASS when A1 lands. |
+| S17b | TLS positive probe: `--tls` server (only if `krino serve --help` offers `--tls`; otherwise SKIP) | TLS handshake succeeds AND `https /api/health` returns `ok:true` (self-signed identity accepted with an unverified context). Detected, not hard-coded — on clean HEAD this is SKIP, on the sibling TLS tree it runs and must PASS. |
 
 ## 3. Battle (gate_api.py, `battle` phase)
 

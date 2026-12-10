@@ -41,6 +41,8 @@ def parse_args():
     p.add_argument("--mode-file", required=True)
     p.add_argument("--krino-bin", default="target/debug/krino")
     p.add_argument("--gate-root", required=True)
+    p.add_argument("--tls-base", default="",
+                   help="https base URL of a second server started with --tls (if the binary supports it); empty = S17b skipped")
     p.add_argument("--phase", choices=["smoke", "battle", "stress", "all"], default="all")
     p.add_argument("--out", required=True)
     return p.parse_args()
@@ -347,6 +349,38 @@ def smoke():
             if tls_ok: break
     rec("S17", "smoke", "pass" if tls_ok else "fail", tls_detail,
         expected="pass" if tls_ok else "fail-fix-pending")
+    # S17b: positive TLS probe — only when the runner started a --tls server.
+    # Detected, not hard-coded: run_gate.sh passes --tls-base only if the
+    # binary's `serve --help` offers --tls (A1 landed). On clean HEAD this
+    # is SKIP ("no --tls flag"), never a false pass.
+    if not ARGS.tls_base:
+        rec("S17b", "smoke", "skip",
+            "runner started no --tls server (binary has no --tls flag on this checkout — A1 not landed)",
+            expected="skip")
+    else:
+        from urllib.parse import urlparse
+        u = urlparse(ARGS.tls_base)
+        host, port = u.hostname, u.port
+        try:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
+            with socket.create_connection((host, port), timeout=5) as sock:
+                with ctx.wrap_socket(sock, server_hostname=host) as ssock:
+                    ver = ssock.version()
+            # Second leg: a real HTTPS GET of /api/health with the same
+            # unverified context (self-signed identity) — proves the TLS
+            # listener serves the API, not just the handshake.
+            req = urllib.request.Request(ARGS.tls_base + "/api/health")
+            try:
+                with urllib.request.urlopen(req, timeout=5, context=ctx) as r:
+                    body = json.loads(r.read() or b"{}")
+                    https_ok = r.status == 200 and body.get("ok") is True
+            except Exception as e:
+                https_ok = False; body = {"error": str(e)}
+            rec("S17b", "smoke", "pass" if https_ok else "fail",
+                f"TLS handshake on {host}:{port} ok ({ver}); https /api/health ok={https_ok} {str(body)[:120]}")
+        except Exception as e:
+            rec("S17b", "smoke", "fail", f"TLS handshake on {host}:{port} failed: {type(e).__name__}: {e}")
 
 # ---------------------------------------------------------------- battle
 def battle():
