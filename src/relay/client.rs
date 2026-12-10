@@ -307,6 +307,22 @@ pub fn dispatch_run(endpoint: &RelayEndpoint, req: &RelayRunRequest) -> Result<R
     })
 }
 
+/// Prepare a worktree on the relay host (`POST /worktrees`):
+/// the relay creates (or reuses) the worktree for `branch` in the
+/// repo at `repo` *on the relay host* and returns its path there.
+/// Main must never prepare a relay run's worktree locally — the
+/// local checkout may not even be the same repository.
+pub fn create_worktree(endpoint: &RelayEndpoint, repo: &str, branch: &str) -> Result<String> {
+    let req = RelayWorktreeRequest { repo: repo.to_owned(), branch: branch.to_owned() };
+    let body = serde_json::to_value(req)?;
+    let v = post_json(endpoint, "/worktrees", &body)?;
+    v["path"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| bad("Relay POST /worktrees returned no path"))
+}
+
 /// Fetch the run's git diff from the relay (`GET /runs/{id}/diff`).
 pub fn fetch_run_diff(endpoint: &RelayEndpoint, relay_run_id: &str) -> Option<String> {
     let v = get_json(endpoint, &format!("/runs/{relay_run_id}/diff")).ok()?;
@@ -657,6 +673,71 @@ mod tests {
         assert!(outcome.diff_patch.as_deref().unwrap_or("").contains("+fixed"));
         assert!(events.iter().any(|e| e["type"] == "TEXT_MESSAGE_CONTENT"));
         assert!(events.iter().any(|e| e["type"] == "RUN_FINISHED"));
+    }
+
+    #[test]
+    fn create_worktree_prepares_on_the_relay_host() {
+        // A real relay server in-process: the worktree is created
+        // under the relay-side repo, and a missing key is refused.
+        let relay_dir = tempfile::tempdir().unwrap();
+        let relay_root = relay_dir.path().join("relay-state");
+        let relay_store = Store::open(&relay_root).unwrap();
+        let (relay_key, _) =
+            crate::auth::generate_relay_key(&relay_store, "main-test").unwrap();
+        let relay_state = crate::relay::server::RelayState::new(
+            relay_store.clone(),
+            relay_root.clone(),
+            crate::relay::server::relay_id(&relay_store).unwrap(),
+        );
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let listener = rt
+            .block_on(tokio::net::TcpListener::bind(("127.0.0.1", 0)))
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = rt.spawn(crate::relay::server::serve_relay_on(
+            listener,
+            relay_state,
+        ));
+        let repo = relay_dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run_git = |args: &[&str]| {
+            assert!(crate::util::helper_command("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        };
+        run_git(&["init", "-q"]);
+        std::fs::write(repo.join("main.rs"), "fn main() {}\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&[
+            "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "init",
+        ]);
+        let ep = RelayEndpoint::from_parts(&format!("http://127.0.0.1:{port}"), &relay_key)
+            .unwrap();
+        let path = create_worktree(&ep, &repo.to_string_lossy(), "krino/t1-test").unwrap();
+        assert!(
+            std::path::Path::new(&path).join("main.rs").is_file(),
+            "relay worktree must hold the repo files: {path}"
+        );
+        assert!(
+            std::path::Path::new(&path)
+                .starts_with(repo.parent().unwrap().join("repo.worktrees")),
+            "relay worktree must live in the repo's worktrees dir: {path}"
+        );
+        // A second call reuses the same worktree (idempotent).
+        let again = create_worktree(&ep, &repo.to_string_lossy(), "krino/t1-test").unwrap();
+        assert_eq!(path, again);
+        // Without the relay key the endpoint refuses.
+        let bad = RelayEndpoint::from_parts(
+            &format!("http://127.0.0.1:{port}"),
+            "krino_relay_wrong",
+        )
+        .unwrap();
+        assert!(create_worktree(&bad, &repo.to_string_lossy(), "krino/t1-test").is_err());
+        server.abort();
     }
 
     #[test]

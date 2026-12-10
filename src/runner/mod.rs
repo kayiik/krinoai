@@ -279,12 +279,25 @@ impl Runner {
         }
         let engineering = candidate.task.extra_addons.iter().any(|id| id == ENGINEERING)
             || candidate.agent.as_ref().is_none_or(|a| a.has_addon(ENGINEERING));
-        let workspace = match Self::isolated_workspace(&candidate.task, engineering) {
-            Ok(workspace) => workspace,
-            Err(error) => {
-                self.release(&id, 0);
-                self.fail_preparation(&candidate, &format!("Worktree preparation failed: {}. Repair the project/isolation settings, then explicitly Start this mission to retry.", error.message))?;
-                return Ok(false);
+        // B1: a relay task never prepares its worktree locally, not
+        // even here at dispatch — the relay prepares it on its own
+        // host at launch time (launch_relay), and the session's
+        // workspace is pointed at it then.
+        let is_relay = self
+            .store
+            .launch_runtime(&candidate.settings.tool)
+            .map(|rt| rt.driver == "relay")
+            .unwrap_or(false);
+        let workspace = if is_relay {
+            None
+        } else {
+            match Self::isolated_workspace_for_dispatch(&candidate.task, engineering) {
+                Ok(workspace) => workspace,
+                Err(error) => {
+                    self.release(&id, 0);
+                    self.fail_preparation(&candidate, &format!("Worktree preparation failed: {}. Repair the project/isolation settings, then explicitly Start this mission to retry.", error.message))?;
+                    return Ok(false);
+                }
             }
         };
         let bound = (|| {
@@ -721,20 +734,24 @@ impl Runner {
         }
     }
 
-    /// For a task that runs isolated, make sure its git worktree exists and the session runs in it.
-    /// An isolated task never runs in the shared checkout: failure here stops the launch. Worktrees
-    /// come with the engineering pack.
-    fn prepare_workspace(&self, s: &SessionRow) -> Result<SessionRow> {
-        let Some(t) = s.task_id.map(|t| self.store.task(t)).transpose()? else { return Ok(s.clone()) };
+    /// For a task that runs isolated, the worktree branch it
+    /// needs, or None when the task is not isolated. The branch name
+    /// is shared by the local preparation and the relay preparation
+    /// so both name worktrees the same way; only the *where* differs.
+    /// Worktrees come with the engineering pack.
+    fn isolated_worktree_branch(&self, s: &SessionRow) -> Result<Option<String>> {
+        let Some(t) = s.task_id.map(|t| self.store.task(t)).transpose()? else { return Ok(None) };
         let engineering = t.extra_addons.iter().any(|id| id == ENGINEERING) || self.engineering_for(s);
-        let Some(folder) = Self::isolated_workspace(&t, engineering)? else { return Ok(s.clone()) };
-        if folder != s.workspace {
-            self.store.set_session_workspace(&s.id, &folder)?;
+        if t.isolation.as_deref() != Some("worktree") || !engineering {
+            return Ok(None);
         }
-        self.store.session(&s.id)
+        Ok(Some(format!("krino/t{}-{}", t.id, worktree::slug(&t.title))))
     }
 
-    fn isolated_workspace(t: &TaskRow, engineering: bool) -> Result<Option<String>> {
+    /// Local worktree preparation for dispatch (non-relay only):
+    /// the folder the session must run in, or None when the task is
+    /// not isolated. Relay tasks never come here.
+    fn isolated_workspace_for_dispatch(t: &TaskRow, engineering: bool) -> Result<Option<String>> {
         if t.isolation.as_deref() != Some("worktree") || !engineering {
             return Ok(None);
         }
@@ -742,6 +759,53 @@ impl Runner {
         let folder = worktree::ensure(&t.workspace, &branch)
             .map_err(|e| bad(format!("Could not prepare the task's worktree ({branch}): {}", e.message)))?;
         Ok(Some(Store::canonical_folder(&folder)?))
+    }
+
+    /// Relay twin of `prepare_workspace`: for an isolated
+    /// (worktree) relay task, the worktree is created on the relay
+    /// host (POST /relay/v1/worktrees) in the relay-side repo, and
+    /// the session is pointed at the returned path. Main never
+    /// touches its own checkout. Failure here stops the launch
+    /// before any run starts, exactly like the local preparation.
+    /// Non-isolated relay sessions pass through unchanged.
+    fn prepare_relay_workspace(&self, s: &SessionRow, rt: &crate::store::RuntimeRow) -> Result<SessionRow> {
+        let endpoint = relay_client::RelayEndpoint::from_runtime(rt, Some(&self.store))?;
+        let remote_dir = s
+            .remote_workdir
+            .clone()
+            .or_else(|| self.store.workspace_remote_dir(s.workspace_id, &rt.id).ok().flatten())
+            .or_else(|| endpoint.default_workdir.clone());
+        if let Some(dir) = &remote_dir {
+            let _ = self.store.set_remote_workdir(&s.id, dir);
+        }
+        let Some(branch) = self.isolated_worktree_branch(s)? else {
+            return Ok(s.clone());
+        };
+        let repo = remote_dir.clone().unwrap_or_else(|| s.workspace.clone());
+        let path = relay_client::create_worktree(&endpoint, &repo, &branch).map_err(|e| {
+            bad(format!(
+                "Could not prepare the task's worktree on the relay ({branch}): {}",
+                e.message
+            ))
+        })?;
+        if path != s.workspace {
+            self.store.set_session_workspace(&s.id, &path)?;
+        }
+        self.store.session(&s.id)
+    }
+
+    /// For a task that runs isolated, make sure its git worktree exists and the session runs in it.
+    /// An isolated task never runs in the shared checkout: failure here stops the launch.
+    fn prepare_workspace(&self, s: &SessionRow) -> Result<SessionRow> {
+        let Some(branch) = self.isolated_worktree_branch(s)? else { return Ok(s.clone()) };
+        let Some(t) = s.task_id.map(|t| self.store.task(t)).transpose()? else { return Ok(s.clone()) };
+        let folder = worktree::ensure(&t.workspace, &branch)
+            .map_err(|e| bad(format!("Could not prepare the task's worktree ({branch}): {}", e.message)))?;
+        let folder = Store::canonical_folder(&folder)?;
+        if folder != s.workspace {
+            self.store.set_session_workspace(&s.id, &folder)?;
+        }
+        self.store.session(&s.id)
     }
 
     pub fn tick(self: &Arc<Self>) -> Result<()> {
@@ -1070,9 +1134,21 @@ impl Runner {
             return Err(conflict("APPROVAL_CONTEXT_CHANGED","Approved launch authority changed; explicit recovery required"));
         }
         self.store.check_queue_activation(session)?;
-        let s = self.prepare_workspace(&self.store.session(session)?)?;
+        let session_row = self.store.session(session)?;
+        let rt = self.store.launch_runtime(&session_row.tool)?;
+        // B1: a relay run never prepares its worktree locally. The
+        // relay prepares it on its own host — and it must happen
+        // here, before native_launch_inputs, because the prepared
+        // authority ceiling includes the session workspace: pointing
+        // the session at the worktree afterwards would read as the
+        // launch authority having changed. Every other driver keeps
+        // the local preparation below.
+        let s = if rt.driver == "relay" {
+            self.prepare_relay_workspace(&session_row, &rt)?
+        } else {
+            self.prepare_workspace(&session_row)?
+        };
         let input=self.store.native_launch_inputs(&s)?;
-        let rt = self.store.launch_runtime(&s.tool)?;
         match rt.driver.as_str() {
             "opencode-acp" | "custom-acp" => {
                 return self.launch_acp_runtime(&s, &rt, &input, kind, prompt, consumed, attempt);
@@ -1707,12 +1783,18 @@ impl Runner {
         if let Some(dir) = &remote_dir {
             let _ = self.store.set_remote_workdir(&s.id, dir);
         }
+        // B1: the relay worktree was already prepared in
+        // launch_reserved (before the authority ceiling). For an
+        // isolated task the session workspace IS the relay worktree
+        // path, so it is the working directory here.
+        let isolated = self.isolated_worktree_branch(s)?.is_some();
+        let workdir = if isolated { Some(&s.workspace) } else { remote_dir.as_ref() };
         let first_run = input.first_run;
         let kind = consumed.map_or(kind, |p| if first_run { "start" } else { p.kind.as_str() });
         let mut prompt_text = if kind == "start" {
             if let Some(task) = &input.task {
                 let mut parts = vec![format!("Mission {}: {}", task.code(), task.title)];
-                if let Some(dir) = &remote_dir {
+                if let Some(dir) = workdir {
                     parts.push(format!("Working directory: {dir}"));
                 }
                 if !task.brief.trim().is_empty() {
@@ -1861,7 +1943,7 @@ impl Runner {
             });
             lease_token = Some(token);
         }
-        let cwd = remote_dir.clone().unwrap_or_else(|| s.workspace.clone());
+        let cwd = workdir.cloned().unwrap_or_else(|| s.workspace.clone());
         let request = RelayRunRequest {
             run_id,
             session_id: s.id.clone(),
@@ -2654,6 +2736,141 @@ mod tests {
         let (_, bytes) = r.store.get_artifact(&patch.id).unwrap();
         assert!(String::from_utf8_lossy(&bytes).contains("+// relay edit"));
         // Zero-MCP auto-report completed the mission.
+        assert_eq!(r.store.task(task.id).unwrap().status, "done");
+        server.abort();
+        drop(rt_tokio);
+    }
+
+    #[test]
+    fn relay_worktree_is_prepared_on_the_relay_not_on_main() {
+        // B1: an isolated relay task's worktree is prepared by the
+        // relay, in the relay-side repo — main's own checkout gains
+        // no worktree, and the relay agent runs inside the relay
+        // worktree. Two repos prove the split: the task's workspace
+        // (local_repo) is not the relay's repo (relay_repo).
+        let relay_dir = tempfile::tempdir().unwrap();
+        let relay_root = relay_dir.path().join("relay-state");
+        let relay_store = crate::store::Store::open(&relay_root).unwrap();
+        let (relay_key, _) = crate::auth::generate_relay_key(&relay_store, "main-test").unwrap();
+        let relay_state = crate::relay::server::RelayState::new(
+            relay_store.clone(),
+            relay_root.clone(),
+            crate::relay::server::relay_id(&relay_store).unwrap(),
+        );
+        let rt_tokio = tokio::runtime::Runtime::new().unwrap();
+        let listener = rt_tokio
+            .block_on(tokio::net::TcpListener::bind(("127.0.0.1", 0)))
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = rt_tokio.spawn(crate::relay::server::serve_relay_on(listener, relay_state));
+
+        let (r, dir) = queue_fixture();
+        let make_repo = |name: &str| {
+            let repo = dir.path().join(name);
+            std::fs::create_dir_all(&repo).unwrap();
+            let run_git = |args: &[&str]| {
+                assert!(crate::util::helper_command("git").arg("-C").arg(&repo).args(args).status().unwrap().success());
+            };
+            run_git(&["init", "-q"]);
+            std::fs::write(repo.join("main.rs"), "fn main() {}\n").unwrap();
+            run_git(&["add", "."]);
+            run_git(&["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "init"]);
+            repo
+        };
+        let local_repo = make_repo("local-repo");
+        let relay_repo = make_repo("relay-repo");
+        let fake = dir.path().join("fake-cli.sh");
+        std::fs::write(&fake, "#!/bin/sh\nIFS= read -r line\necho \"// relay edit\" >> main.rs\necho \"Done: $line\"\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let runtime = r
+            .store
+            .create_runtime(
+                &json!({"name": "Relay Box", "driver": "relay", "config": {
+                    "url": format!("http://127.0.0.1:{port}"),
+                    "secret": relay_key,
+                    "cli": fake.to_string_lossy(),
+                    "default_workdir": relay_repo.to_string_lossy(),
+                }}),
+                "operator",
+            )
+            .unwrap();
+        // Isolated task with the engineering pack: the worktree must
+        // be prepared on the relay, never in local_repo.
+        let task = r
+            .store
+            .create_tasks(vec![NewTask {
+                workspace: local_repo.to_string_lossy().to_string(),
+                title: "Fix main.rs".into(),
+                brief: "Append a relay edit comment to main.rs.".into(),
+                done_when: Some("main.rs contains a relay edit comment.".into()),
+                priority: "p2".into(),
+                created_by: "operator".into(),
+                isolation: Some("worktree".into()),
+                extra_addons: vec!["engineering".into()],
+                ..Default::default()
+            }])
+            .unwrap()
+            .remove(0);
+        r.store
+            .db()
+            .execute("UPDATE tasks SET status='active' WHERE id=?1", rusqlite::params![task.id])
+            .unwrap();
+        let s = r
+            .store
+            .create_session(NewSession {
+                id: None,
+                name: "relay-lead".into(),
+                workspace: local_repo.to_string_lossy().to_string(),
+                origin: "launched".into(),
+                tool: runtime.id.clone(),
+                model: None,
+                permissions: "guarded".into(),
+                parent_id: None,
+                task_id: Some(task.id),
+                schedule_id: None,
+                env: None,
+                prompt: None,
+                agent_id: Some("writer".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        r.store.take_pending(&s.id).unwrap();
+        r.launch(&s.id, "start", "Fix main.rs", false, None).unwrap();
+
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while r.is_running(&s.id) && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!r.is_running(&s.id), "relay run must finish");
+        let branch = format!("krino/t{}-fix-main-rs", task.id);
+        let worktree = relay_repo
+            .parent()
+            .unwrap()
+            .join("relay-repo.worktrees")
+            .join(branch.replace('/', "-"));
+        assert!(worktree.join("main.rs").is_file(), "relay worktree must exist: {}", worktree.display());
+        assert!(
+            std::fs::read_to_string(worktree.join("main.rs")).unwrap().contains("// relay edit"),
+            "the relay edit must land in the relay worktree, not the shared checkout"
+        );
+        assert!(
+            !std::fs::read_to_string(relay_repo.join("main.rs")).unwrap().contains("// relay edit"),
+            "the shared relay checkout must stay untouched"
+        );
+        // Main never prepared a worktree in its own checkout.
+        assert!(
+            !local_repo.parent().unwrap().join("local-repo.worktrees").exists(),
+            "main must not prepare a worktree locally for a relay run"
+        );
+        assert!(
+            !std::fs::read_to_string(local_repo.join("main.rs")).unwrap().contains("// relay edit")
+        );
+        // The session now runs in the relay worktree.
+        assert_eq!(r.store.session(&s.id).unwrap().workspace, worktree.to_string_lossy());
         assert_eq!(r.store.task(task.id).unwrap().status, "done");
         server.abort();
         drop(rt_tokio);
