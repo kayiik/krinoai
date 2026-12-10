@@ -177,11 +177,21 @@ fn authority_in(
                         "permissions":permissions.as_ref().unwrap_or(&agent.permissions)}));
                 }
                 StepKind::Parallel { steps } => permissions(c, steps, out)?,
+                // Slice 3.6: a mission inside a loop body binds its
+                // agent the same way a top-level mission does.
+                StepKind::Loop { body_steps, .. } => permissions(c, body_steps, out)?,
                 // A task step's agent is bound at run start (slice 3.4
                 // bridge; RoleBindings in 3.10), so there is no agent to
                 // bind an effective permission to here. Gates and scripts
-                // run as the operator or the local machine.
-                StepKind::Task { .. } | StepKind::Gate { .. } | StepKind::Script { .. } => {}
+                // run as the operator or the local machine. Split branch
+                // roles bind at run start too, and joins and waits bind
+                // no agent at all.
+                StepKind::Task { .. }
+                | StepKind::Gate { .. }
+                | StepKind::Script { .. }
+                | StepKind::Split { .. }
+                | StepKind::Join { .. }
+                | StepKind::Wait { .. } => {}
             }
         }
         Ok(())

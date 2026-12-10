@@ -85,6 +85,123 @@ pub struct CompensationDecl {
     pub action: String,
 }
 
+/// A deterministic exit condition for a loop (ontology p.22): the
+/// conditions in `all` must all hold, and at least one condition in
+/// `any` must hold (an empty list is vacuous). Each condition reads one
+/// named output of a body step — the step's settled output value, or a
+/// dotted path into it when the output is a JSON object. There is no
+/// expression language to mis-parse: the runtime evaluates these
+/// structurally, so `until` can never mean something the author did
+/// not write.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LoopUntil {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub all: Vec<LoopCondition>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub any: Vec<LoopCondition>,
+}
+
+/// One loop exit condition: exactly one of `equals`, `not_equals` or
+/// `contains` must be present. `contains` is a substring match on a
+/// string output, or membership on an array output.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LoopCondition {
+    pub step: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub equals: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_equals: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contains: Option<Value>,
+}
+
+/// One split branch (ontology p.22): the role that does the branch
+/// work, its typed I/O, and the brief it runs from. `title` / `brief` /
+/// `done_when` are templates rendered with the run inputs plus the
+/// branch item as `{{inputs.item}}`; when absent the branch runs under
+/// a derived title and a brief naming its item. `retry_limit` and
+/// `failure_policy` override the split step's, which the branch
+/// otherwise inherits.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BranchDef {
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done_when: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_schema: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_policy: Option<FailurePolicy>,
+}
+
+/// What a split does when it fans out to zero items (ontology p.22).
+/// `skip_join` completes the split and skips its join; `fail` fails
+/// the split through its failure policy; `pause` blocks the run for
+/// the operator (the run stays blocked until the operator cancels it —
+/// the inputs are pinned, so no operator action can supply items).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitOnEmpty {
+    #[default]
+    SkipJoin,
+    Fail,
+    Pause,
+}
+
+/// How a join combines branch outputs (ontology p.22). `verify`
+/// collects the branch outputs as an array; `reconcile` merges them
+/// into one value (objects merge key by key with later branches
+/// winning, arrays concatenate, anything else collects as an array).
+/// Either way the result must satisfy `result_schema` when one is
+/// declared — never a raw concatenation.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum JoinStrategy {
+    #[default]
+    Verify,
+    Reconcile,
+}
+
+/// What a join does with a branch that exhausted its retries
+/// (ontology p.22). `fail` invokes the failed branch's failure policy
+/// (the split's, unless the branch overrode it); `exclude` drops the
+/// branch from the joined result with its reason recorded; `pause`
+/// blocks the run, and resuming re-runs the failed branch.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OnBranchFailure {
+    #[default]
+    Fail,
+    Exclude,
+    Pause,
+}
+
+/// What a wait does when its timeout fires (ontology p.22). `route`
+/// names the step to continue at — it must be in the wait's
+/// `route_back_to` or be a declared immediate successor. `escalate`
+/// blocks the run for the operator (a late event still wakes it);
+/// `cancel` cancels the run. Absent when a timeout is set means
+/// `escalate`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitTimeout {
+    Route(String),
+    Escalate,
+    Cancel,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkflowStep {
     pub key: String,
@@ -302,6 +419,77 @@ pub enum StepKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         default_route: Vec<String>,
     },
+    /// Slice 3.6, version 2 only: repeat the body steps in order until
+    /// `until` holds, then exit to the next step. Hitting
+    /// `max_iterations` follows the step's failure policy. There is no
+    /// `route_back_to` on a loop — the ontology removed it; body steps
+    /// + `until` + next already express re-entry and exit. Each
+    /// iteration with new feedback is a new Task (3.3 rule): body rows
+    /// carry the iteration, and when `feedback_input` is set the
+    /// previous iteration's body outputs travel into the next
+    /// iteration's briefs under that label. A body holds task, mission,
+    /// script and gate steps only; control steps do not nest.
+    Loop {
+        body_steps: Vec<WorkflowStep>,
+        until: LoopUntil,
+        max_iterations: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        feedback_input: Option<String>,
+    },
+    /// Slice 3.6, version 2 only: fan out into parallel branch tasks,
+    /// one per item. `fan_out_source` is a template rendering to a JSON
+    /// array (usually `{{inputs.items}}` or an upstream step's
+    /// summary); `cardinality` is a fixed N, each branch receiving
+    /// `{"branch_index": i}` as its item. `branch` is one definition
+    /// for homogeneous splits, `branches` one per branch for
+    /// heterogeneous ones. Branch tasks are isolated per branch
+    /// (`isolation: worktree`) and inherit the split's `retry_limit`
+    /// and `failure_policy` unless the branch overrides them. Every
+    /// split is joined by exactly one `Join` step.
+    Split {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fan_out_source: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cardinality: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<BranchDef>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        branches: Vec<BranchDef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        isolation: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on_empty: Option<SplitOnEmpty>,
+    },
+    /// Slice 3.6, version 2 only: collect a split's branch outputs and
+    /// combine them into one result satisfying `result_schema`. A join
+    /// depends on exactly one split, and that split is joined by no
+    /// other join.
+    Join {
+        #[serde(default)]
+        strategy: JoinStrategy,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result_schema: Option<Value>,
+        #[serde(default)]
+        on_branch_failure: OnBranchFailure,
+    },
+    /// Slice 3.6, version 2 only: sleep until an event matching
+    /// `event_key` + `correlation_key` arrives, or the timeout fires.
+    /// A waiting run holds state and consumes nothing. `event_key` and
+    /// `correlation_key` are templates rendered when the step starts.
+    /// `route_back_to` lists the steps a timeout may route to; a
+    /// timeout target must be in that list or be a declared immediate
+    /// successor of the wait.
+    Wait {
+        event_key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        correlation_key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_seconds: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on_timeout: Option<WaitTimeout>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        route_back_to: Option<Vec<String>>,
+    },
 }
 
 type Graph = BTreeMap<String, BTreeSet<String>>;
@@ -348,6 +536,28 @@ impl StepKind {
             _ => None,
         }
     }
+
+    /// A split's `on_empty`, defaulting to skipping the join.
+    pub fn effective_on_empty(&self) -> SplitOnEmpty {
+        match self {
+            StepKind::Split { on_empty, .. } => on_empty.unwrap_or_default(),
+            _ => SplitOnEmpty::default(),
+        }
+    }
+
+    /// The branch definitions of a split: the single homogeneous
+    /// definition, or the heterogeneous list. Empty for non-splits.
+    pub fn split_branches(&self) -> Vec<&BranchDef> {
+        match self {
+            StepKind::Split { branch, branches, .. } => branch
+                .iter()
+                .collect::<Vec<_>>()
+                .into_iter()
+                .chain(branches.iter())
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
 }
 
 impl WorkflowDef {
@@ -365,6 +575,7 @@ impl WorkflowDef {
             steps.iter().any(|s| match &s.kind {
                 StepKind::Script { .. } => true,
                 StepKind::Parallel { steps } => contains(steps),
+                StepKind::Loop { body_steps, .. } => contains(body_steps),
                 _ => false,
             })
         }
@@ -385,6 +596,7 @@ impl WorkflowDef {
                     || args.iter().any(|arg| MARKERS.iter().chain(RESERVED.iter())
                         .any(|sentinel| arg.contains(sentinel))),
                 StepKind::Parallel { steps } => contains(steps),
+                StepKind::Loop { body_steps, .. } => contains(body_steps),
                 _ => false,
             })
         }
@@ -842,6 +1054,73 @@ fn check_gate_policy(policy: &GatePolicy, producing_role: Option<&str>) -> Resul
     Ok(())
 }
 
+/// Validate one split branch definition: the role name, the optional
+/// brief templates, the typed I/O schemas, and an override retry limit.
+fn check_branch_def(def: &BranchDef) -> Result<()> {
+    if def.role.trim().is_empty()
+        || def.role.len() > 128
+        || def.role.chars().any(char::is_control)
+    {
+        return Err(bad(
+            "branch role must be 1..=128 characters without control characters",
+        ));
+    }
+    for (field, value) in [
+        ("title", &def.title),
+        ("brief", &def.brief),
+        ("done_when", &def.done_when),
+    ] {
+        if let Some(text) = value {
+            nonempty(text, &format!("branch {field}"))?;
+        }
+    }
+    for schema in [&def.input_schema, &def.output_schema].into_iter().flatten() {
+        validate_json_schema(schema)?;
+    }
+    if def.retry_limit.is_some_and(|limit| limit > 10) {
+        return Err(bad("branch retry_limit must be 0..=10"));
+    }
+    Ok(())
+}
+
+/// Validate a loop's `until`: at least one condition, every condition
+/// naming a body step with exactly one operator and a well-formed path.
+fn check_loop_until(until: &LoopUntil, body_steps: &[WorkflowStep]) -> Result<()> {
+    if until.all.is_empty() && until.any.is_empty() {
+        return Err(bad("loop until needs at least one condition"));
+    }
+    let body_keys: BTreeSet<&str> =
+        body_steps.iter().map(|step| step.key.as_str()).collect();
+    for condition in until.all.iter().chain(until.any.iter()) {
+        if !body_keys.contains(condition.step.as_str()) {
+            return Err(bad(format!(
+                "loop until names step {}, which is not in the loop body",
+                condition.step
+            )));
+        }
+        if let Some(path) = &condition.path {
+            if path.trim().is_empty()
+                || path.split('.').any(|segment| segment.trim().is_empty())
+            {
+                return Err(bad(
+                    "loop until path must be nonempty dot-separated segments",
+                ));
+            }
+        }
+        let operators = [
+            condition.equals.is_some(),
+            condition.not_equals.is_some(),
+            condition.contains.is_some(),
+        ];
+        if operators.iter().filter(|present| **present).count() != 1 {
+            return Err(bad(
+                "A loop until condition needs exactly one of equals, not_equals or contains",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn normalize_steps(
     c: &Connection,
     steps: &mut [WorkflowStep],
@@ -873,6 +1152,11 @@ fn normalize_steps(
                     "Step kind \"task\" requires workflow version 2; version 1 uses \"mission\" with a named agent",
                 ));
             }
+            if matches!(step.kind, StepKind::Loop { .. } | StepKind::Split { .. } | StepKind::Join { .. } | StepKind::Wait { .. }) {
+                return Err(bad(
+                    "Loop, split, join and wait steps require workflow version 2",
+                ));
+            }
             if step.input_schema.is_some() || step.output_schema.is_some() {
                 return Err(bad(
                     "Step input_schema/output_schema require workflow version 2",
@@ -897,7 +1181,12 @@ fn normalize_steps(
             if limit > 10 {
                 return Err(bad("retry_limit must be 0..=10"));
             }
-            if matches!(step.kind, StepKind::Gate { .. } | StepKind::Parallel { .. }) {
+            // Slice 3.6: retrying a control step is undefined — a loop
+            // re-enters by iterating, a split by re-fanning out, a join
+            // by re-evaluating, a wait by re-subscribing — so the limit
+            // stays with the executing steps, as with gates and joins.
+            if matches!(step.kind, StepKind::Gate { .. } | StepKind::Parallel { .. }
+                | StepKind::Loop { .. } | StepKind::Split { .. } | StepKind::Join { .. } | StepKind::Wait { .. }) {
                 return Err(bad("retry_limit applies only to task, mission and script steps"));
             }
         }
@@ -1043,7 +1332,163 @@ fn normalize_steps(
                     *artifact_input = Some(input.trim().to_owned());
                 }
             }
+            StepKind::Loop {
+                body_steps,
+                until,
+                max_iterations,
+                feedback_input,
+            } => {
+                if body_steps.is_empty() {
+                    return Err(bad("A loop body must contain steps"));
+                }
+                if !matches!(max_iterations, 1..=1000) {
+                    return Err(bad("max_iterations must be 1..=1000"));
+                }
+                if let Some(label) = feedback_input {
+                    if label.trim().is_empty()
+                        || label.len() > 128
+                        || label.chars().any(char::is_control)
+                    {
+                        return Err(bad(
+                            "feedback_input must be 1..=128 characters without control characters",
+                        ));
+                    }
+                }
+                // Control steps do not nest: a body holds executing
+                // steps and gates only. A nested loop, split, join or
+                // wait (or a parallel group, whose children the engine
+                // drives top-level) would need its own iteration state,
+                // which this slice does not track.
+                for body in body_steps.iter() {
+                    if !matches!(
+                        body.kind,
+                        StepKind::Task { .. }
+                            | StepKind::Mission { .. }
+                            | StepKind::Script { .. }
+                            | StepKind::Gate { .. }
+                    ) {
+                        return Err(bad(
+                            "A loop body may hold task, mission, script and gate steps only",
+                        ));
+                    }
+                }
+                // A body step may only depend on steps in the same body:
+                // a dependency on a step outside the loop would make the
+                // engine wait for work that runs after the loop.
+                let body_keys: BTreeSet<&str> =
+                    body_steps.iter().map(|s| s.key.as_str()).collect();
+                for body in body_steps.iter() {
+                    if body
+                        .depends_on
+                        .iter()
+                        .any(|dep| !body_keys.contains(dep.as_str()))
+                    {
+                        return Err(bad(
+                            "A loop body step may only depend on steps in the same body",
+                        ));
+                    }
+                }
+                check_loop_until(until, body_steps)?;
+                // Body steps inherit the loop's prerequisites (like
+                // parallel children), so their placeholders may name
+                // upstream steps and the engine waits for them only
+                // through the loop node.
+                let entry = step.depends_on.clone();
+                normalize_steps(c, body_steps, &entry, graph, version)?;
+            }
+            StepKind::Split {
+                fan_out_source,
+                cardinality,
+                branch,
+                branches,
+                isolation,
+                ..
+            } => {
+                if fan_out_source.is_some() == cardinality.is_some() {
+                    return Err(bad(
+                        "A split needs exactly one of fan_out_source or cardinality",
+                    ));
+                }
+                if let Some(source) = fan_out_source {
+                    nonempty(source, "fan_out_source")?;
+                }
+                if let Some(count) = cardinality {
+                    if !matches!(count, 1..=100) {
+                        return Err(bad("cardinality must be 1..=100"));
+                    }
+                }
+                let homogeneous = branch.is_some();
+                let heterogeneous = !branches.is_empty();
+                if homogeneous == heterogeneous {
+                    return Err(bad(
+                        "A split needs exactly one of branch or branches",
+                    ));
+                }
+                if branches.len() > 100 {
+                    return Err(bad("branches must hold at most 100 branch definitions"));
+                }
+                for def in branch.iter().chain(branches.iter()) {
+                    check_branch_def(def)?;
+                }
+                if isolation.as_deref().is_some_and(|s| s != "worktree") {
+                    return Err(bad("isolation must be worktree"));
+                }
+            }
+            StepKind::Join { result_schema, .. } => {
+                if let Some(schema) = result_schema {
+                    validate_json_schema(schema)?;
+                }
+            }
+            StepKind::Wait {
+                event_key,
+                correlation_key,
+                timeout_seconds,
+                on_timeout,
+                route_back_to,
+            } => {
+                nonempty(event_key, "event_key")?;
+                if event_key.len() > 128 || event_key.chars().any(char::is_control) {
+                    return Err(bad(
+                        "event_key must be 1..=128 characters without control characters",
+                    ));
+                }
+                if let Some(key) = correlation_key {
+                    nonempty(key, "correlation_key")?;
+                }
+                if let Some(seconds) = timeout_seconds {
+                    if !matches!(seconds, 1..=2_592_000) {
+                        return Err(bad("timeout_seconds must be 1..=2592000"));
+                    }
+                }
+                if let Some(WaitTimeout::Route(target)) = on_timeout {
+                    if target.trim().is_empty() {
+                        return Err(bad(
+                            "on_timeout route target must be a nonempty step key",
+                        ));
+                    }
+                }
+                if let Some(targets) = route_back_to {
+                    if targets.iter().any(|target| target.trim().is_empty()) {
+                        return Err(bad(
+                            "route_back_to entries must be nonempty step keys",
+                        ));
+                    }
+                    targets.sort();
+                    targets.dedup();
+                }
+            }
             StepKind::Parallel { steps } => {
+                // Slice 3.6: control steps live at the top level of a
+                // workflow; a parallel group cannot hold a loop, split,
+                // join or wait (their iteration and branch state is
+                // tracked per top-level step, not per group member).
+                for child in steps.iter() {
+                    if matches!(child.kind, StepKind::Loop { .. } | StepKind::Split { .. } | StepKind::Join { .. } | StepKind::Wait { .. }) {
+                        return Err(bad(
+                            "Loop, split, join and wait steps live at the top level of a workflow; they may not nest inside a parallel group",
+                        ));
+                    }
+                }
                 let children: BTreeSet<_> = steps.iter().map(|s| s.key.clone()).collect();
                 // A group is its join node. Only its external prerequisites flow to children;
                 // retaining child edges here makes persisted normalization idempotent.
@@ -1241,6 +1686,81 @@ fn validate_references(
             StepKind::Parallel { steps } => {
                 validate_references(steps, ancestors, graph, members, definitions)?
             }
+            StepKind::Loop { body_steps, .. } => {
+                validate_references(body_steps, ancestors, graph, members, definitions)?
+            }
+            StepKind::Split {
+                fan_out_source,
+                branch,
+                branches,
+                ..
+            } => {
+                // The fan-out source and the branch briefs render with
+                // the split's upstream outputs, so their step
+                // placeholders must name strict upstream ancestors.
+                if let Some(source) = fan_out_source {
+                    validate_placeholders(source, upstream)?;
+                }
+                for def in branch.iter().chain(branches.iter()) {
+                    for text in [&def.title, &def.brief, &def.done_when]
+                        .into_iter()
+                        .flatten()
+                    {
+                        validate_placeholders(text, upstream)?;
+                    }
+                }
+            }
+            StepKind::Join { .. } => {}
+            StepKind::Wait {
+                correlation_key,
+                on_timeout,
+                route_back_to,
+                ..
+            } => {
+                if let Some(key) = correlation_key {
+                    validate_placeholders(key, upstream)?;
+                }
+                // A timeout may route back to a strict upstream ancestor
+                // (like a gate) or forward to a declared immediate
+                // successor (like a route); any other step is not a
+                // timeout destination.
+                let is_successor = |target: &str| {
+                    graph
+                        .get(target)
+                        .is_some_and(|deps| deps.contains(&step.key))
+                        && route_target_issue(&step.key, target, graph.get(target).into_iter().flatten(), members).is_none()
+                };
+                if let Some(targets) = route_back_to {
+                    for target in targets {
+                        if !definitions.contains_key(target.as_str()) {
+                            return Err(bad(format!(
+                                "Wait route_back_to names unknown step {target}"
+                            )));
+                        }
+                        if !upstream.contains(target) && !is_successor(target) {
+                            return Err(bad(
+                                "Wait route_back_to targets must be strict upstream ancestors or immediate successors of the wait",
+                            ));
+                        }
+                    }
+                }
+                if let Some(WaitTimeout::Route(target)) = on_timeout {
+                    if !definitions.contains_key(target.as_str()) {
+                        return Err(bad(format!(
+                            "Wait on_timeout route names unknown step {target}"
+                        )));
+                    }
+                    let allowed = route_back_to
+                        .as_ref()
+                        .is_some_and(|targets| targets.iter().any(|t| t == target))
+                        || is_successor(target);
+                    if !allowed {
+                        return Err(bad(
+                            "Wait on_timeout route target must be in route_back_to or be an immediate successor of the wait",
+                        ));
+                    }
+                }
+            }
             StepKind::Gate {
                 prompt,
                 ..
@@ -1258,12 +1778,86 @@ fn validate_references(
     Ok(())
 }
 
-/// Every step in a definition, nested parallel children included, by key.
+/// Every split is joined by exactly one join, and every join depends
+/// on exactly one split (slice 3.6): without a join the branch
+/// outcomes have no owner, and a join that names no split (or two)
+/// cannot know which branches to verify.
+fn check_split_join_pairing(definitions: &BTreeMap<&str, &WorkflowStep>) -> Result<()> {
+    let mut joins_of_split: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for step in definitions.values() {
+        if let StepKind::Join { .. } = step.kind {
+            let splits: Vec<&String> = step
+                .depends_on
+                .iter()
+                .filter(|dep| {
+                    definitions
+                        .get(dep.as_str())
+                        .is_some_and(|other| matches!(other.kind, StepKind::Split { .. }))
+                })
+                .collect();
+            if splits.len() != 1 {
+                return Err(bad(format!(
+                    "Join {} must depend on exactly one split step",
+                    step.key
+                )));
+            }
+            joins_of_split
+                .entry(splits[0])
+                .or_default()
+                .push(&step.key);
+        }
+    }
+    for step in definitions.values() {
+        if let StepKind::Split { .. } = step.kind {
+            match joins_of_split.get(step.key.as_str()).map(Vec::len) {
+                Some(1) => {}
+                Some(n) => {
+                    return Err(bad(format!(
+                        "Split {} is joined by {n} joins; exactly one join may depend on a split",
+                        step.key
+                    )))
+                }
+                None => {
+                    return Err(bad(format!(
+                        "Split {} has no join depending on it; every split needs exactly one join",
+                        step.key
+                    )))
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Every step in a definition, nested parallel children and loop body
+/// steps included, by key.
 fn all_steps<'a>(steps: &'a [WorkflowStep], out: &mut BTreeMap<&'a str, &'a WorkflowStep>) {
     for step in steps {
         out.insert(&step.key, step);
         if let StepKind::Parallel { steps } = &step.kind {
             all_steps(steps, out);
+        }
+        if let StepKind::Loop { body_steps, .. } = &step.kind {
+            all_steps(body_steps, out);
+        }
+    }
+}
+
+/// Every loop body step key, mapped to its enclosing loop key.
+/// Control steps do not nest, so one level is enough; the recursion
+/// into parallel groups is defensive (a group cannot hold a loop, but
+/// its children are still visited for the map).
+pub(crate) fn loop_body_parents(steps: &[WorkflowStep], out: &mut BTreeMap<String, String>) {
+    for step in steps {
+        match &step.kind {
+            StepKind::Loop { body_steps, .. } => {
+                for body in body_steps {
+                    out.insert(body.key.clone(), step.key.clone());
+                }
+                loop_body_parents(body_steps, out);
+            }
+            StepKind::Parallel { steps } => loop_body_parents(steps, out),
+            _ => {}
         }
     }
 }
@@ -1291,6 +1885,7 @@ pub fn validate_workflow_def(c: &Connection, def: &Value) -> Result<WorkflowDef>
     let mut definitions = BTreeMap::new();
     all_steps(&def.steps, &mut definitions);
     validate_references(&def.steps, &ancestors, &graph, &members, &definitions)?;
+    check_split_join_pairing(&definitions)?;
     Ok(def)
 }
 
@@ -2220,6 +2815,327 @@ mod tests {
         validate_against_schema(&json!(1), &json!({"oneOf":[{"type":"integer"},{"minimum":2}]})).unwrap();
         validate_against_schema(&json!(null), &json!(false)).unwrap_err();
         validate_against_schema(&json!(null), &json!(true)).unwrap();
+    }
+
+    // Slice 3.6: loop, split, join and wait steps.
+    fn loop_step(key: &str, deps: &[&str]) -> Value {
+        json!({"key":key,"kind":"loop","depends_on":deps,
+            "body_steps":[task("reviewer", &[])],
+            "until":{"all":[{"step":"reviewer","path":"verdict","equals":"approved"}]},
+            "max_iterations":3})
+    }
+
+    fn split_step(key: &str, deps: &[&str]) -> Value {
+        json!({"key":key,"kind":"split","depends_on":deps,
+            "fan_out_source":"{{inputs.items}}",
+            "branch":{"role":"writer"},
+            "on_empty":"skip_join"})
+    }
+
+    fn join_step(key: &str, deps: &[&str]) -> Value {
+        json!({"key":key,"kind":"join","depends_on":deps,
+            "strategy":"verify","result_schema":{"type":"array"},"on_branch_failure":"fail"})
+    }
+
+    fn wait_step(key: &str, deps: &[&str]) -> Value {
+        json!({"key":key,"kind":"wait","depends_on":deps,"event_key":"reply_received",
+            "correlation_key":"{{inputs.ticket}}","timeout_seconds":60,
+            "on_timeout":"escalate"})
+    }
+
+    #[test]
+    fn v2_loop_split_join_wait_validate_and_v1_rejects_them() {
+        let (s, _dir) = fixture();
+        let defs = [
+            v2(json!([loop_step("loop", &[])])),
+            v2(json!([split_step("split", &[]), join_step("join", &["split"])])),
+            v2(json!([wait_step("wait", &[])])),
+        ];
+        for def in defs {
+            validate_workflow_def(&s.db(), &def).unwrap();
+        }
+        for step in [
+            loop_step("loop", &[]),
+            split_step("split", &[]),
+            join_step("join", &["split"]),
+            wait_step("wait", &[]),
+        ] {
+            assert_bad(&s, json!({"steps":[step]}));
+        }
+        // A version 2 definition round-trips unchanged.
+        let def = v2(json!([
+            task("fetch", &[]),
+            split_step("fan", &["fetch"]),
+            join_step("collect", &["fan"]),
+            task("ship", &["collect"]),
+        ]));
+        let row = s
+            .create_workflow(&json!({"name":"Split","definition":def}), 1)
+            .unwrap();
+        assert_eq!(row.definition.version(), 2);
+        assert_eq!(
+            validate_workflow_def(&s.db(), &serde_json::to_value(&row.definition).unwrap()).unwrap(),
+            row.definition
+        );
+    }
+
+    #[test]
+    fn loop_until_and_body_rules() {
+        let (s, _dir) = fixture();
+        // Until needs at least one condition, naming a body step, with
+        // exactly one operator and a well-formed path.
+        for until in [
+            json!({"all":[]}),
+            json!({"all":[{"step":"missing","equals":"approved"}]}),
+            json!({"all":[{"step":"reviewer","equals":"a","not_equals":"b"}]}),
+            json!({"all":[{"step":"reviewer"}]}),
+            json!({"all":[{"step":"reviewer","path":"a..b","equals":"x"}]}),
+            json!({"all":[{"step":"reviewer","path":"","equals":"x"}]}),
+        ] {
+            let mut step = loop_step("loop", &[]);
+            step["until"] = until;
+            assert_bad(&s, v2(json!([step])));
+        }
+        for until in [
+            json!({"all":[{"step":"reviewer","equals":"approved"}]}),
+            json!({"any":[{"step":"reviewer","contains":"ok"}]}),
+            json!({"all":[{"step":"reviewer","path":"verdict","not_equals":"changes"}],
+                   "any":[{"step":"reviewer","equals":"approved"}]}),
+        ] {
+            let mut step = loop_step("loop", &[]);
+            step["until"] = until;
+            validate_workflow_def(&s.db(), &v2(json!([step]))).unwrap();
+        }
+        // The body must be nonempty, hold executing steps and gates
+        // only, and depend only within itself.
+        let mut step = loop_step("loop", &[]);
+        step["body_steps"] = json!([]);
+        assert_bad(&s, v2(json!([step])));
+        let mut step = loop_step("loop", &[]);
+        step["body_steps"] = json!([loop_step("inner", &[])]);
+        assert_bad(&s, v2(json!([step])));
+        let mut step = loop_step("loop", &[]);
+        step["body_steps"] = json!([split_step("inner", &[])]);
+        assert_bad(&s, v2(json!([step])));
+        let mut step = loop_step("loop", &[]);
+        step["body_steps"] = json!([{"key":"p","kind":"parallel","steps":[task("a", &[])]}]);
+        assert_bad(&s, v2(json!([step])));
+        let mut step = loop_step("loop", &["fetch"]);
+        step["body_steps"] = json!([task("reviewer", &["fetch"])]);
+        assert_bad(&s, v2(json!([task("fetch", &[]), step])));
+        // max_iterations is bounded; feedback_input is a label.
+        for max in [0, 1001] {
+            let mut step = loop_step("loop", &[]);
+            step["max_iterations"] = json!(max);
+            assert_bad(&s, v2(json!([step])));
+        }
+        let mut step = loop_step("loop", &[]);
+        step["feedback_input"] = json!(" ");
+        assert_bad(&s, v2(json!([step])));
+        let mut step = loop_step("loop", &[]);
+        step["feedback_input"] = json!("previous");
+        validate_workflow_def(&s.db(), &v2(json!([step]))).unwrap();
+        // A body step may name upstream steps in its brief — the loop's
+        // prerequisites flow to the body — but not steps after the loop.
+        let mut step = loop_step("loop", &["fetch"]);
+        step["body_steps"] = json!([{
+            "key":"reviewer","kind":"task","role":"writer","title":"Review",
+            "brief":"Check {{steps.fetch.summary}}","done_when":"Done"}]);
+        validate_workflow_def(&s.db(), &v2(json!([task("fetch", &[]), step]))).unwrap();
+        let mut step = loop_step("loop", &[]);
+        step["body_steps"] = json!([{
+            "key":"reviewer","kind":"task","role":"writer","title":"Review",
+            "brief":"Check {{steps.ship.summary}}","done_when":"Done"}]);
+        assert_bad(&s, v2(json!([step, task("ship", &["loop"])])));
+    }
+
+    #[test]
+    fn split_definition_rules() {
+        let (s, _dir) = fixture();
+        let pair = |split: Value| {
+            v2(json!([split, join_step("collect", &["fan"])]))
+        };
+        // Exactly one fan-out source.
+        let mut split = split_step("fan", &[]);
+        split["cardinality"] = json!(3);
+        assert_bad(&s, pair(split));
+        let mut split = split_step("fan", &[]);
+        split.as_object_mut().unwrap().remove("fan_out_source");
+        assert_bad(&s, pair(split));
+        // Cardinality is bounded.
+        for count in [0, 101] {
+            let mut split = split_step("fan", &[]);
+            split.as_object_mut().unwrap().remove("fan_out_source");
+            split["cardinality"] = json!(count);
+            assert_bad(&s, pair(split));
+        }
+        // Exactly one branch definition form.
+        let mut split = split_step("fan", &[]);
+        split["branches"] = json!([{"role":"writer"}]);
+        assert_bad(&s, pair(split));
+        let mut split = split_step("fan", &[]);
+        split.as_object_mut().unwrap().remove("branch");
+        assert_bad(&s, pair(split));
+        let mut split = split_step("fan", &[]);
+        split.as_object_mut().unwrap().remove("branch");
+        split["branches"] = json!([{"role":"writer"}, {"role":"coder"}]);
+        validate_workflow_def(&s.db(), &pair(split)).unwrap();
+        // Branch roles, schemas and overrides are checked.
+        for (field, value) in [
+            ("role", json!(" ")),
+            ("role", json!("bad\nrole")),
+            ("title", json!(" ")),
+            ("brief", json!(" ")),
+            ("done_when", json!(" ")),
+            ("input_schema", json!({"$ref":"#/x"})),
+            ("output_schema", json!({"pattern":"^a$"})),
+            ("retry_limit", json!(11)),
+        ] {
+            let mut split = split_step("fan", &[]);
+            split["branch"][field] = value;
+            assert_bad(&s, pair(split));
+        }
+        let mut split = split_step("fan", &[]);
+        split["branch"]["retry_limit"] = json!(2);
+        split["branch"]["failure_policy"] = json!("pause_for_operator");
+        split["branch"]["input_schema"] = json!({"type":"string"});
+        validate_workflow_def(&s.db(), &pair(split)).unwrap();
+        // Isolation is worktree when declared.
+        let mut split = split_step("fan", &[]);
+        split["isolation"] = json!("container");
+        assert_bad(&s, pair(split));
+        let mut split = split_step("fan", &[]);
+        split["isolation"] = json!("worktree");
+        validate_workflow_def(&s.db(), &pair(split)).unwrap();
+    }
+
+    #[test]
+    fn split_join_pairing_is_exact() {
+        let (s, _dir) = fixture();
+        // A join must depend on exactly one split.
+        assert_bad(&s, v2(json!([join_step("collect", &[])])));
+        assert_bad(
+            &s,
+            v2(json!([
+                split_step("a", &[]),
+                split_step("b", &[]),
+                join_step("collect", &["a", "b"]),
+            ])),
+        );
+        // A split needs exactly one join.
+        assert_bad(&s, v2(json!([split_step("fan", &[])])));
+        assert_bad(
+            &s,
+            v2(json!([
+                split_step("fan", &[]),
+                join_step("one", &["fan"]),
+                join_step("two", &["fan"]),
+            ])),
+        );
+        // The pairing is satisfied by one join on the one split.
+        validate_workflow_def(
+            &s.db(),
+            &v2(json!([split_step("fan", &[]), join_step("collect", &["fan"])])),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn wait_timeout_routing_rules() {
+        let (s, _dir) = fixture();
+        // event_key and timeout bounds.
+        for (field, value) in [
+            ("event_key", json!(" ")),
+            ("event_key", json!("bad\nkey")),
+            ("timeout_seconds", json!(0)),
+            ("timeout_seconds", json!(2_592_001)),
+            ("correlation_key", json!(" ")),
+        ] {
+            let mut step = wait_step("hold", &[]);
+            step[field] = value;
+            assert_bad(&s, v2(json!([step])));
+        }
+        // A timeout may route back to an upstream ancestor.
+        let back = json!({"key":"hold","kind":"wait","depends_on":["fetch"],
+            "event_key":"reply_received","timeout_seconds":60,
+            "on_timeout":{"route":"fetch"},"route_back_to":["fetch"]});
+        validate_workflow_def(&s.db(), &v2(json!([task("fetch", &[]), back]))).unwrap();
+        // ... or forward to a declared immediate successor.
+        let forward = json!({"key":"hold","kind":"wait","depends_on":["fetch"],
+            "event_key":"reply_received","timeout_seconds":60,
+            "on_timeout":{"route":"escalate"}});
+        validate_workflow_def(
+            &s.db(),
+            &v2(json!([
+                task("fetch", &[]),
+                forward,
+                task("escalate", &["hold"]),
+            ])),
+        )
+        .unwrap();
+        // ... but not to an unrelated step, an unknown step, or a step
+        // that is neither an ancestor nor a successor.
+        let unrelated = json!({"key":"hold","kind":"wait","depends_on":["fetch"],
+            "event_key":"reply_received","timeout_seconds":60,
+            "on_timeout":{"route":"other"}});
+        assert_bad(
+            &s,
+            v2(json!([task("fetch", &[]), unrelated, task("other", &[])])),
+        );
+        let unknown = json!({"key":"hold","kind":"wait","depends_on":["fetch"],
+            "event_key":"reply_received","timeout_seconds":60,
+            "on_timeout":{"route":"missing"}});
+        assert_bad(&s, v2(json!([task("fetch", &[]), unknown])));
+        let mut step = wait_step("hold", &["fetch"]);
+        step["route_back_to"] = json!(["missing"]);
+        assert_bad(&s, v2(json!([task("fetch", &[]), step])));
+        let mut step = wait_step("hold", &["fetch"]);
+        step["route_back_to"] = json!(["other"]);
+        assert_bad(
+            &s,
+            v2(json!([task("fetch", &[]), step, task("other", &[])])),
+        );
+        // A correlation key may name upstream steps only.
+        let mut step = wait_step("hold", &["fetch"]);
+        step["correlation_key"] = json!("{{steps.ship.summary}}");
+        assert_bad(
+            &s,
+            v2(json!([task("fetch", &[]), step, task("ship", &["hold"])])),
+        );
+    }
+
+    #[test]
+    fn control_steps_reject_retry_limit_and_parallel_nesting() {
+        let (s, _dir) = fixture();
+        for mut step in [
+            loop_step("loop", &[]),
+            split_step("fan", &[]),
+            join_step("collect", &["fan"]),
+            wait_step("hold", &[]),
+        ] {
+            step["retry_limit"] = json!(1);
+            let def = if step["kind"] == "join" {
+                v2(json!([split_step("fan", &[]), step]))
+            } else {
+                v2(json!([step]))
+            };
+            assert_bad(&s, def);
+        }
+        // Control steps may not nest inside a parallel group.
+        for child in [
+            loop_step("loop", &[]),
+            split_step("fan", &[]),
+            join_step("collect", &["fan"]),
+            wait_step("hold", &[]),
+        ] {
+            let group = json!({"key":"g","kind":"parallel","steps":[child]});
+            let def = if group["steps"][0]["kind"] == "join" {
+                v2(json!([split_step("fan", &[]), group]))
+            } else {
+                v2(json!([group]))
+            };
+            assert_bad(&s, def);
+        }
     }
 
     #[test]
