@@ -249,8 +249,13 @@ pub fn validate_runtime_config(driver: &str, raw: &Value, existing: Option<&Valu
             Ok(Value::Object(out))
         }
         "opencode-server" => {
+            // Accept the server root or the v2-style root + "/api"; store
+            // the normalized root so probe/turn paths append per version.
             let url = clean_opt_str(obj.get("url"), 512)?
-                .map(|u| u.trim_end_matches('/').to_owned())
+                .map(|u| {
+                    let u = u.trim_end_matches('/');
+                    u.strip_suffix("/api").unwrap_or(u).trim_end_matches('/').to_owned()
+                })
                 .ok_or_else(|| bad("OpenCode Server requires a server URL"))?;
             if !valid_server_url(&url) {
                 return Err(bad("Server URL must be loopback http://127.0.0.1:<port> / http://localhost:<port> or remote https://<host>"));
@@ -677,6 +682,22 @@ mod tests {
             .update_runtime(&r1.id, &json!({"config": {"url": "http://127.0.0.1:4096", "auth_kind": "basic", "username": "opencode"}}), "operator")
             .unwrap();
         assert_eq!(updated.config["secret"], "pw-one");
+
+        // A v2-style /api-suffixed URL is accepted and stored as the root.
+        let r3 = s
+            .create_runtime(
+                &json!({"name": "V2 Box", "driver": "opencode-server", "config": {"url": "https://v2.example.com/api/", "auth_kind": "basic", "username": "opencode", "secret": "pw-three"}}),
+                "operator",
+            )
+            .unwrap();
+        assert_eq!(r3.config["url"], "https://v2.example.com");
+        let r4 = s
+            .create_runtime(
+                &json!({"name": "V2 Local", "driver": "opencode-server", "config": {"url": "http://127.0.0.1:4097/api", "auth_kind": "none"}}),
+                "operator",
+            )
+            .unwrap();
+        assert_eq!(r4.config["url"], "http://127.0.0.1:4097");
 
         // Plain HTTP to non-loopback is still refused.
         assert!(s
