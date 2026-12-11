@@ -1191,7 +1191,7 @@ export function leaveSettings() {
 }
 
 const DRIVER_HINTS = {
-  'opencode-server': 'Connects outbound to your running OpenCode server (local container, LAN, or HTTPS). Automatically fetches its live model list on save/test.',
+  'opencode-server': 'Connects outbound to your running OpenCode server (v1 or v2, auto-detected; local container, LAN, or HTTPS). Enter the server root URL — a trailing /api is accepted. Fetches its live model list on save/test.',
   'opencode-acp': 'Runs a local OpenCode CLI process over ACP stdio with isolated configuration under Krino’s state directory.',
   'custom-acp': 'Runs any ACP-compatible local CLI command over stdio. Provide the command, arguments, and optional environment variables.',
   copilot: 'Runs GitHub Copilot CLI locally. Leave executable blank to detect automatically from PATH.',
@@ -1488,7 +1488,7 @@ function renderRuntimeFields(driver, cfg = {}, isEdit = false) {
     mount.replaceChildren(
       h('label', { class: 'field' },
         h('span', null, 'Server URL'),
-        h('input', { name: 'url', value: cfg.url || '', required: true, autocomplete: 'off', spellcheck: 'false', placeholder: 'http://127.0.0.1:4096 or https://opencode.example.com' })),
+        h('input', { name: 'url', value: cfg.url || '', required: true, autocomplete: 'off', spellcheck: 'false', placeholder: 'http://127.0.0.1:4096 or https://opencode.example.com (root URL; /api suffix optional)' })),
       h('label', { class: 'field' },
         h('span', null, 'Default remote folder', h('small', null, 'optional')),
         h('input', { name: 'default_workdir', value: cfg.default_workdir || '', autocomplete: 'off', spellcheck: 'false', placeholder: '/workspace' })),
