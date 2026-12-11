@@ -86,7 +86,7 @@ and spot-checks these filters.
 | S11 | POST /api/schedules + run_now | 200; a session is created for the schedule |
 | S12 | GET /api/settings | 200. **Trust object: EXPECTED FAIL on HEAD** — settings has no `trust` object (C3 open); check records its absence as FAIL (fix pending), not as a pass. |
 | S13 | GET /api/sessions/{id}/stream (SSE) | Returns `event:`/`data:` frames within 6 s |
-| S14 | Relay direct: GET /relay/v1/health without key → 401; with key → 200; POST /relay/v1/worktrees with key → 200, without → 401, bad repo → 400 | Exact status codes |
+| S14 | Relay direct: GET /relay/v1/health without key → 401; with key → 200; POST /relay/v1/worktrees with key → 200, without → 401, bad repo → 400 | Exact status codes. The 200 case MUST use a real git repo (`gate/.state/repo-smoke`, created by the gate): since B1 the endpoint runs real git worktree ops, so a non-repo path correctly 400s. |
 | S15 | Relay mission via main (relay-writer agent) | Run ok; brief-named file created on the relay side |
 | S16 | IPv6 single-socket bind (`krino serve --bind ::1`) | /api/health on [::1] 200; 127.0.0.1 refused |
 | S17 | TLS handshake on 127.0.0.1 and ::1 (plaintext ports) | **EXPECTED FAIL on HEAD** — no TLS listener (A1 open). Checked by attempting a TLS handshake and recording refusal; flips to PASS when A1 lands. |

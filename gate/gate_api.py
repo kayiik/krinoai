@@ -311,12 +311,24 @@ def smoke():
                 f"sse bytes={len(out)} head={out[:120]!r}")
         except Exception as e:
             rec("S13", "smoke", "fail", str(e))
-    # S14 relay direct endpoint auth matrix
+    # S14 relay direct endpoint auth matrix. The success case MUST use a
+    # real git repo: since the B1 fix the endpoint runs real git worktree
+    # operations, so a non-repo path correctly 400s (flip run: S14 failed
+    # with the old non-repo ws-relay path after the structural merge).
+    # The gate keeps a tiny disposable repo under gate/.state/repo-smoke.
+    repo_smoke = os.path.join(ARGS.gate_root, "repo-smoke")
+    if not os.path.isdir(os.path.join(repo_smoke, ".git")):
+        subprocess.run(["git", "init", "-q", repo_smoke], check=False)
+        with open(os.path.join(repo_smoke, "README.md"), "w") as f:
+            f.write("# gate smoke repo\n")
+        subprocess.run(["git", "-C", repo_smoke, "add", "-A"], check=False)
+        subprocess.run(["git", "-C", repo_smoke, "-c", "user.email=gate@krino.local",
+                        "-c", "user.name=gate", "commit", "-qm", "smoke"], check=False)
     s1, _ = relay_api("GET", "/relay/v1/health", key=False)
     s2, _ = relay_api("GET", "/relay/v1/health", key=True)
     s3, _ = relay_api("POST", "/relay/v1/worktrees", {"repo": "/nonexistent/repo", "branch": "x"}, key=False)
     s4, d4 = relay_api("POST", "/relay/v1/worktrees",
-                       {"repo": os.path.abspath(ARGS.ws_relay), "branch": "gate-smoke"}, key=True)
+                       {"repo": repo_smoke, "branch": "gate-smoke"}, key=True)
     s5, d5 = relay_api("POST", "/relay/v1/worktrees", {"repo": "/nonexistent/repo", "branch": "x"}, key=True)
     rec("S14", "smoke", "pass" if (s1 == 401 and s2 == 200 and s3 == 401 and s4 == 200 and s5 == 400) else "fail",
         f"health no-key->{s1} key->{s2} worktrees no-key->{s3} key->{s4} bad-repo->{s5} {str(d5)[:120]}")

@@ -28,7 +28,7 @@ elif command -v cargo-tarpaulin >/dev/null 2>&1; then
   echo "tool: cargo-tarpaulin (already installed)"
   cargo tarpaulin --locked --out Stdout 2>&1 | tail -20
 else
-  echo "tool: NONE available (no cargo-llvm-cov, no cargo-tarpaulin installed; llvm-tools component: $(rustup component list --installed 2>/dev/null | grep -c llvm-tools || echo 0))"
+  echo "tool: NONE available (no cargo-llvm-cov, no cargo-tarpaulin installed; llvm-tools component installed: $(rustup component list --installed 2>/dev/null | grep -c llvm-tools || true))"
   echo "RESULT: real line coverage could NOT be measured in this VM without installing a coverage tool."
   echo "Re-run with --install to attempt 'cargo install cargo-llvm-cov' (needs network + several minutes),"
   echo "or install tarpaulin. What WAS measured instead:"

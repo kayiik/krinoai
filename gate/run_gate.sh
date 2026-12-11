@@ -51,7 +51,12 @@ cargo build --locked --bin krino --bin krino-relay --example fake_agent 2>&1 | t
 chmod +x gate/gate_cli.sh gate/gate_api.py
 
 # ---- disposable state ----
-rm -rf "$ROOT"
+# Remove ONLY the servers' state dirs, never prior gate evidence:
+# full-cargo-test.log / deterministic.log / coverage output live under
+# gate/.state/ too and must survive a heavy run (gate run 1 wiped them).
+for d in main relay home-main home-relay ws-main ws-relay logs ipv6 tls home-tls; do
+  rm -rf "$ROOT/$d"
+done
 mkdir -p "$ROOT/main" "$ROOT/relay" "$ROOT/home-main" "$ROOT/home-relay" \
          "$ROOT/ws-main" "$ROOT/ws-relay" "$ROOT/logs"
 echo ok > "$ROOT/gate-cli-mode"
