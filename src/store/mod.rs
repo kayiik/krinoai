@@ -1075,6 +1075,10 @@ impl Store {
             // publicly trusted certificate. The PEM is never in
             // public JSON (only `has_tls_cert`).
             ("machines", "tls_cert_pem", "TEXT NOT NULL DEFAULT ''"),
+            // GatePolicy end-to-end (C1/C2): a gate step's dispatched
+            // review task and the reviewer's recorded proposal.
+            ("workflow_step_runs", "review_task_id", "INTEGER"),
+            ("workflow_step_runs", "review_proposal", "TEXT"),
             // Slice 3.9: artifacts v2 (kind2 / reference / versioning /
             // provenance) and the event bus columns.
             ("artifacts", "kind2", "TEXT NOT NULL DEFAULT 'content'"),

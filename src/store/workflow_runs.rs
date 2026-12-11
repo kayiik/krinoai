@@ -99,6 +99,12 @@ pub struct WorkflowStepRunRow {
     /// decides on no artifact, or when the step never gated.
     pub artifact_id: Option<String>,
     pub artifact_version: Option<String>,
+    /// GatePolicy end-to-end (C2): the review task dispatched to the
+    /// gate's reviewer, and the recommendation the reviewer recorded
+    /// (the result's first `RECOMMENDATION:` line plus reasons).
+    /// Both are NULL when the gate has no reviewer, or no review yet.
+    pub review_task_id: Option<i64>,
+    pub review_proposal: Option<String>,
 }
 
 impl WorkflowStepRunRow {
@@ -112,6 +118,7 @@ impl WorkflowStepRunRow {
             "mission_code":self.task_id.map(code),"decision_id":self.decision_id,"note":self.note,
             "output_summary":self.output_summary,"refs":self.refs,"route":self.route,
             "artifact_id":self.artifact_id,"artifact_version":self.artifact_version,
+            "review_task_id":self.review_task_id,"review_proposal":self.review_proposal,
             "created_at":rfc3339(self.created_at),
             "updated_at":rfc3339(self.updated_at),"completed_at":opt_time(self.completed_at)})
     }
@@ -444,7 +451,7 @@ pub fn render_step_template(
 }
 
 const RUN_COLS: &str = "id,workflow_id,definition_revision,definition,workspace_id,request_id,inputs,status,error,created_at,updated_at,completed_at,trigger,parent_run_id,mission_id";
-const STEP_COLS: &str = "id,run_id,step_key,kind,generation,attempt,status,task_id,decision_id,note,output_summary,created_at,updated_at,completed_at,refs,route,revises_task_id,iteration,branch_key,parent_step_key,input,artifact_id,artifact_version";
+const STEP_COLS: &str = "id,run_id,step_key,kind,generation,attempt,status,task_id,decision_id,note,output_summary,created_at,updated_at,completed_at,refs,route,revises_task_id,iteration,branch_key,parent_step_key,input,artifact_id,artifact_version,review_task_id,review_proposal";
 
 fn json_column<T: serde::de::DeserializeOwned>(r: &rusqlite::Row, i: usize) -> rusqlite::Result<T> {
     serde_json::from_str(&r.get::<_, String>(i)?).map_err(|e| {
@@ -499,6 +506,8 @@ fn step_row(r: &rusqlite::Row) -> rusqlite::Result<WorkflowStepRunRow> {
             rusqlite::Error::FromSqlConversionFailure(20, rusqlite::types::Type::Text, Box::new(e)))).transpose()?,
         artifact_id: r.get(21)?,
         artifact_version: r.get(22)?,
+        review_task_id: r.get(23)?,
+        review_proposal: r.get(24)?,
     })
 }
 
@@ -2887,6 +2896,9 @@ fn advance_run_in(
         return Ok(false);
     }
     if cleanup_pending(c,&run.id)? { return Ok(false); }
+    // GatePolicy end-to-end (C2): a completed review task applies
+    // its recommendation before anything else advances.
+    let reviews_changed = settle_gate_reviews_in(c, run, root, now)?;
     let mut definitions = BTreeMap::new();
     definition_steps(&run.definition.steps, &mut definitions);
     let mut members = BTreeMap::new();
@@ -2894,7 +2906,7 @@ fn advance_run_in(
     // Slice 3.6: loop body step key -> enclosing loop key.
     let mut parents = BTreeMap::new();
     super::workflows::loop_body_parents(&run.definition.steps, &mut parents);
-    let mut changed = false;
+    let mut changed = reviews_changed;
     let mut blocker = None;
     if run.status == "compensating" {
         // Slice 3.5, pass 2: the run entered compensating on an earlier
@@ -5683,6 +5695,101 @@ fn trust_gate_action_kinds(policy: &GatePolicy) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// GatePolicy end-to-end (C1): evaluate a `when: "rule"` gate
+/// at the gate. The only rule kind is `relax_after_approvals {n}`
+/// (ontology p.18): the gate relaxes after N consecutive
+/// approvals of this same gate — same workflow, step and
+/// definition revision — with no request-changes or cancel in
+/// between. Returns `Some(summary)` when the streak relaxes the
+/// gate, else `None` (the caller opens the gate for a human). An
+/// unknown rule kind or a malformed rule never auto-approves: it
+/// audits and opens the gate. "Incidents" have no tracking table,
+/// so the streak counts approvals against request-changes/cancel
+/// only.
+fn try_rule_gate_in(
+    c: &Connection,
+    run: &WorkflowRunRow,
+    row: &WorkflowStepRunRow,
+    policy: &GatePolicy,
+    artifact: Option<&(String, String)>,
+    now: i64,
+) -> Result<Option<String>> {
+    let (kind, n) = match &policy.rule {
+        Some(Value::Object(rule)) => (
+            rule.get("kind").and_then(Value::as_str).unwrap_or(""),
+            rule.get("n").and_then(Value::as_i64),
+        ),
+        _ => ("", None),
+    };
+    if kind != "relax_after_approvals" || n.is_none_or(|n| n < 1) {
+        Store::audit_in(
+            c,
+            "system",
+            "workflow.gate.rule_evaluated",
+            &run.id,
+            &json!({"step_key":row.step_key,"rule":policy.rule,"relaxed":false,"reason":"unknown_or_malformed_rule"}).to_string(),
+        )?;
+        return Ok(None);
+    }
+    let n = n.unwrap();
+    // Newest first, in insertion order: a decision's rowid is its
+    // sequence. Count consecutive approvals for this same gate and
+    // stop at the first decision that is not an approval.
+    let mut st = c.prepare(
+        "SELECT ga.decision FROM gate_approvals ga JOIN workflow_runs wr ON wr.id=ga.run_id
+         WHERE wr.workflow_id=?1 AND wr.definition_revision=?2 AND ga.step_key=?3 ORDER BY ga.rowid DESC",
+    )?;
+    let decisions = st
+        .query_map(
+            params![run.workflow_id, run.definition_revision, row.step_key],
+            |r| r.get::<_, String>(0),
+        )?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut count = 0i64;
+    for decision in &decisions {
+        if decision == "approve" {
+            count += 1;
+        } else {
+            break;
+        }
+    }
+    if count < n {
+        Store::audit_in(
+            c,
+            "system",
+            "workflow.gate.rule_evaluated",
+            &run.id,
+            &json!({"step_key":row.step_key,"rule":policy.rule,"relaxed":false,"count":count,"n":n}).to_string(),
+        )?;
+        return Ok(None);
+    }
+    let summary = format!(
+        "Approved by rule relax_after_approvals at gate {}; {count} consecutive approvals (needed {n})",
+        row.step_key
+    );
+    record_gate_approval_in(
+        c,
+        &run.id,
+        &row.step_key,
+        artifact.map(|(id, _)| id.as_str()),
+        artifact.map(|(_, version)| version.as_str()),
+        "rule:relax_after_approvals",
+        &json!(policy.evaluator),
+        "approve",
+        Some(&summary),
+        None,
+        now,
+    )?;
+    Store::audit_in(
+        c,
+        "system",
+        "workflow.gate.rule_evaluated",
+        &run.id,
+        &json!({"step_key":row.step_key,"rule":policy.rule,"relaxed":true,"count":count,"n":n}).to_string(),
+    )?;
+    Ok(Some(summary))
+}
+
 /// Trust-relaxation auto-send slice: try to satisfy a `when:
 /// "trust"` gate from a live trust grant instead of a human decision.
 /// Returns `Some(summary)` when a live grant covers the gate — the
@@ -5799,6 +5906,347 @@ enum GateEntry {
     Approved(String),
     SentBack,
     Failed(String),
+}
+
+/// GatePolicy end-to-end (C2): dispatch the review task for a
+/// gate whose evaluator is a reviewer role. Resolves the role (an
+/// existing binding wins), refuses a reviewer who produced the work
+/// under review, and creates the review task for the reviewer agent
+/// with a brief that pins the artifact version and demands a
+/// first-line `RECOMMENDATION:` verdict. The decision itself is
+/// never made here — the advance hook applies the recorded
+/// recommendation through the normal gate-decision path, which
+/// re-enforces the binding and non-producer checks. Returns the
+/// created review task id.
+#[allow(clippy::too_many_arguments)]
+fn dispatch_gate_review_in(
+    c: &Connection,
+    run: &WorkflowRunRow,
+    row: &WorkflowStepRunRow,
+    policy: &GatePolicy,
+    definitions: &BTreeMap<&str, &WorkflowStep>,
+    rows: &BTreeMap<String, WorkflowStepRunRow>,
+    artifact: Option<&(String, String)>,
+    now: i64,
+) -> Result<i64> {
+    let role = policy
+        .evaluator
+        .evaluator_role()
+        .ok_or_else(|| internal("dispatch_gate_review_in needs a reviewer evaluator"))?;
+    // The producing agents: the task agents of every ancestor step
+    // plus this step's own task. The reviewer must be none of them.
+    let mut producing: BTreeSet<String> = BTreeSet::new();
+    let mut producer_keys: Vec<String> =
+        ancestor_keys(definitions, &row.step_key).into_iter().collect();
+    producer_keys.push(row.step_key.clone());
+    for key in producer_keys {
+        if let Some(r) = rows.get(&key) {
+            if let Some(task_id) = r.task_id {
+                if let Ok(task) = Store::task_in(c, task_id) {
+                    if let Some(agent) = &task.agent_id {
+                        producing.insert(agent.to_lowercase());
+                        if let Ok(agent_row) = Store::agent_in(c, agent) {
+                            producing.insert(agent_row.name.to_lowercase());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let reviewer = resolve_role_binding_in(c, &run.id, role, None, None, "system", now, None)
+        .map_err(|e| {
+            bad(format!(
+                "Gate {} cannot resolve its {role} reviewer: {}",
+                row.step_key, e.message
+            ))
+        })?;
+    if producing.contains(&reviewer.id.to_lowercase())
+        || producing.contains(&reviewer.name.to_lowercase())
+    {
+        return Err(bad(format!(
+            "Gate {} is evaluated by the {role} role, but it resolves to {}, which produced the work under review",
+            row.step_key, reviewer.id
+        )));
+    }
+    let workspace: String = c.query_row(
+        "SELECT path FROM workspaces WHERE id=?1",
+        [run.workspace_id],
+        |r| r.get(0),
+    )?;
+    let artifact_line = match artifact {
+        Some((id, version)) => format!("artifact {id} version {version}"),
+        None => "no pinned artifact".to_string(),
+    };
+    let brief = format!(
+        "Review the work behind gate {} of workflow run {} ({}) and recommend what the gate should do.\n\nRead the pinned artifact with krino-state before judging; judge the artifact version above, not a newer one.\n\nFinish with a result whose first line is exactly one of:\nRECOMMENDATION: approve\nRECOMMENDATION: request_changes\nRECOMMENDATION: cancel\nfollowed by your reasons on the lines after. Do not decide the gate yourself — your recommendation is recorded and applied by the workflow.",
+        row.step_key, run.id, artifact_line
+    );
+    let ids = Store::create_tasks_in(
+        c,
+        &[NewTask {
+            workspace,
+            title: format!("Review gate {}", row.step_key),
+            brief,
+            priority: "p2".into(),
+            created_by: "system".into(),
+            agent_id: Some(reviewer.id.clone()),
+            auto: true,
+            ..Default::default()
+        }],
+    )?;
+    let review_task_id = ids
+        .into_iter()
+        .next()
+        .ok_or_else(|| internal("review task creation returned no id"))?;
+    c.execute(
+        "UPDATE workflow_step_runs SET review_task_id=?2,review_proposal=NULL,updated_at=?3 WHERE id=?1",
+        params![row.id, review_task_id, now],
+    )?;
+    Store::audit_in(
+        c,
+        "system",
+        "workflow.gate.review_dispatched",
+        &run.id,
+        &json!({"step_key":row.step_key,"role":role,"reviewer":reviewer.id,"review_task_id":review_task_id,
+            "artifact_id":artifact.map(|(id, _)| id.as_str()),"artifact_version":artifact.map(|(_, version)| version.as_str())}).to_string(),
+    )?;
+    Ok(review_task_id)
+}
+
+/// Parse a review task's result: the first line must be
+/// `RECOMMENDATION: approve | request_changes | cancel` (the
+/// keyword is case-insensitive; anything after it on the line is
+/// ignored). The rest of the result is the note. Anything else is
+/// not a recommendation.
+fn parse_review_recommendation(result: &str) -> Option<(&'static str, String)> {
+    let mut lines = result.lines();
+    let first = lines.next().unwrap_or("").trim();
+    let _head = first.get(..15).filter(|head| head.eq_ignore_ascii_case("RECOMMENDATION:"))?;
+    let word = first[15..]
+        .trim()
+        .to_lowercase();
+    let decision = match word.split_whitespace().next().unwrap_or("") {
+        "approve" => "approve",
+        "request_changes" => "request_changes",
+        "cancel" => "cancel",
+        _ => return None,
+    };
+    let note = lines.collect::<Vec<_>>().join("\n").trim().to_string();
+    Some((decision, note))
+}
+
+/// GatePolicy end-to-end (C2): apply completed review tasks.
+/// Runs inside the advance transaction, before the settle/launch
+/// walk: for each open gate with a dispatched review task and no
+/// recorded proposal, check the review task. A finished review
+/// records its proposal and, on a valid recommendation, applies
+/// the decision through `decide_workflow_gate_in` — the same path
+/// (and the same binding / non-producer checks) as any other gate
+/// decision. A re-pinned artifact dispatches a fresh review for
+/// the new version. A rejected decision, a garbled verdict, or a
+/// dead review task records the proposal and leaves the gate open
+/// for the operator (who cancels the run or re-runs it); nothing
+/// here ever decides a gate on a guess.
+fn settle_gate_reviews_in(
+    c: &Connection,
+    run: &WorkflowRunRow,
+    root: &Path,
+    now: i64,
+) -> Result<bool> {
+    let mut definitions = BTreeMap::new();
+    definition_steps(&run.definition.steps, &mut definitions);
+    let rows = current_steps(c, &run.id)?;
+    let mut changed = false;
+    for row in rows
+        .values()
+        .filter(|r| r.status == "gate" && r.review_task_id.is_some() && r.review_proposal.is_none())
+    {
+        let review_task_id = row.review_task_id.unwrap();
+        let task = match Store::task_in(c, review_task_id) {
+            Ok(task) => task,
+            Err(_) => {
+                // The review task is gone: record that and stop waiting.
+                c.execute(
+                    "UPDATE workflow_step_runs SET review_proposal=?2,review_task_id=NULL,updated_at=?3 WHERE id=?1",
+                    params![row.id, format!("No recommendation: review task {review_task_id} is missing"), now],
+                )?;
+                Store::audit_in(
+                    c,
+                    "system",
+                    "workflow.gate.review_proposal",
+                    &run.id,
+                    &json!({"step_key":row.step_key,"review_task_id":review_task_id,"valid":false,"reason":"review_task_missing"}).to_string(),
+                )?;
+                changed = true;
+                continue;
+            }
+        };
+        match task.status.as_str() {
+            "done" => {}
+            "cancelled" => {
+                let proposal =
+                    format!("No recommendation: review task {} was cancelled", task.code());
+                c.execute(
+                    "UPDATE workflow_step_runs SET review_proposal=?2,review_task_id=NULL,updated_at=?3 WHERE id=?1",
+                    params![row.id, proposal, now],
+                )?;
+                Store::audit_in(
+                    c,
+                    "system",
+                    "workflow.gate.review_proposal",
+                    &run.id,
+                    &json!({"step_key":row.step_key,"review_task_id":review_task_id,"valid":false,"reason":"review_task_cancelled"}).to_string(),
+                )?;
+                changed = true;
+                continue;
+            }
+            _ => continue, // still running
+        }
+        let result = task.result.clone().unwrap_or_default();
+        let proposal: String = result.chars().take(16_384).collect();
+        let parsed = parse_review_recommendation(&result);
+        let Some(step) = definitions.get(row.step_key.as_str()) else {
+            continue;
+        };
+        let Some(policy) = step.kind.effective_gate_policy() else {
+            continue;
+        };
+        match parsed {
+            Some((decision, note)) => {
+                let note = if note.is_empty() { None } else { Some(note) };
+                let action = match decision {
+                    "approve" => GateAction::Approve { route: None, note },
+                    "cancel" => GateAction::Stop { note },
+                    _ => {
+                        let target = policy
+                            .route_back_to
+                            .as_deref()
+                            .and_then(|t| t.first().cloned());
+                        match target {
+                            Some(target_step) => GateAction::SendBack {
+                                target_step,
+                                note,
+                                override_attempt_limit: false,
+                            },
+                            None => {
+                                // Nowhere to send back to: record the
+                                // proposal and leave the gate open.
+                                c.execute(
+                                    "UPDATE workflow_step_runs SET review_proposal=?2,review_task_id=NULL,updated_at=?3 WHERE id=?1",
+                                    params![row.id, proposal, now],
+                                )?;
+                                Store::audit_in(
+                                    c,
+                                    "system",
+                                    "workflow.gate.review_proposal",
+                                    &run.id,
+                                    &json!({"step_key":row.step_key,"review_task_id":review_task_id,"valid":false,"reason":"request_changes_without_route_back_to"}).to_string(),
+                                )?;
+                                changed = true;
+                                continue;
+                            }
+                        }
+                    }
+                };
+                // Record the proposal first, then apply: the approval
+                // record and audit show the recommendation that
+                // decided the gate.
+                c.execute(
+                    "UPDATE workflow_step_runs SET review_proposal=?2,updated_at=?3 WHERE id=?1",
+                    params![row.id, proposal, now],
+                )?;
+                Store::audit_in(
+                    c,
+                    "system",
+                    "workflow.gate.review_proposal",
+                    &run.id,
+                    &json!({"step_key":row.step_key,"review_task_id":review_task_id,"valid":true,"recommendation":decision}).to_string(),
+                )?;
+                let reviewer = task.agent_id.clone().unwrap_or_default();
+                let decision_id = row.decision_id.clone().unwrap_or_default();
+                match Store::decide_workflow_gate_in(
+                    c,
+                    &run.id,
+                    &row.step_key,
+                    &decision_id,
+                    action,
+                    GateActor::Reviewer(reviewer),
+                    now,
+                    root,
+                    |_, _| Ok(()),
+                ) {
+                    Ok(Some(_)) => {
+                        changed = true;
+                    }
+                    Ok(None) => {
+                        // The artifact changed while the reviewer
+                        // worked: the gate re-pinned to the new
+                        // version, so dispatch a fresh review of it.
+                        if let Some(fresh) =
+                            current_steps(c, &run.id)?.get(&row.step_key).cloned()
+                        {
+                            let pinned: Option<(String, String)> =
+                                match (&fresh.artifact_id, &fresh.artifact_version) {
+                                    (Some(id), Some(version)) => {
+                                        Some((id.clone(), version.clone()))
+                                    }
+                                    _ => None,
+                                };
+                            let rows_now = current_steps(c, &run.id)?;
+                            if let Err(error) = dispatch_gate_review_in(
+                                c,
+                                run,
+                                &fresh,
+                                &policy,
+                                &definitions,
+                                &rows_now,
+                                pinned.as_ref(),
+                                now,
+                            ) {
+                                Store::audit_in(
+                                    c,
+                                    "system",
+                                    "workflow.gate.review_rejected",
+                                    &run.id,
+                                    &json!({"step_key":row.step_key,"reason":"review_redispatch_failed","error":error.message}).to_string(),
+                                )?;
+                            }
+                        }
+                        changed = true;
+                    }
+                    Err(error) => {
+                        Store::audit_in(
+                            c,
+                            "system",
+                            "workflow.gate.review_rejected",
+                            &run.id,
+                            &json!({"step_key":row.step_key,"review_task_id":review_task_id,"error":error.message}).to_string(),
+                        )?;
+                        c.execute(
+                            "UPDATE workflow_step_runs SET review_task_id=NULL,updated_at=?2 WHERE id=?1",
+                            params![row.id, now],
+                        )?;
+                        changed = true;
+                    }
+                }
+            }
+            None => {
+                c.execute(
+                    "UPDATE workflow_step_runs SET review_proposal=?2,review_task_id=NULL,updated_at=?3 WHERE id=?1",
+                    params![row.id, proposal, now],
+                )?;
+                Store::audit_in(
+                    c,
+                    "system",
+                    "workflow.gate.review_proposal",
+                    &run.id,
+                    &json!({"step_key":row.step_key,"review_task_id":review_task_id,"valid":false,"reason":"no_valid_recommendation"}).to_string(),
+                )?;
+                changed = true;
+            }
+        }
+    }
+    Ok(changed)
 }
 
 /// Slice 3.7: enter a gate under its policy — the shared entry point
@@ -5969,6 +6417,27 @@ fn enter_gate_in(
             return Ok(GateEntry::Approved(summary));
         }
     }
+    // GatePolicy end-to-end (C1): a rule gate is evaluated at the
+    // gate — a relaxed streak approves without a human.
+    if policy.when == GateWhen::Rule {
+        if let Some(summary) = try_rule_gate_in(c, run, row, policy, pinned.as_ref(), now)? {
+            return Ok(GateEntry::Approved(summary));
+        }
+    }
+    // GatePolicy end-to-end (C2): a reviewer-evaluated gate
+    // dispatches its review before opening. A reviewer that cannot
+    // be resolved, or that produced the work, blocks the run
+    // instead of opening a gate nobody may decide.
+    if policy.evaluator.evaluator_role().is_some() {
+        if let Err(error) =
+            dispatch_gate_review_in(c, run, row, policy, &definitions, &rows, pinned.as_ref(), now)
+        {
+            return Ok(GateEntry::Blocked(format!(
+                "Gate {} cannot dispatch its reviewer: {}",
+                row.step_key, error.message
+            )));
+        }
+    }
     open_gate_in(c, run, row, policy, pinned.as_ref(), now)?;
     Ok(GateEntry::Opened)
 }
@@ -6008,6 +6477,385 @@ impl Store {
         self.decide_workflow_gate_checked(run_id, step_key, decision_id, action, actor, now_ms, |_, _| Ok(()))
     }
 
+    /// The gate decision itself, on a connection the caller
+    /// owns: the actor checks, the artifact re-pin, the approval
+    /// record and the settle. `decide_workflow_gate_checked` runs
+    /// it in its own transaction; the review hook in
+    /// `advance_run_in` runs it inside the advance transaction
+    /// instead, so a reviewer's recommendation is applied without
+    /// a nested transaction. Returns `None` when the artifact
+    /// changed and the gate re-pinned (the caller then reviews the
+    /// new version).
+    pub(crate) fn decide_workflow_gate_in(
+        c: &Connection,
+        run_id: &str,
+        step_key: &str,
+        decision_id: &str,
+        action: GateAction,
+        actor: GateActor,
+        now_ms: i64,
+        root: &Path,
+        check: impl FnOnce(&Connection, &WorkflowRunRow) -> Result<()>,
+    ) -> Result<Option<WorkflowRunRow>> {
+        // Slice 3.7: the actor is checked before any state — an
+        // Assistant attempt is forbidden outright, whatever the
+        // gate's state, so it can never satisfy a human gate on
+        // the operator's behalf.
+        if actor == GateActor::Assistant {
+            return Err(Error::new(
+                403,
+                "GATE_ASSISTANT_FORBIDDEN",
+                "The Assistant cannot decide gates; only the operator decides gates",
+            ));
+        }
+        let run = run_in(c, run_id)?;
+        check(c, &run)?;
+        let rows = current_steps(c, run_id)?;
+        if !matches!(action, GateAction::Stop { .. }) && cleanup_pending(c,run_id)? {
+            return Err(conflict("SCRIPT_CLEANUP_PENDING","Waiting for the owned script process tree to stop"));
+        }
+        let gate = rows.get(step_key).ok_or_else(|| not_found("Workflow step not found"))?;
+        if !matches!(run.status.as_str(), "running" | "gate" | "blocked")
+            || gate.status != "gate" || gate.decision_id.as_deref() != Some(decision_id) {
+            return Err(conflict("GATE_DECISION_CHANGED", "The gate decision changed; refresh the workflow run"));
+        }
+        let mut definitions = BTreeMap::new();
+        definition_steps(&run.definition.steps, &mut definitions);
+        let step = definitions[step_key];
+        // Slice 3.7: a gate is a Gate step, or a Task step carrying
+        // a gate_policy (the gate on that step's own output).
+        let policy = step
+            .kind
+            .effective_gate_policy()
+            .ok_or_else(|| bad("The step is not a gate"))?;
+        if actor == GateActor::Runtime
+            && !matches!(policy.evaluator, GateEvaluator::Builtin(BuiltinEvaluator::Runtime))
+        {
+            return Err(Error::new(
+                403,
+                "GATE_ACTOR_FORBIDDEN",
+                "The runtime may only decide gates whose policy names it as evaluator",
+            ));
+        }
+        // Trust-relaxation auto-send: a trust grant may only
+        // decide trust gates. Whether this grant covers the
+        // gate's declared kinds is checked by the caller's
+        // `check` closure, inside this same transaction.
+        if matches!(&actor, GateActor::TrustGrant(_)) && policy.when != GateWhen::Trust {
+            return Err(Error::new(
+                403,
+                "GATE_ACTOR_FORBIDDEN",
+                "A trust grant may only decide trust gates",
+            ));
+        }
+        // Multi-user: separation of duties by identity. A gate
+        // whose policy names a reviewer role must be decided by
+        // that role's reviewer, never by the operator — and a
+        // reviewer may not decide work their own role/agent
+        // produced. An operator-evaluator gate may be decided by
+        // the operator (or a trust grant, on a trust gate), never
+        // by a reviewer agent.
+        if let Some(role) = policy.evaluator.evaluator_role() {
+            match &actor {
+                GateActor::Operator(_) => {
+                    return Err(Error::new(
+                        403,
+                        "GATE_ACTOR_FORBIDDEN",
+                        format!(
+                            "Gate {step_key} is evaluated by the {role} role, not by the operator"
+                        ),
+                    ));
+                }
+                GateActor::Reviewer(name) => {
+                    let reviewer = name.trim().trim_start_matches("agent:").to_lowercase();
+                    // Where a binding exists for the evaluator
+                    // role, the reviewer must be the bound agent
+                    // (by id or by name).
+                    if let Some(bound) = c
+                        .query_row(
+                            "SELECT agent_id FROM run_role_bindings WHERE run_id=?1 AND role=?2 COLLATE NOCASE",
+                            params![run_id, role],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()?
+                    {
+                        let bound_name = Store::agent_in(c, &bound)
+                            .map(|a| a.name.to_lowercase())
+                            .unwrap_or_default();
+                        if reviewer != bound.to_lowercase() && reviewer != bound_name {
+                            return Err(Error::new(
+                                403,
+                                "GATE_ACTOR_FORBIDDEN",
+                                format!(
+                                    "Gate {step_key} is evaluated by the {role} role, bound to {bound}, not {name}"
+                                ),
+                            ));
+                        }
+                    }
+                    // The producing role cannot hold the evaluator
+                    // role by identity: the reviewer must not be
+                    // the agent that produced any upstream output
+                    // (or, for a task gate, the step's own task).
+                    let mut producing: std::collections::BTreeSet<String> =
+                        std::collections::BTreeSet::new();
+                    let mut producer_keys: Vec<String> =
+                        ancestor_keys(&definitions, step_key).into_iter().collect();
+                    producer_keys.push(step_key.to_owned());
+                    for key in producer_keys {
+                        if let Some(row) = rows.get(&key) {
+                            if let Some(task_id) = row.task_id {
+                                if let Ok(task) = Store::task_in(c, task_id) {
+                                    if let Some(agent) = &task.agent_id {
+                                        producing.insert(agent.to_lowercase());
+                                        if let Ok(agent_row) = Store::agent_in(c, agent) {
+                                            producing.insert(agent_row.name.to_lowercase());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if producing.contains(&reviewer) {
+                        return Err(Error::new(
+                            403,
+                            "GATE_ACTOR_FORBIDDEN",
+                            format!(
+                                "The agent that produced the work cannot evaluate gate {step_key}"
+                            ),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        } else if matches!(policy.evaluator, GateEvaluator::Builtin(BuiltinEvaluator::Operator)) {
+            if matches!(&actor, GateActor::Reviewer(_)) {
+                return Err(Error::new(
+                    403,
+                    "GATE_ACTOR_FORBIDDEN",
+                    format!("Gate {step_key} is evaluated by the operator, not by a reviewer agent"),
+                ));
+            }
+        }
+        let send_back_targets: &[String] =
+            policy.route_back_to.as_deref().unwrap_or_default();
+        let (action_name, action_note) = match &action {
+            GateAction::Approve { note, .. } => ("approve", note.as_deref()),
+            GateAction::SendBack { note, .. } => ("send_back", note.as_deref()),
+            GateAction::Stop { note } => ("stop", note.as_deref()),
+        };
+        let note = action_note.map(str::trim).filter(|note| !note.is_empty());
+        let approved_route = match &action {
+            GateAction::Approve { route, .. } => match &step.kind {
+                StepKind::Gate { routes, default_route, .. } => {
+                    if let Some(label) = route {
+                        if !routes.contains_key(label) {
+                            return Err(bad(format!("Unknown route \"{label}\" for gate {step_key}")));
+                        }
+                    } else if !routes.is_empty() && default_route.is_empty() {
+                        return Err(bad("Choose how to continue"));
+                    }
+                    route.as_deref()
+                }
+                // A task step's gate has no routes to choose.
+                StepKind::Task { .. } => {
+                    if route.is_some() {
+                        return Err(bad("A task gate has no routes to choose"));
+                    }
+                    None
+                }
+                _ => unreachable!("effective_gate_policy is Some only for gate and task steps"),
+            },
+            _ => None,
+        };
+        // Slice 3.7: the decision is only valid against the exact
+        // artifact version the gate pinned when it opened. If the
+        // artifact changed meanwhile, the decision is rejected and
+        // the gate re-pins to the new version with a fresh
+        // decision_id, so the operator reviews the new version. A
+        // stop (cancel) does not depend on the artifact, so it is
+        // exempt.
+        if !matches!(action, GateAction::Stop { .. }) {
+            let current = match &step.kind {
+                // A task gate decides on the task's own output,
+                // pinned to its saved output artifact (slice 3.9).
+                StepKind::Task { .. } => {
+                    let result = gate
+                        .task_id
+                        .map(|id| Store::task_in(c, id))
+                        .transpose()?
+                        .and_then(|task| task.result);
+                    match result {
+                        Some(result) => Some(resolve_step_output_artifact_in(
+                            c,
+                            run_id,
+                            step_key,
+                            format!("task:{}", gate.task_id.unwrap_or(0)),
+                            &result,
+                        )?),
+                        None => None,
+                    }
+                }
+                StepKind::Gate { artifact_input, .. } => {
+                    resolve_gate_artifact_in(c, &run, &rows, artifact_input.as_deref())?
+                }
+                _ => None,
+            };
+            let pinned = match (&gate.artifact_id, &gate.artifact_version) {
+                (Some(id), Some(version)) => Some((id.clone(), version.clone())),
+                _ => None,
+            };
+            if current != pinned {
+                pin_gate_artifact_in(c, gate.id, current.as_ref(), now_ms)?;
+                let fresh = new_uuid();
+                c.execute(
+                    "UPDATE workflow_step_runs SET decision_id=?2,updated_at=?3 WHERE id=?1",
+                    params![gate.id, fresh, now_ms],
+                )?;
+                Self::audit_in(
+                    c,
+                    "system",
+                    "workflow.gate.repinned",
+                    run_id,
+                    &json!({"step_key":step_key,
+                        "artifact_id":current.as_ref().map(|(id, _)| id),
+                        "artifact_version":current.as_ref().map(|(_, version)| version)}).to_string(),
+                )?;
+                // The re-pin must persist: returning an error
+                // here would roll the transaction back and lose
+                // it, so the outcome is None and the caller turns
+                // it into the 409 after the commit.
+                return Ok(None);
+            }
+        }
+        let (actor_name, audit_actor) = match &actor {
+            GateActor::Operator(identity) => (identity.clone(), identity.clone()),
+            GateActor::Runtime => ("runtime".to_string(), "runtime".to_string()),
+            GateActor::Reviewer(name) => (format!("agent:{name}"), format!("agent:{name}")),
+            GateActor::TrustGrant(id) => (format!("trust_grant:{id}"), format!("trust_grant:{id}")),
+            GateActor::Assistant => unreachable!("the Assistant is rejected above"),
+        };
+        let evaluator_json = json!(policy.evaluator);
+        c.execute("UPDATE workflow_step_runs SET note=?2,decision_id=NULL,updated_at=?3 WHERE id=?1",
+            params![gate.id,note,now_ms])?;
+        match &action {
+            GateAction::Approve { .. } => {
+                record_gate_approval_in(
+                    c, run_id, step_key,
+                    gate.artifact_id.as_deref(), gate.artifact_version.as_deref(),
+                    &actor_name, &evaluator_json, "approve", note, None, now_ms,
+                )?;
+                if let StepKind::Task { .. } = &step.kind {
+                    // The gated output is the task's own result:
+                    // approving it settles the task and the step
+                    // with that result, exactly as an ungated task
+                    // settles.
+                    if let Some(task) = gate
+                        .task_id
+                        .map(|id| Store::task_in(c, id))
+                        .transpose()?
+                    {
+                        let summary = task.result.clone().unwrap_or_default();
+                        Store::accept_task_in(c, &task, now_ms)?;
+                        for session in Store::task_current_sessions_in(c, task.id)? {
+                            Store::settle_session_in(c, &session, false, now_ms)?;
+                        }
+                        set_step_done(c, gate, &summary, now_ms)?;
+                        set_step_output(c, gate.id, Some(&json!(task.refs)), task.route.as_deref())?;
+                    } else {
+                        set_step_done(
+                            c,
+                            gate,
+                            &gate_decision_line(&actor_name, step_key, approved_route, note),
+                            now_ms,
+                        )?;
+                    }
+                } else {
+                    let summary = gate_decision_line(
+                        &actor_name,
+                        step_key,
+                        approved_route,
+                        note,
+                    );
+                    set_step_output(c, gate.id, None, approved_route)?;
+                    set_step_done(c, gate, &summary, now_ms)?;
+                }
+            }
+            GateAction::Stop { .. } => {
+                record_gate_approval_in(
+                    c, run_id, step_key,
+                    gate.artifact_id.as_deref(), gate.artifact_version.as_deref(),
+                    &actor_name, &evaluator_json, "cancel", note, None, now_ms,
+                )?;
+                Self::cancel_run_in(c, &run, rows.values().cloned().collect(), now_ms, note)?;
+            }
+            GateAction::SendBack { target_step, override_attempt_limit, .. } => {
+                if !send_back_targets.contains(target_step) {
+                    return Err(bad("Send-back target must be declared by this gate"));
+                }
+                record_gate_approval_in(
+                    c, run_id, step_key,
+                    gate.artifact_id.as_deref(), gate.artifact_version.as_deref(),
+                    &actor_name, &evaluator_json, "request_changes", note, Some(target_step), now_ms,
+                )?;
+                // Slice 3.3: a send-back is feedback-driven rework,
+                // so it bumps the TASK, not the attempt — see
+                // `rework_from_in`, which invalidates the target
+                // and everything downstream of it (plus loop bodies
+                // and split branches), cancels the old rows and
+                // inserts fresh generations. The max_attempts budget
+                // counts rework; exceeding it rejects the decision
+                // unless the operator explicitly overrides it.
+                let over = rework_from_in(
+                    c,
+                    &run,
+                    &definitions,
+                    target_step,
+                    note,
+                    now_ms,
+                    !override_attempt_limit,
+                )?;
+                if !over.is_empty() {
+                    return Err(conflict("ATTEMPT_LIMIT_REACHED", format!(
+                        "Sending back {target_step} would exceed this workflow's max_attempts ({}); approve, stop, or explicitly override the limit",
+                        run.definition.attempt_limit())));
+                }
+            }
+        }
+        if !matches!(action, GateAction::Stop { .. }) {
+            Self::clear_operator_work_hold_in(c, "workflow", run_id)?;
+            // Materialize handoffs only; native settlement belongs to the occupancy-fenced tick.
+            advance_run_in(c, &run, root, now_ms, false, &|_| true)?;
+        }
+        Self::audit_in(c, &audit_actor, "workflow.gate", run_id,
+            &json!({"step_key":step_key,"decision_id":decision_id,"action":action_name,"note":note,
+                "route":approved_route,"actor":actor_name,
+                "override_attempt_limit":matches!(action, GateAction::SendBack { override_attempt_limit: true, .. })}).to_string())?;
+        // Trust-relaxation auto-send: a grant decision is audited
+        // under the auto-send marker too, with the grant's
+        // revision pin — the same marker the gate-entry path
+        // writes, so a later review sees every auto-send in one
+        // place whichever path approved it.
+        if let GateActor::TrustGrant(grant_id) = &actor {
+            if action_name == "approve" {
+                Self::audit_in(c, "system", "workflow.gate.auto_send", run_id,
+                    &json!({"step_key":step_key,"grant_id":grant_id,"grant_revision":run.definition_revision,
+                        "action_kinds":trust_gate_action_kinds(&policy),
+                        "artifact_id":gate.artifact_id,"artifact_version":gate.artifact_version}).to_string())?;
+            }
+        }
+        // Slice 3.9: a resolved gate emits on the bus, so a wait
+        // or trigger on gate resolution can wake.
+        let _ = Self::emit_event_in(
+            c,
+            "workflow.gate_resolved",
+            None,
+            None,
+            &json!({"run_id":run_id,"step_key":step_key,"decision":action_name,"actor":actor_name}),
+            now_ms,
+        );
+        Ok(Some(run_in(c, run_id)?))
+    }
+
     pub(crate) fn decide_workflow_gate_checked(
         &self,
         run_id: &str,
@@ -6019,363 +6867,7 @@ impl Store {
         check: impl FnOnce(&Connection, &WorkflowRunRow) -> Result<()>,
     ) -> Result<WorkflowRunRow> {
         let row = self.tx(|c| {
-            // Slice 3.7: the actor is checked before any state — an
-            // Assistant attempt is forbidden outright, whatever the
-            // gate's state, so it can never satisfy a human gate on
-            // the operator's behalf.
-            if actor == GateActor::Assistant {
-                return Err(Error::new(
-                    403,
-                    "GATE_ASSISTANT_FORBIDDEN",
-                    "The Assistant cannot decide gates; only the operator decides gates",
-                ));
-            }
-            let run = run_in(c, run_id)?;
-            check(c, &run)?;
-            let rows = current_steps(c, run_id)?;
-            if !matches!(action, GateAction::Stop { .. }) && cleanup_pending(c,run_id)? {
-                return Err(conflict("SCRIPT_CLEANUP_PENDING","Waiting for the owned script process tree to stop"));
-            }
-            let gate = rows.get(step_key).ok_or_else(|| not_found("Workflow step not found"))?;
-            if !matches!(run.status.as_str(), "running" | "gate" | "blocked")
-                || gate.status != "gate" || gate.decision_id.as_deref() != Some(decision_id) {
-                return Err(conflict("GATE_DECISION_CHANGED", "The gate decision changed; refresh the workflow run"));
-            }
-            let mut definitions = BTreeMap::new();
-            definition_steps(&run.definition.steps, &mut definitions);
-            let step = definitions[step_key];
-            // Slice 3.7: a gate is a Gate step, or a Task step carrying
-            // a gate_policy (the gate on that step's own output).
-            let policy = step
-                .kind
-                .effective_gate_policy()
-                .ok_or_else(|| bad("The step is not a gate"))?;
-            if actor == GateActor::Runtime
-                && !matches!(policy.evaluator, GateEvaluator::Builtin(BuiltinEvaluator::Runtime))
-            {
-                return Err(Error::new(
-                    403,
-                    "GATE_ACTOR_FORBIDDEN",
-                    "The runtime may only decide gates whose policy names it as evaluator",
-                ));
-            }
-            // Trust-relaxation auto-send: a trust grant may only
-            // decide trust gates. Whether this grant covers the
-            // gate's declared kinds is checked by the caller's
-            // `check` closure, inside this same transaction.
-            if matches!(&actor, GateActor::TrustGrant(_)) && policy.when != GateWhen::Trust {
-                return Err(Error::new(
-                    403,
-                    "GATE_ACTOR_FORBIDDEN",
-                    "A trust grant may only decide trust gates",
-                ));
-            }
-            // Multi-user: separation of duties by identity. A gate
-            // whose policy names a reviewer role must be decided by
-            // that role's reviewer, never by the operator — and a
-            // reviewer may not decide work their own role/agent
-            // produced. An operator-evaluator gate may be decided by
-            // the operator (or a trust grant, on a trust gate), never
-            // by a reviewer agent.
-            if let Some(role) = policy.evaluator.evaluator_role() {
-                match &actor {
-                    GateActor::Operator(_) => {
-                        return Err(Error::new(
-                            403,
-                            "GATE_ACTOR_FORBIDDEN",
-                            format!(
-                                "Gate {step_key} is evaluated by the {role} role, not by the operator"
-                            ),
-                        ));
-                    }
-                    GateActor::Reviewer(name) => {
-                        let reviewer = name.trim().trim_start_matches("agent:").to_lowercase();
-                        // Where a binding exists for the evaluator
-                        // role, the reviewer must be the bound agent
-                        // (by id or by name).
-                        if let Some(bound) = c
-                            .query_row(
-                                "SELECT agent_id FROM run_role_bindings WHERE run_id=?1 AND role=?2 COLLATE NOCASE",
-                                params![run_id, role],
-                                |r| r.get::<_, String>(0),
-                            )
-                            .optional()?
-                        {
-                            let bound_name = Store::agent_in(c, &bound)
-                                .map(|a| a.name.to_lowercase())
-                                .unwrap_or_default();
-                            if reviewer != bound.to_lowercase() && reviewer != bound_name {
-                                return Err(Error::new(
-                                    403,
-                                    "GATE_ACTOR_FORBIDDEN",
-                                    format!(
-                                        "Gate {step_key} is evaluated by the {role} role, bound to {bound}, not {name}"
-                                    ),
-                                ));
-                            }
-                        }
-                        // The producing role cannot hold the evaluator
-                        // role by identity: the reviewer must not be
-                        // the agent that produced any upstream output
-                        // (or, for a task gate, the step's own task).
-                        let mut producing: std::collections::BTreeSet<String> =
-                            std::collections::BTreeSet::new();
-                        let mut producer_keys: Vec<String> =
-                            ancestor_keys(&definitions, step_key).into_iter().collect();
-                        producer_keys.push(step_key.to_owned());
-                        for key in producer_keys {
-                            if let Some(row) = rows.get(&key) {
-                                if let Some(task_id) = row.task_id {
-                                    if let Ok(task) = Store::task_in(c, task_id) {
-                                        if let Some(agent) = &task.agent_id {
-                                            producing.insert(agent.to_lowercase());
-                                            if let Ok(agent_row) = Store::agent_in(c, agent) {
-                                                producing.insert(agent_row.name.to_lowercase());
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if producing.contains(&reviewer) {
-                            return Err(Error::new(
-                                403,
-                                "GATE_ACTOR_FORBIDDEN",
-                                format!(
-                                    "The agent that produced the work cannot evaluate gate {step_key}"
-                                ),
-                            ));
-                        }
-                    }
-                    _ => {}
-                }
-            } else if matches!(policy.evaluator, GateEvaluator::Builtin(BuiltinEvaluator::Operator)) {
-                if matches!(&actor, GateActor::Reviewer(_)) {
-                    return Err(Error::new(
-                        403,
-                        "GATE_ACTOR_FORBIDDEN",
-                        format!("Gate {step_key} is evaluated by the operator, not by a reviewer agent"),
-                    ));
-                }
-            }
-            let send_back_targets: &[String] =
-                policy.route_back_to.as_deref().unwrap_or_default();
-            let (action_name, action_note) = match &action {
-                GateAction::Approve { note, .. } => ("approve", note.as_deref()),
-                GateAction::SendBack { note, .. } => ("send_back", note.as_deref()),
-                GateAction::Stop { note } => ("stop", note.as_deref()),
-            };
-            let note = action_note.map(str::trim).filter(|note| !note.is_empty());
-            let approved_route = match &action {
-                GateAction::Approve { route, .. } => match &step.kind {
-                    StepKind::Gate { routes, default_route, .. } => {
-                        if let Some(label) = route {
-                            if !routes.contains_key(label) {
-                                return Err(bad(format!("Unknown route \"{label}\" for gate {step_key}")));
-                            }
-                        } else if !routes.is_empty() && default_route.is_empty() {
-                            return Err(bad("Choose how to continue"));
-                        }
-                        route.as_deref()
-                    }
-                    // A task step's gate has no routes to choose.
-                    StepKind::Task { .. } => {
-                        if route.is_some() {
-                            return Err(bad("A task gate has no routes to choose"));
-                        }
-                        None
-                    }
-                    _ => unreachable!("effective_gate_policy is Some only for gate and task steps"),
-                },
-                _ => None,
-            };
-            // Slice 3.7: the decision is only valid against the exact
-            // artifact version the gate pinned when it opened. If the
-            // artifact changed meanwhile, the decision is rejected and
-            // the gate re-pins to the new version with a fresh
-            // decision_id, so the operator reviews the new version. A
-            // stop (cancel) does not depend on the artifact, so it is
-            // exempt.
-            if !matches!(action, GateAction::Stop { .. }) {
-                let current = match &step.kind {
-                    // A task gate decides on the task's own output,
-                    // pinned to its saved output artifact (slice 3.9).
-                    StepKind::Task { .. } => {
-                        let result = gate
-                            .task_id
-                            .map(|id| Store::task_in(c, id))
-                            .transpose()?
-                            .and_then(|task| task.result);
-                        match result {
-                            Some(result) => Some(resolve_step_output_artifact_in(
-                                c,
-                                run_id,
-                                step_key,
-                                format!("task:{}", gate.task_id.unwrap_or(0)),
-                                &result,
-                            )?),
-                            None => None,
-                        }
-                    }
-                    StepKind::Gate { artifact_input, .. } => {
-                        resolve_gate_artifact_in(c, &run, &rows, artifact_input.as_deref())?
-                    }
-                    _ => None,
-                };
-                let pinned = match (&gate.artifact_id, &gate.artifact_version) {
-                    (Some(id), Some(version)) => Some((id.clone(), version.clone())),
-                    _ => None,
-                };
-                if current != pinned {
-                    pin_gate_artifact_in(c, gate.id, current.as_ref(), now_ms)?;
-                    let fresh = new_uuid();
-                    c.execute(
-                        "UPDATE workflow_step_runs SET decision_id=?2,updated_at=?3 WHERE id=?1",
-                        params![gate.id, fresh, now_ms],
-                    )?;
-                    Self::audit_in(
-                        c,
-                        "system",
-                        "workflow.gate.repinned",
-                        run_id,
-                        &json!({"step_key":step_key,
-                            "artifact_id":current.as_ref().map(|(id, _)| id),
-                            "artifact_version":current.as_ref().map(|(_, version)| version)}).to_string(),
-                    )?;
-                    // The re-pin must persist: returning an error
-                    // here would roll the transaction back and lose
-                    // it, so the outcome is None and the caller turns
-                    // it into the 409 after the commit.
-                    return Ok(None);
-                }
-            }
-            let (actor_name, audit_actor) = match &actor {
-                GateActor::Operator(identity) => (identity.clone(), identity.clone()),
-                GateActor::Runtime => ("runtime".to_string(), "runtime".to_string()),
-                GateActor::Reviewer(name) => (format!("agent:{name}"), format!("agent:{name}")),
-                GateActor::TrustGrant(id) => (format!("trust_grant:{id}"), format!("trust_grant:{id}")),
-                GateActor::Assistant => unreachable!("the Assistant is rejected above"),
-            };
-            let evaluator_json = json!(policy.evaluator);
-            c.execute("UPDATE workflow_step_runs SET note=?2,decision_id=NULL,updated_at=?3 WHERE id=?1",
-                params![gate.id,note,now_ms])?;
-            match &action {
-                GateAction::Approve { .. } => {
-                    record_gate_approval_in(
-                        c, run_id, step_key,
-                        gate.artifact_id.as_deref(), gate.artifact_version.as_deref(),
-                        &actor_name, &evaluator_json, "approve", note, None, now_ms,
-                    )?;
-                    if let StepKind::Task { .. } = &step.kind {
-                        // The gated output is the task's own result:
-                        // approving it settles the task and the step
-                        // with that result, exactly as an ungated task
-                        // settles.
-                        if let Some(task) = gate
-                            .task_id
-                            .map(|id| Store::task_in(c, id))
-                            .transpose()?
-                        {
-                            let summary = task.result.clone().unwrap_or_default();
-                            Store::accept_task_in(c, &task, now_ms)?;
-                            for session in Store::task_current_sessions_in(c, task.id)? {
-                                Store::settle_session_in(c, &session, false, now_ms)?;
-                            }
-                            set_step_done(c, gate, &summary, now_ms)?;
-                            set_step_output(c, gate.id, Some(&json!(task.refs)), task.route.as_deref())?;
-                        } else {
-                            set_step_done(
-                                c,
-                                gate,
-                                &gate_decision_line(&actor_name, step_key, approved_route, note),
-                                now_ms,
-                            )?;
-                        }
-                    } else {
-                        let summary = gate_decision_line(
-                            &actor_name,
-                            step_key,
-                            approved_route,
-                            note,
-                        );
-                        set_step_output(c, gate.id, None, approved_route)?;
-                        set_step_done(c, gate, &summary, now_ms)?;
-                    }
-                }
-                GateAction::Stop { .. } => {
-                    record_gate_approval_in(
-                        c, run_id, step_key,
-                        gate.artifact_id.as_deref(), gate.artifact_version.as_deref(),
-                        &actor_name, &evaluator_json, "cancel", note, None, now_ms,
-                    )?;
-                    Self::cancel_run_in(c, &run, rows.values().cloned().collect(), now_ms, note)?;
-                }
-                GateAction::SendBack { target_step, override_attempt_limit, .. } => {
-                    if !send_back_targets.contains(target_step) {
-                        return Err(bad("Send-back target must be declared by this gate"));
-                    }
-                    record_gate_approval_in(
-                        c, run_id, step_key,
-                        gate.artifact_id.as_deref(), gate.artifact_version.as_deref(),
-                        &actor_name, &evaluator_json, "request_changes", note, Some(target_step), now_ms,
-                    )?;
-                    // Slice 3.3: a send-back is feedback-driven rework,
-                    // so it bumps the TASK, not the attempt — see
-                    // `rework_from_in`, which invalidates the target
-                    // and everything downstream of it (plus loop bodies
-                    // and split branches), cancels the old rows and
-                    // inserts fresh generations. The max_attempts budget
-                    // counts rework; exceeding it rejects the decision
-                    // unless the operator explicitly overrides it.
-                    let over = rework_from_in(
-                        c,
-                        &run,
-                        &definitions,
-                        target_step,
-                        note,
-                        now_ms,
-                        !override_attempt_limit,
-                    )?;
-                    if !over.is_empty() {
-                        return Err(conflict("ATTEMPT_LIMIT_REACHED", format!(
-                            "Sending back {target_step} would exceed this workflow's max_attempts ({}); approve, stop, or explicitly override the limit",
-                            run.definition.attempt_limit())));
-                    }
-                }
-            }
-            if !matches!(action, GateAction::Stop { .. }) {
-                Self::clear_operator_work_hold_in(c, "workflow", run_id)?;
-                // Materialize handoffs only; native settlement belongs to the occupancy-fenced tick.
-                advance_run_in(c, &run, &self.root, now_ms, false, &|_| true)?;
-            }
-            Self::audit_in(c, &audit_actor, "workflow.gate", run_id,
-                &json!({"step_key":step_key,"decision_id":decision_id,"action":action_name,"note":note,
-                    "route":approved_route,"actor":actor_name,
-                    "override_attempt_limit":matches!(action, GateAction::SendBack { override_attempt_limit: true, .. })}).to_string())?;
-            // Trust-relaxation auto-send: a grant decision is audited
-            // under the auto-send marker too, with the grant's
-            // revision pin — the same marker the gate-entry path
-            // writes, so a later review sees every auto-send in one
-            // place whichever path approved it.
-            if let GateActor::TrustGrant(grant_id) = &actor {
-                if action_name == "approve" {
-                    Self::audit_in(c, "system", "workflow.gate.auto_send", run_id,
-                        &json!({"step_key":step_key,"grant_id":grant_id,"grant_revision":run.definition_revision,
-                            "action_kinds":trust_gate_action_kinds(&policy),
-                            "artifact_id":gate.artifact_id,"artifact_version":gate.artifact_version}).to_string())?;
-                }
-            }
-            // Slice 3.9: a resolved gate emits on the bus, so a wait
-            // or trigger on gate resolution can wake.
-            let _ = Self::emit_event_in(
-                c,
-                "workflow.gate_resolved",
-                None,
-                None,
-                &json!({"run_id":run_id,"step_key":step_key,"decision":action_name,"actor":actor_name}),
-                now_ms,
-            );
-            Ok(Some(run_in(c, run_id)?))
+            Self::decide_workflow_gate_in(c, run_id, step_key, decision_id, action, actor, now_ms, &self.root, check)
         })?;
         self.notify();
         // None is the artifact-changed outcome: the re-pin committed
@@ -11622,7 +12114,7 @@ mod tests {
             ),
             (
                 "rev",
-                json!({"evaluator":{"role":"reviewer"},"route_back_to":["spec"]}),
+                json!({"evaluator":{"role":"analyst"},"route_back_to":["spec"]}),
             ),
         ] {
             let def = create_def(
@@ -11715,13 +12207,21 @@ mod tests {
             v2def(json!([
                 task("spec", &[]),
                 {"key":"g","kind":"gate","prompt":"Review","depends_on":["spec"],
-                 "gate_policy":{"evaluator":{"role":"reviewer"},"route_back_to":["spec"]}},
+                 "gate_policy":{"evaluator":{"role":"analyst"},"route_back_to":["spec"]}},
                 task("ship", &["g"])
             ])),
         );
         let run = start_def(&s, dir.path(), &def, json!({}), "req-1");
         settle(&s, &run.id, "spec", "Ready");
+        // The gate opened and dispatched its review to the analyst.
         assert_eq!(step(&s, &run.id, "g")["status"], "gate");
+        assert_eq!(
+            s.task(step(&s, &run.id, "g")["review_task_id"].as_i64().unwrap())
+                .unwrap()
+                .agent_id
+                .as_deref(),
+            Some("analyst")
+        );
         let decision = step(&s, &run.id, "g")["decision_id"]
             .as_str()
             .unwrap()
@@ -11750,10 +12250,13 @@ mod tests {
         // The gate is untouched by the rejected attempts.
         assert_eq!(step(&s, &run.id, "g")["status"], "gate");
         // A reviewer who did not produce the work may decide it, and
-        // the approval records their identity.
-        s.decide_workflow_gate_as(&run.id, "g", &decision, approve, GateActor::Reviewer("reviewer".into()), 40)
+        // the approval records their identity. (The role must resolve
+        // to a real agent now: a reviewer gate dispatches its review
+        // to that agent at gate entry, and a role no agent satisfies
+        // blocks the run instead of opening a gate nobody may decide.)
+        s.decide_workflow_gate_as(&run.id, "g", &decision, approve, GateActor::Reviewer("analyst".into()), 40)
             .unwrap();
-        assert_eq!(s.gate_approvals(&run.id).unwrap()[0].actor, "agent:reviewer");
+        assert_eq!(s.gate_approvals(&run.id).unwrap()[0].actor, "agent:analyst");
 
         // An operator-evaluator gate rejects a reviewer agent, and
         // records the named operator who decides it.
@@ -11779,6 +12282,191 @@ mod tests {
         s.decide_workflow_gate_as(&run.id, "g2", &decision, GateAction::Approve { route: None, note: None }, GateActor::Operator("ada".into()), 40)
             .unwrap();
         assert_eq!(s.gate_approvals(&run.id).unwrap()[0].actor, "ada");
+    }
+
+    fn rule_def() -> Value {
+        v2def(json!([
+            task("spec", &[]),
+            {"key":"g","kind":"gate","prompt":"Review","depends_on":["spec"],
+             "gate_policy":{"evaluator":"operator","when":"rule","route_back_to":["spec"],
+                "rule":{"kind":"relax_after_approvals","n":2}}},
+            task("ship", &["g"])
+        ]))
+    }
+
+    fn approve_gate(s: &Store, run: &str, key: &str) {
+        let decision = step(s, run, key)["decision_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        s.decide_workflow_gate(run, key, &decision, GateAction::Approve { route: None, note: None }, 40)
+            .unwrap();
+    }
+
+    #[test]
+    fn rule_gate_relaxes_after_n_consecutive_approvals() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let def = create_def(&s, rule_def());
+        // First run: no streak yet, the gate opens for a human.
+        let run1 = start_def(&s, dir.path(), &def, json!({}), "req-1");
+        settle(&s, &run1.id, "spec", "Ready");
+        assert_eq!(step(&s, &run1.id, "g")["status"], "gate");
+        approve_gate(&s, &run1.id, "g");
+        // Second run: one approval in the streak, still opens.
+        let run2 = start_def(&s, dir.path(), &def, json!({}), "req-2");
+        settle(&s, &run2.id, "spec", "Ready");
+        assert_eq!(step(&s, &run2.id, "g")["status"], "gate");
+        approve_gate(&s, &run2.id, "g");
+        // Third run: two consecutive approvals relax the gate.
+        let run3 = start_def(&s, dir.path(), &def, json!({}), "req-3");
+        settle(&s, &run3.id, "spec", "Ready");
+        assert_eq!(step(&s, &run3.id, "g")["status"], "done");
+        let approvals = s.gate_approvals(&run3.id).unwrap();
+        assert_eq!(approvals.len(), 1);
+        assert_eq!(approvals[0].actor, "rule:relax_after_approvals");
+        assert_eq!(approvals[0].decision, "approve");
+    }
+
+    #[test]
+    fn rule_gate_streak_breaks_on_request_changes() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let def = create_def(&s, rule_def());
+        let run1 = start_def(&s, dir.path(), &def, json!({}), "req-1");
+        settle(&s, &run1.id, "spec", "Ready");
+        approve_gate(&s, &run1.id, "g");
+        // Run 2 sends the work back instead of approving.
+        let run2 = start_def(&s, dir.path(), &def, json!({}), "req-2");
+        settle(&s, &run2.id, "spec", "Ready");
+        assert_eq!(step(&s, &run2.id, "g")["status"], "gate");
+        let decision = step(&s, &run2.id, "g")["decision_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        s.decide_workflow_gate(
+            &run2.id,
+            "g",
+            &decision,
+            GateAction::SendBack { target_step: "spec".into(), note: None, override_attempt_limit: false },
+            40,
+        )
+        .unwrap();
+        // Run 3: the streak broke at the request-changes, so the gate
+        // opens for a human again.
+        let run3 = start_def(&s, dir.path(), &def, json!({}), "req-3");
+        settle(&s, &run3.id, "spec", "Ready");
+        assert_eq!(step(&s, &run3.id, "g")["status"], "gate");
+    }
+
+    fn reviewer_def(role: &str) -> Value {
+        v2def(json!([
+            task("spec", &[]),
+            {"key":"g","kind":"gate","prompt":"Review","depends_on":["spec"],
+             "gate_policy":{"evaluator":{"role":role},"route_back_to":["spec"]}},
+            task("ship", &["g"])
+        ]))
+    }
+
+    #[test]
+    fn reviewer_gate_dispatches_a_review_task_and_applies_its_recommendation() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let def = create_def(&s, reviewer_def("analyst"));
+        let run = start_def(&s, dir.path(), &def, json!({}), "req-1");
+        settle(&s, &run.id, "spec", "Ready");
+        // The gate opened and dispatched its review to the analyst.
+        assert_eq!(step(&s, &run.id, "g")["status"], "gate");
+        let review_task_id = step(&s, &run.id, "g")["review_task_id"]
+            .as_i64()
+            .unwrap();
+        let review = s.task(review_task_id).unwrap();
+        assert_eq!(review.agent_id.as_deref(), Some("analyst"));
+        assert!(review.auto);
+        // The operator still cannot decide a reviewer gate.
+        let decision = step(&s, &run.id, "g")["decision_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let err = s
+            .decide_workflow_gate_as(&run.id, "g", &decision, GateAction::Approve { route: None, note: None }, GateActor::Operator("ada".into()), 40)
+            .unwrap_err();
+        assert_eq!((err.status, err.code.as_str()), (403, "GATE_ACTOR_FORBIDDEN"));
+        // The analyst recommends approval; the advance applies it.
+        let (owner, native_run) = native(&s, review_task_id);
+        s.complete_task(review_task_id, Some(&owner.id), "RECOMMENDATION: approve\nThe spec covers everything.")
+            .unwrap();
+        s.advance_workflow_runs(20).unwrap();
+        s.finish_run(native_run, Some(0), "ok", |_, _| String::new())
+            .unwrap();
+        s.advance_workflow_runs(30).unwrap();
+        assert_eq!(step(&s, &run.id, "g")["status"], "done");
+        assert_eq!(
+            step(&s, &run.id, "g")["review_proposal"].as_str().unwrap(),
+            "RECOMMENDATION: approve\nThe spec covers everything."
+        );
+        assert_eq!(s.gate_approvals(&run.id).unwrap()[0].actor, "agent:analyst");
+        // The run continues past the gate.
+        settle(&s, &run.id, "ship", "Shipped");
+        assert_eq!(step(&s, &run.id, "ship")["status"], "done");
+    }
+
+    #[test]
+    fn reviewer_gate_with_garbled_recommendation_stays_open() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let def = create_def(&s, reviewer_def("analyst"));
+        let run = start_def(&s, dir.path(), &def, json!({}), "req-1");
+        settle(&s, &run.id, "spec", "Ready");
+        let review_task_id = step(&s, &run.id, "g")["review_task_id"]
+            .as_i64()
+            .unwrap();
+        let (owner, native_run) = native(&s, review_task_id);
+        s.complete_task(review_task_id, Some(&owner.id), "Looks fine to me, ship it.")
+            .unwrap();
+        s.advance_workflow_runs(20).unwrap();
+        s.finish_run(native_run, Some(0), "ok", |_, _| String::new())
+            .unwrap();
+        s.advance_workflow_runs(30).unwrap();
+        // No valid recommendation: the proposal is recorded, the gate
+        // stays open, and no review is pending anymore.
+        assert_eq!(step(&s, &run.id, "g")["status"], "gate");
+        assert_eq!(
+            step(&s, &run.id, "g")["review_proposal"].as_str().unwrap(),
+            "Looks fine to me, ship it."
+        );
+        assert!(step(&s, &run.id, "g")["review_task_id"].is_null());
+        assert!(s.gate_approvals(&run.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn reviewer_gate_blocks_when_the_reviewer_produced_the_work() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        // The writer produced the spec, so a gate evaluated by the
+        // writer role cannot dispatch a review: it blocks instead.
+        let def = create_def(&s, reviewer_def("writer"));
+        let run = start_def(&s, dir.path(), &def, json!({}), "req-1");
+        settle(&s, &run.id, "spec", "Ready");
+        assert_eq!(step(&s, &run.id, "g")["status"], "blocked");
+        assert!(s.workflow_run(&run.id).unwrap()["error"]
+            .as_str()
+            .unwrap()
+            .contains("cannot dispatch its reviewer"));
+        // And a role no agent satisfies blocks the same way.
+        let def = create_def(&s, reviewer_def("ghost"));
+        let run = start_def(&s, dir.path(), &def, json!({}), "req-2");
+        settle(&s, &run.id, "spec", "Ready");
+        assert_eq!(step(&s, &run.id, "g")["status"], "blocked");
+        assert!(s.workflow_run(&run.id).unwrap()["error"]
+            .as_str()
+            .unwrap()
+            .contains("cannot dispatch its reviewer"));
     }
 
     #[test]

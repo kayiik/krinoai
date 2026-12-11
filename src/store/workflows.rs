@@ -364,8 +364,8 @@ impl GateEvaluator {
 /// field then still supplies them. `condition` is the deterministic
 /// expression a `conditional` gate (or a `runtime` evaluator) is
 /// evaluated against. `rule` is the operator-set relaxation rule a
-/// `rule` gate records on the run; it is not evaluated until a
-/// follow-up slice. A `trust` gate's rule is the auto-send declaration
+/// `rule` gate records on the run and evaluates at the gate
+/// (`try_rule_gate_in`). A `trust` gate's rule is the auto-send declaration
 /// (`{"kind":"auto_send","action_kinds":[...]}`), evaluated at gate
 /// entry against the live trust grant (see `try_trust_auto_send_in`
 /// in workflow_runs.rs).
@@ -1290,7 +1290,7 @@ fn check_gate_policy(policy: &GatePolicy, producing_role: Option<&str>) -> Resul
                     if rule.get("kind").and_then(Value::as_str).is_some_and(|k| !k.trim().is_empty()) => {}
                 _ => {
                     return Err(bad(format!(
-                        "gate_policy.when is \"{name}\" but no gate_policy.rule object with a nonempty kind is given; the rule is recorded on the run and evaluated in a follow-up"
+                        "gate_policy.when is \"{name}\" but no gate_policy.rule object with a nonempty kind is given; the rule is recorded on the run and evaluated at the gate"
                     )));
                 }
             }
@@ -1298,6 +1298,28 @@ fn check_gate_policy(policy: &GatePolicy, producing_role: Option<&str>) -> Resul
                 return Err(bad(
                     "gate_policy.condition does not apply to a rule/trust gate; the rule carries the relaxation",
                 ));
+            }
+            // GatePolicy end-to-end (C1): a rule gate's rule is the
+            // relaxation it is evaluated by at the gate — the only
+            // kind is `relax_after_approvals {n}` with an integer
+            // `n >= 1`. Any other rule kind is a definition error:
+            // it must never fall through to an open human gate
+            // pretending to be a rule gate.
+            if policy.when == GateWhen::Rule {
+                let rule = policy.rule.as_ref().expect("a rule gate has a rule object");
+                if rule.get("kind").and_then(Value::as_str) != Some("relax_after_approvals") {
+                    return Err(bad(
+                        "gate_policy.when is \"rule\" but gate_policy.rule.kind is not \"relax_after_approvals\"; a rule gate relaxes only after N approvals",
+                    ));
+                }
+                match rule.get("n").and_then(Value::as_i64) {
+                    Some(n) if n >= 1 => {}
+                    _ => {
+                        return Err(bad(
+                            "gate_policy.when is \"rule\" but gate_policy.rule.n is not an integer >= 1",
+                        ));
+                    }
+                }
             }
             // Trust-relaxation auto-send slice: a trust gate's rule is
             // the auto-send declaration — the action kinds the gate
@@ -3656,14 +3678,28 @@ mod tests {
                  "gate_policy":{"evaluator":"operator","when":when,"route_back_to":["spec"]}}]));
             assert_bad(&s, def);
         }
-        // A rule gate keeps the relax_after_approvals rule (still
-        // recorded, still unevaluated); a trust gate needs the
-        // auto-send declaration instead.
+        // A rule gate keeps the relax_after_approvals rule (now
+        // evaluated at the gate); a trust gate needs the auto-send
+        // declaration instead.
         let def = v2(json!([task("spec", &[]),
             {"key":"g","kind":"gate","prompt":"Review","depends_on":["spec"],
              "gate_policy":{"evaluator":"operator","when":"rule","route_back_to":["spec"],
                 "rule":{"kind":"relax_after_approvals","n":3}}}]));
         validate_workflow_def(&s.db(), &def).unwrap();
+        // A rule gate accepts only relax_after_approvals with an
+        // integer n >= 1.
+        for rule in [
+            json!({"kind":"other","n":3}),
+            json!({"kind":"relax_after_approvals","n":0}),
+            json!({"kind":"relax_after_approvals"}),
+            json!({"kind":"relax_after_approvals","n":"3"}),
+        ] {
+            let def = v2(json!([task("spec", &[]),
+                {"key":"g","kind":"gate","prompt":"Review","depends_on":["spec"],
+                 "gate_policy":{"evaluator":"operator","when":"rule","route_back_to":["spec"],
+                    "rule":rule}}]));
+            assert_bad(&s, def);
+        }
         let def = v2(json!([task("spec", &[]),
             {"key":"g","kind":"gate","prompt":"Review","depends_on":["spec"],
              "gate_policy":{"evaluator":"operator","when":"trust","route_back_to":["spec"],
