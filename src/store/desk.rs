@@ -46,7 +46,34 @@ impl Store {
         v["latest_verdict"] = json!(self
             .latest_mission_verdict(t.id)?
             .map(|row| row.to_json()));
+        // A person task bound to a workflow step carries that step's
+        // output_schema so the UI can show the expected result shape
+        // next to the save form; null everywhere else.
+        v["output_schema"] = json!(self.human_output_schema(t)?);
         Ok(v)
+    }
+
+    fn human_output_schema(&self, t: &TaskRow) -> Result<Option<Value>> {
+        if t.owner_kind != "person" {
+            return Ok(None);
+        }
+        let Some(step_run_id) = t.workflow_step_run_id else {
+            return Ok(None);
+        };
+        let c = self.db();
+        let Some((run_id, step_key)) = c
+            .query_row(
+                "SELECT run_id,step_key FROM workflow_step_runs WHERE id=?1",
+                [step_run_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let run = super::workflow_runs::run_in(&c, &run_id)?;
+        Ok(super::workflows::find_step(&run.definition.steps, &step_key)
+            .and_then(|step| step.output_schema.clone()))
     }
 
     fn stalled_detail(&self, s: &SessionRow) -> Result<String> {
@@ -170,6 +197,17 @@ impl Store {
             }
         }
         for t in &tasks {
+            // An open person task is waiting on a human, not an agent:
+            // surface it in the inbox with everything the save form
+            // needs, so completing it never requires the API.
+            if t.owner_kind == "person" && !t.reviewed
+                && !matches!(t.status.as_str(), "done" | "cancelled") {
+                needs_you.push(json!({"kind":"human_task", "task_id":t.id, "code":t.code(),
+                    "title":t.title, "brief":t.brief, "done_when":t.done_when,
+                    "assigned_to":t.assigned_to, "due_at":t.due_at.map(rfc3339),
+                    "output_schema":self.human_output_schema(t)?,
+                    "workspace_id":t.workspace_id}));
+            }
             if t.parent_id.is_none() && t.status == "blocked" && !t.reviewed {
                 needs_you.push(json!({"kind":"blocked_mission", "task_id":t.id, "code":t.code(), "title":t.title,
                     "session_id":t.owner_session, "reason":t.note.as_ref().or(t.result.as_ref()),
@@ -290,6 +328,7 @@ impl Store {
             "questions" => 0,
             "settled" => 1,
             "approval" => 2,
+            "human_task" => 1,
             "workflow_gate" | "watch_budget" | "message_budget" => 3,
             "attention" => 4,
             "stalled" | "blocked_mission" => 5,
@@ -374,6 +413,7 @@ impl Store {
             "attention" => format!("Reply to {}: {}", person(), text("message")),
             "stalled" => format!("Resolve the problem: {}", text("detail")),
             "blocked_mission" => format!("Unblock the mission: {}", text("reason")),
+            "human_task" => format!("Do this task yourself, then save the result: {}", text("title")),
             "review" => format!("Accept or send back: {}", text("title")),
             "workflow_gate" => format!(
                 "Decide at gate {} in {}",
@@ -412,6 +452,7 @@ impl Store {
             "attention" => format!("Attention · {}", person()),
             "stalled" => format!("Problem · {}", if text("session_name").is_empty() { text("detail") } else { text("session_name") }),
             "blocked_mission" => format!("Blocked mission · {}", text("title")),
+            "human_task" => format!("Your task · {}", text("title")),
             "review" => format!("Review · {}", text("title")),
             "workflow_gate" => format!("Gate · {} · {}", text("workflow"),text("step")),
             "watch_budget" => format!("Watch budget · {} check-ins", text("assistant")),

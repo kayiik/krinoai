@@ -3,11 +3,11 @@ import { toMs } from './core.js';
 import { composeText, enhanceMessageInput, inboxDraftKey, sendWithUndo } from './composer.js';
 import { loadDetail, sv } from './session.js';
 import { loadProject } from './views.js';
-import { activityText, automationAction, automationBusy, formValue, mailItem, openTask, routineControls, sortedMail, taskRef, workflows } from './work.js';
+import { activityText, automationAction, automationBusy, formValue, humanTaskForm, mailItem, openTask, routineControls, sortedMail, taskRef, workflows } from './work.js';
 
 // ---------- needs you ----------
 
-export const KIND_ORDER = { approval: 0, workflow_gate: 0, blocked_mission: 0, watch_budget: 0, questions: 0, settled: 1, attention: 2, message_budget: 3, stalled: 4, review: 5 };
+export const KIND_ORDER = { human_task: 0, approval: 0, workflow_gate: 0, blocked_mission: 0, watch_budget: 0, questions: 0, settled: 1, attention: 2, message_budget: 3, stalled: 4, review: 5 };
 
 export function needKind(n) {
   if (n.kind) return n.kind;
@@ -24,7 +24,7 @@ export const isLimit = (n) => ['message_budget', 'watch_budget'].includes(needKi
 export const INBOX_FILTERS = [
   { id: 'all', label: 'All', kinds: null },
   { id: 'questions', label: 'Questions', kinds: ['questions'] },
-  { id: 'decisions', label: 'Decisions', kinds: ['settled', 'workflow_gate', 'review'] }, // copy-lint: technical
+  { id: 'decisions', label: 'Decisions', kinds: ['settled', 'workflow_gate', 'review', 'human_task'] }, // copy-lint: technical
   { id: 'access', label: 'Access', kinds: ['approval'] },
   { id: 'problems', label: 'Problems', kinds: ['stalled', 'blocked_mission', 'routine_paused'] },
 ];
@@ -55,6 +55,7 @@ export function needKey(n) {
     case 'workflow_gate': return `workflow_gate:${n.run_id}:${n.step_key}:${n.decision_id}`; // copy-lint: technical
     case 'watch_budget': return `watch_budget:${n.session_id}:${n.decision_id}`; // copy-lint: technical
     case 'blocked_mission': return `blocked_mission:${n.task_id}:${fingerprint(n.reason)}`;
+    case 'human_task': return `human_task:${n.task_id}`; // copy-lint: technical
     case 'attention': return `attention:${n.session_id}:${n.attention_generation || ''}:${fingerprint(`${n.message || ''}\n${n.url || ''}`)}`;
     default: return `${n.kind}:${n.session_id}`;
   }
@@ -161,6 +162,7 @@ function needCardBody(n, key, inSession) {
     case 'approval': return approvalCard(n, key);
     case 'workflow_gate': return workflowGateCard(n, key);
     case 'blocked_mission': return blockedMissionCard(n, key);
+    case 'human_task': return humanTaskCard(n, key); // copy-lint: technical
     case 'watch_budget': return watchBudgetCard(n, key);
     case 'questions': return questionCard(n, key);
     case 'settled': return settledCard(n, key);
@@ -824,6 +826,23 @@ export function approvalCard(n, key) {
         return m4Decision(btn, key, `/api/approvals/${enc(id)}/decision`, { decision_id: n.decision_id, action: 'deny', ...(text ? { note: text } : {}) });
       } }));
   }
+  return card;
+}
+
+// A person-owned task waiting on a human: brief, done condition and the
+// save form, right where the operator looks for things that need them.
+export function humanTaskCard(n, key) {
+  const t = taskById(n.task_id);
+  const task = { ...(t || {}), id: n.task_id, code: n.code || t?.code, title: n.title,
+    assigned_to: n.assigned_to ?? t?.assigned_to, due_at: n.due_at ?? t?.due_at,
+    output_schema: n.output_schema ?? t?.output_schema };
+  const card = h('article', { class: 'card need need-human-task', 'aria-label': `Your task ${task.code || ''}` },
+    needHead('user', 'Your task', n),
+    h('h3', null, h('button', { type: 'button', class: 'linkish', onclick: () => openTask(n.task_id) }, task.code || taskCode(n.task_id)), ' ', n.title),
+    n.brief ? expandable(md(n.brief), `human-brief:${n.task_id}`, isLong(n.brief, 10, 900)) : null,
+    n.done_when ? h('p', { class: 'hint' }, h('strong', null, 'Done when: '), inline(String(n.done_when))) : null);
+  if (ui.done.has(key)) { card.appendChild(doneNote(ui.done.get(key))); return card; }
+  card.appendChild(humanTaskForm(task, () => { ui.done.set(key, 'Saved. The task is complete.'); render(); }));
   return card;
 }
 

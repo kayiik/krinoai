@@ -230,6 +230,36 @@ class WorkbenchTests(WorkbenchHarness):
         expect(links.nth(1)).to_have_attribute("aria-current", "page")
         expect(self.page.locator("#rail-badge")).to_have_text("3")
 
+    def test_human_task_card_saves_result_through_complete_human(self):
+        card = {"kind": "human_task", "task_id": 9, "code": "T-9", "title": "Merge the PR",
+                "brief": "Merge it once CI is green.", "done_when": "Merged",
+                "assigned_to": "Ada", "due_at": STAMP, "workspace_id": 1,
+                "output_schema": {"type": "object", "required": ["merged"],
+                                  "properties": {"merged": {"type": "boolean"}}}}
+        self.desk["tasks"].append({"id": 9, "code": "T-9", "title": "Merge the PR", "status": "open",
+                                   "workspace": "C:\\w", "owner_kind": "person", "assigned_to": "Ada"})
+        self.desk["needs_you"].append(card)
+        self.desk["grouped_needs"].append(
+            {"group_id": "task:9", "kind": "mission", "task_id": 9, "code": "T-9",
+             "title": "Merge the PR", "session_ids": [], "items": [card],
+             "checklist": [{"step": 1, "kind": "human_task", "ref": 9,
+                            "label": "Do this task yourself, then save the result: Merge the PR"}]})
+        self.open("#/inbox")
+        human = self.page.locator(".need-human-task")
+        expect(human).to_be_visible()
+        expect(human).to_contain_text("Assigned to Ada")
+        expect(human).to_contain_text("Expected result shape")
+        expect(human).to_contain_text('"merged"')
+        # Empty save is refused inline, without a request.
+        human.get_by_role("button", name="Save & complete").click()
+        expect(human.locator(".human-task-error")).to_contain_text("Write the result first")
+        self.assertNotIn(("POST", "/api/tasks/9/complete-human"), self.posts)
+        human.get_by_label("Result for T-9").fill('{"merged": true}')
+        human.get_by_role("button", name="Save & complete").click()
+        expect(human).to_contain_text("Saved. The task is complete.")
+        self.assertIn(("POST", "/api/tasks/9/complete-human"), self.posts)
+        self.assertEqual(self.bodies["/api/tasks/9/complete-human"], {"result": '{"merged": true}'})
+
     def test_palette_opens_with_ctrl_k_searches_and_jumps(self):
         self.open()
         self.page.keyboard.press("Control+k")

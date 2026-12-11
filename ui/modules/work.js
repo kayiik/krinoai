@@ -1,4 +1,4 @@
-import { $, $$, names as personal, resolveModelSpec, ApiError, K, MOCK, PERM_LABEL, TOOL_LABEL, WAITING_TEXT, act, activeProject, add, addonById, agentById, agentChip, agentLabel, api, assistantName, assistantSessionId, auth, busy, byName, cap, clockEl, confirmBtn, count, deliveryText, desk, details, emptyEl, enc, expandable, expanded, extLink, firstLine, focusVisible, h, icon, inProject, inline, isAssistantSession, isDefaultAgent, isLong, isSignedIn, loadingEl, ls, md, missionAgents, modelPicker, permLabel, plural, pollSoon, projectList, reconcile, render, route, runtimeList, runtimeTiers, safeUrl, scheduleById, sessionById, sessionName, sessionProject, sessionTitle, setSig, sigOf, splitName, stateBadge, store, taskById, taskCode, technicalDetails, timeEl, toMs, toast, toolLabel, truncate, ui, wsName, wsPath } from './core.js';
+import { $, $$, names as personal, resolveModelSpec, ApiError, K, MOCK, PERM_LABEL, TOOL_LABEL, WAITING_TEXT, act, activeProject, add, addonById, agentById, agentChip, agentLabel, api, assistantName, assistantSessionId, auth, busy, byName, cap, clockEl, confirmBtn, count, deliveryText, desk, details, emptyEl, enc, expandable, expanded, extLink, firstLine, focusVisible, getDraft, h, icon, inProject, inline, isAssistantSession, isDefaultAgent, isLong, isSignedIn, loadingEl, ls, md, missionAgents, modelPicker, permLabel, plural, pollSoon, projectList, reconcile, render, route, runtimeList, runtimeTiers, safeUrl, scheduleById, sessionById, sessionName, sessionProject, sessionTitle, setDraft, setSig, sigOf, splitName, stateBadge, store, taskById, taskCode, technicalDetails, timeEl, toMs, toast, toolLabel, truncate, ui, wsName, wsPath } from './core.js';
 import { blockedRecoveryForm, doneWhenEl, isLimit, openSessionBtn, reassignForm, sessLink, stopBtn, terminalBtn } from './inbox.js';
 import { prettyJson } from './session.js';
 import { ap, loadAgent, m4Dialog, projectPage } from './views.js';
@@ -536,7 +536,8 @@ export function priLabel(p) {
 
 export function taskFoot(t, col) {
   // A mission that names no agent runs as the default agent when it starts.
-  const agent = agentLabel(t) || agentLabel(sessionById(t.owner_session)) || (isQueued(t) ? 'Default agent' : '');
+  const agent = isHumanTask(t) ? `Assigned to ${humanAssignee(t)}`
+    : agentLabel(t) || agentLabel(sessionById(t.owner_session)) || (isQueued(t) ? 'Default agent' : '');
   const foot = (cls, ...kids) => h('div', { class: `tchip-foot${cls ? ` ${cls}` : ''}` }, agent ? [h('span', { class: 'tchip-agent' }, agent), ' · '] : null, kids);
   if (col === 'ready') {
     if (t.ready) return foot('', t.auto ? 'Ready · starts soon' : 'Ready · not started');
@@ -575,7 +576,7 @@ export function progressBar(t, code) {
 export function taskChip(t, col) {
   const code = t.code || `T-${t.id}`;
   const agent = agentLabel(t) || agentLabel(sessionById(t.owner_session));
-  const editable = isQueued(t);
+  const editable = isQueued(t) && !isHumanTask(t);
   // A card, not a button, so a queued mission can carry its own Edit button; the title opens the details.
   const card = h('div', { class: `tchip ${t.status || ''}` },
     h('div', { class: 'tchip-top' },
@@ -583,7 +584,8 @@ export function taskChip(t, col) {
       priLabel(t.priority),
       t.parent_id != null ? h('span', null, `in ${taskCode(t.parent_id)}`) : null,
       Array.isArray(t.subtasks) && t.subtasks.length ? h('span', null, plural(t.subtasks.length, 'sub-mission')) : null,
-      !t.auto && t.status === 'open' ? h('span', { class: 'tag chip chip-outline', title: 'Added to the board without starting' }, 'manual') : null,
+      isHumanTask(t) && humanTaskOpen(t) ? h('span', { class: 'tag chip chip-outline', title: 'Owned by a person, not an agent' }, 'your task')
+        : !t.auto && t.status === 'open' ? h('span', { class: 'tag chip chip-outline', title: 'Added to the board without starting' }, 'manual') : null,
       h('span', { class: `tchip-status st-${col}`, 'data-board-status': col }, WORK_COLS.find((c) => c.id === col)?.title || col),
       editable ? h('button', { type: 'button', class: 'tchip-edit', title: `Edit ${code} before an agent takes it`, 'aria-label': `Edit ${code}`, onclick: () => openEditMission(t.id) }, icon('edit', 'ico-xs'), 'Edit') : null),
     h('button', { type: 'button', class: 'tchip-open', 'aria-label': `${code}: ${t.title || ''}${agent ? `, ${agent}` : ''}`, onclick: () => openTask(t.id) },
@@ -1508,8 +1510,53 @@ export function handoffBlock(hv) {
 }
 
 export const TASK_STATUS_CLS = { active: 'badge-running', blocked: 'badge-needs', done: 'badge-done', cancelled: 'badge-stopped' };
-export const taskStatusLabel = (t) => (t.status === 'open' ? (t.ready ? 'Ready' : 'Waiting') : cap(t.status || 'open'));
+export const taskStatusLabel = (t) => (t.status === 'open' && t.owner_kind === 'person' ? 'Waiting for you' : t.status === 'open' ? (t.ready ? 'Ready' : 'Waiting') : cap(t.status || 'open'));
 export const ORIGIN_LABEL = { operator: 'From you', agent: 'Delegated by an agent', schedule: 'From a schedule' };
+
+// A person-owned task is never dispatched to an agent: the person does
+// the work and saves the result here, which settles the task (and its
+// workflow step) through the complete-human endpoint.
+export const isHumanTask = (t) => t?.owner_kind === 'person';
+export const humanTaskOpen = (t) => isHumanTask(t) && !t.reviewed && !['done', 'cancelled'].includes(t.status);
+export const humanAssignee = (t) => t?.assigned_to || 'a person';
+
+export function humanTaskForm(t, onDone) {
+  const code = t.code || `T-${t.id}`;
+  const dk = `human:${t.id}:result`;
+  const schema = t.output_schema && typeof t.output_schema === 'object' ? t.output_schema : null;
+  const ta = h('textarea', {
+    rows: 4, value: getDraft(dk) || '', 'aria-label': `Result for ${code}`,
+    placeholder: schema ? 'Write the result as JSON, in the shape shown below.' : 'What did you do? Write the result here.',
+  });
+  ta.addEventListener('input', () => setDraft(dk, ta.value));
+  ta.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); form.requestSubmit(); } });
+  const error = h('p', { class: 'hint hint-warn human-task-error', role: 'status', hidden: true });
+  const save = h('button', { type: 'submit', class: 'btn btn-primary btn-sm' }, icon('check'), 'Save & complete');
+  const form = h('form', { class: 'inline-form human-task-form', novalidate: true },
+    h('p', { class: 'hint' }, `Assigned to ${humanAssignee(t)} — no agent will run this. Do the work, then save the result to complete it.`),
+    t.due_at ? h('p', { class: 'hint' }, 'Due ', timeEl(t.due_at)) : null,
+    h('label', { class: 'field' }, h('span', null, 'Your result'), ta),
+    schema ? details(`human-schema:${t.id}`, true, 'human-task-schema', 'Expected result shape',
+      h('div', null, h('pre', { class: 'pre' }, prettyJson(schema)),
+        h('p', { class: 'hint' }, 'The result is checked against this shape when you save.'))) : null,
+    error,
+    h('div', { class: 'form-actions' }, save));
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const result = ta.value.trim();
+    if (!result) {
+      error.textContent = 'Write the result first, then save.';
+      error.hidden = false;
+      ta.focus();
+      return;
+    }
+    error.hidden = true;
+    const res = await act(save, () => api('POST', `/api/tasks/${enc(t.id)}/complete-human`, { result }),
+      `${code} completed`, (err) => { error.textContent = err.message || 'Could not save the result.'; error.hidden = false; });
+    if (res) { setDraft(dk, null); onDone?.(res); }
+  });
+  return form;
+}
 
 export function renderTaskDialog() {
   const dlg = $('#dlg-task');
@@ -1538,12 +1585,14 @@ export function renderTaskDialog() {
   const code = t.code || `T-${t.id}`;
   const facts = [h('span', { class: `badge ${TASK_STATUS_CLS[t.status] || 'badge-info'}` }, taskStatusLabel(t))];
   const agent = agentLabel(t);
-  if (agent) facts.push(agentChip(t.agent_id, agent));
+  if (isHumanTask(t)) facts.push(h('span', { class: 'chip', title: 'Owned by a person, not an agent' }, icon('user', 'ico-xs'), `Assigned to ${humanAssignee(t)}`));
+  else if (agent) facts.push(agentChip(t.agent_id, agent));
   else if (isQueued(t)) facts.push(h('span', { class: 'chip chip-outline', title: 'It runs as whichever agent is the default when it starts' }, icon('bot', 'ico-xs'), 'Default agent'));
   if (t.workspace) facts.push(h('span', { class: 'chip', title: wsPath(t.workspace) }, icon('folder', 'ico-xs'), wsName(t.workspace)));
   if (t.owner_session) facts.push(h('a', { class: 'chip', href: `#/session/${enc(t.owner_session)}`, title: 'Open its conversation' }, icon('message', 'ico-xs'), h('span', { class: 'chip-text' }, truncate(t.owner_name || sessionName(t.owner_session) || 'Conversation', 48))));
   if (priLabel(t.priority)) facts.push(priLabel(t.priority));
-  facts.push(h('span', { class: 'chip chip-outline' }, t.auto ? 'Starts automatically' : 'Manual start'));
+  if (!isHumanTask(t)) facts.push(h('span', { class: 'chip chip-outline' }, t.auto ? 'Starts automatically' : 'Manual start'));
+  if (t.completed_by) facts.push(h('span', { class: 'chip chip-outline' }, `Completed by ${t.completed_by}`));
   if (t.origin && ORIGIN_LABEL[t.origin] && t.origin !== 'operator') facts.push(h('span', { class: 'chip chip-outline' }, ORIGIN_LABEL[t.origin]));
   if (t.isolation) facts.push(h('span', { class: 'chip chip-outline', title: 'Runs in its own git worktree and branch' }, icon('branch', 'ico-xs'), t.isolation === 'worktree' ? 'Own worktree' : t.isolation));
   if (t.updated_at) facts.push(h('span', { class: 'faint' }, 'updated ', timeEl(t.updated_at)));
@@ -1555,6 +1604,9 @@ export function renderTaskDialog() {
   if (Array.isArray(t.waiting_on) && t.waiting_on.length) kids.push(taskSection('Waits on', h('div', { class: 'task-links' }, t.waiting_on.map(taskRef))));
   if (t.brief) kids.push(taskSection('Brief', expandable(md(t.brief), `tbrief:${t.id}`, isLong(t.brief, 14, 1400))));
   if (t.done_when) kids.push(taskSection('Done when', h('div', { class: 'md' }, h('p', null, inline(String(t.done_when))))));
+  if (humanTaskOpen(t)) kids.push(taskSection('Your task', humanTaskForm(t, () => {
+    taskView.detail = null; taskView.lastLoad = 0; body.dataset.sig = ''; loadTaskDetail(); renderTaskDialog();
+  })));
   if (t.note) kids.push(taskSection(t.status === 'blocked' ? 'Blocker' : 'Latest note', md(t.note)));
   if (t.handoff) kids.push(taskSection('Handoff', handoffBlock(t.handoff)));
   if (t.result) kids.push(taskSection('Result', expandable(md(t.result), `tresult:${t.id}`, isLong(t.result, 14, 1400))));
@@ -1573,15 +1625,15 @@ export function renderTaskDialog() {
     b.addEventListener('click', () => act(b, () => api('POST', `/api/tasks/${enc(t.id)}/action`, { action }), ok));
     return b;
   };
-  if ((t.status === 'open' || (t.status === 'blocked' && !t.auto)) && !t.owner_session) actions.push(taskAct('Start', 'start', 'play', 'btn btn-primary btn-sm', `${code} starting`));
-  if (isQueued(t)) actions.push(h('button', { type: 'button', class: 'btn btn-sm', title: 'Change it before an agent takes it', onclick: () => openEditMission(t.id) }, icon('edit'), 'Edit'));
+  if (!isHumanTask(t) && (t.status === 'open' || (t.status === 'blocked' && !t.auto)) && !t.owner_session) actions.push(taskAct('Start', 'start', 'play', 'btn btn-primary btn-sm', `${code} starting`));
+  if (isQueued(t) && !isHumanTask(t)) actions.push(h('button', { type: 'button', class: 'btn btn-sm', title: 'Change it before an agent takes it', onclick: () => openEditMission(t.id) }, icon('edit'), 'Edit'));
   if (['done', 'cancelled', 'blocked'].includes(t.status)) actions.push(taskAct('Reopen', 'reopen', 'resume', 'btn btn-sm', `${code} reopened`));
   if (t.status === 'blocked') actions.push(h('button', { type: 'button', class: 'btn btn-sm', onclick: () => {
     const recovery = m4Dialog('mission-recovery', 'Mission recovery');
     if (recovery) recovery.append(h('h2', null, `Recover ${code}`), closeX(), blockedRecoveryForm(t));
   } }, 'Change workspace / Grant dir'));
   if (t.owner_session) actions.push(h('a', { class: 'btn btn-sm', href: `#/session/${enc(t.owner_session)}` }, 'Open conversation'));
-  if (t.status !== 'cancelled') {
+  if (t.status !== 'cancelled' && !isHumanTask(t)) {
     const rb = h('button', { type: 'button', class: 'btn btn-sm', 'aria-expanded': String(reOpen), title: 'Give this mission to another agent' }, icon('bot'), 'Reassign…');
     rb.addEventListener('click', () => {
       if (reOpen) ui.reassignOpen.delete(rk); else ui.reassignOpen.add(rk);

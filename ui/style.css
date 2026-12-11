@@ -320,6 +320,9 @@ main { outline: none; }
 .inline-form { display: flex; gap: 8px; align-items: flex-start; margin-top: 10px; }
 .inline-form textarea, .inline-form input { flex: 1 1 auto; min-width: 0; }
 .inline-form .form-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.human-task-form { flex-direction: column; align-items: stretch; }
+.human-task-form .form-actions { justify-content: flex-start; }
+.human-task-schema .pre { margin-top: 6px; max-height: 16rem; overflow: auto; white-space: pre-wrap; }
 .decision-row { position: relative; }
 .need-more > summary { list-style: none; cursor: pointer; }
 .need-more > summary::-webkit-details-marker { display: none; }

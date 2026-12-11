@@ -998,6 +998,7 @@ const NEED_TAG = {
   attention: 'Attention',
   stalled: 'Problem',
   blocked_mission: 'Blocked mission',
+  human_task: 'Your task', // copy-lint: technical
   review: 'Result',
   workflow_gate: 'Gate',
   routine_paused: 'Paused routine',

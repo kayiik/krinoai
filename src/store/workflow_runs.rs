@@ -11996,6 +11996,39 @@ mod tests {
         assert!(s.complete_human_task(task_id, "{\"merged\": true}", 30).is_err());
     }
 
+    #[test]
+    fn open_human_task_surfaces_in_the_desk_inbox_until_saved() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        let human = json!({"key":"h","kind":"human_task","title":"Merge","brief":"Merge the PR",
+             "done_when":"Merged","depends_on":[],"assignee":"Ada",
+             "due_after_seconds":3600,"on_overdue":"remind",
+             "output_schema":{"type":"object","required":["merged"],
+                "properties":{"merged":{"type":"boolean"}}}});
+        let def = create_def(&s, v2def(json!([human, task("ship", &["h"])])));
+        let run = start_def(&s, dir.path(), &def, json!({}), "req-1");
+        let task_id = human_task_id(&s, &run.id);
+        // The inbox card carries everything the save form needs.
+        let desk = s.desk().unwrap();
+        let card = desk["needs_you"].as_array().unwrap().iter()
+            .find(|c| c["kind"] == "human_task").expect("human task card in needs_you");
+        assert_eq!(card["task_id"], json!(task_id));
+        assert_eq!(card["title"], "Merge");
+        assert_eq!(card["assigned_to"], "Ada");
+        assert!(card["due_at"].is_string());
+        assert_eq!(card["output_schema"]["required"][0], "merged");
+        // The task detail exposes the same schema hint.
+        let detail = s.task_json(&s.task(task_id).unwrap()).unwrap();
+        assert_eq!(detail["owner_kind"], "person");
+        assert_eq!(detail["output_schema"]["required"][0], "merged");
+        // Saving through the store (the endpoint's path) clears the card.
+        s.complete_human_task_as(task_id, "{\"merged\": true}", "ada", 20).unwrap();
+        let desk = s.desk().unwrap();
+        assert!(desk["needs_you"].as_array().unwrap().iter()
+            .all(|c| c["kind"] != "human_task"), "saved human task leaves the inbox");
+    }
+
     // Slice 3.8: a workflow task materialises with its done condition
     // as its completion contract — the single declared criterion a
     // verdict must judge.

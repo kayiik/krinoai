@@ -2203,6 +2203,22 @@ mod admission_tests {
         }
     }
 
+    #[test]
+    fn human_task_completion_control_is_wired_in_the_ui() {
+        // The battle-test gap: a person task could only be completed
+        // through the API. The desk must ship a save form wired to the
+        // complete-human endpoint, reachable from the inbox card and
+        // the task dialog.
+        let work = embedded_ui_asset("modules/work.js").unwrap();
+        assert!(work.contains("/complete-human"), "save form posts to complete-human");
+        assert!(work.contains("humanTaskForm"), "shared save form exists");
+        assert!(work.contains("Save & complete"), "save button is labelled");
+        assert!(work.contains("output_schema"), "expected result shape is shown");
+        let inbox = embedded_ui_asset("modules/inbox.js").unwrap();
+        assert!(inbox.contains("humanTaskCard"), "inbox renders the person task card");
+        assert!(inbox.contains("humanTaskForm"), "inbox card carries the save form");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn round4_long_allowlist_only_actual_watch_cards_are_bounded() {
         for mode in ["ordinary","acknowledged","watch"] {
