@@ -4062,9 +4062,9 @@ impl Store {
         // dispatch_scripts reuses it first, and this is the guard
         // for any path that did not.
         if let StepKind::Script { command, args, .. } = &step.kind {
-            let attempt: i64 = db.query_row(
-                "SELECT attempt FROM workflow_step_runs WHERE id=?1", [id], |r| r.get(0))?;
-            let intent_key = external_intent_key(&run.id, &key, attempt);
+            let (attempt, iteration, generation): (i64, i64, i64) = db.query_row(
+                "SELECT attempt,iteration,generation FROM workflow_step_runs WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            let intent_key = external_intent_key(&run.id, &key, attempt, iteration, generation);
             let payload = json!({"command": command, "args": args, "brief": brief.trim_start_matches('\n')});
             let intent = Store::prepare_external_intent_in(&db, &intent_key, &run.id, &key, attempt, command, &payload, false)?;
             if intent.status == "confirmed" {
@@ -4098,8 +4098,8 @@ impl Store {
 
     pub(crate) fn finish_script(&self, id: i64, receipt: &Value, summary: &str, error: Option<&str>) -> Result<()> {
         self.tx(|c| {
-            let (run, status, key, attempt): (String,String,String,i64) = c.query_row("SELECT run_id,status,step_key,attempt FROM workflow_step_runs WHERE id=?1",
-                [id],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+            let (run, status, key, attempt, iteration, generation): (String,String,String,i64,i64,i64) = c.query_row("SELECT run_id,status,step_key,attempt,iteration,generation FROM workflow_step_runs WHERE id=?1",
+                [id],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)))?;
             let output = &receipt["output"];
             let route = output.get("route").and_then(Value::as_str);
             let mut error = error.map(str::to_owned);
@@ -4159,7 +4159,7 @@ impl Store {
                 // provider reference for a local script: exit:0).
                 // A retry after a failure leaves the intent
                 // dispatched — the next attempt gets a new key.
-                let intent_key = external_intent_key(&run, &key, attempt);
+                let intent_key = external_intent_key(&run, &key, attempt, iteration, generation);
                 if intent_in(c, &intent_key)?.is_some() {
                     Self::confirm_external_intent_in(c, &intent_key, Some("exit:0"))?;
                 }

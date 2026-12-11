@@ -53,9 +53,18 @@ impl ExternalIntent {
 
 /// The deterministic key for one attempt of one step: a transient
 /// retry is a new attempt (new key, new effect); a restart of the
-/// same attempt reuses the key and must not act twice.
-pub fn external_intent_key(run_id: &str, step_key: &str, attempt: i64) -> String {
-    format!("wf:{run_id}:{step_key}:attempt:{attempt}")
+/// same attempt reuses the key and must not act twice. J1: the key
+/// must also carry the loop iteration and generation — otherwise a
+/// loop body's second iteration (or a reworked generation) collides
+/// with the first pass's confirmed intent and never executes.
+pub fn external_intent_key(
+    run_id: &str,
+    step_key: &str,
+    attempt: i64,
+    iteration: i64,
+    generation: i64,
+) -> String {
+    format!("wf:{run_id}:{step_key}:attempt:{attempt}:iter:{iteration}:gen:{generation}")
 }
 
 pub fn external_payload_hash(payload: &Value) -> String {
@@ -256,12 +265,12 @@ impl Store {
 
     /// The intent key for one script step row (its current attempt).
     pub(crate) fn script_intent_key(&self, step_row_id: i64) -> Result<String> {
-        let (run_id, step_key, attempt): (String, String, i64) = self.db().query_row(
-            "SELECT run_id,step_key,attempt FROM workflow_step_runs WHERE id=?1",
+        let (run_id, step_key, attempt, iteration, generation): (String, String, i64, i64, i64) = self.db().query_row(
+            "SELECT run_id,step_key,attempt,iteration,generation FROM workflow_step_runs WHERE id=?1",
             [step_row_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )?;
-        Ok(external_intent_key(&run_id, &step_key, attempt))
+        Ok(external_intent_key(&run_id, &step_key, attempt, iteration, generation))
     }
 
     /// If this script row's intent is already confirmed, settle the
@@ -438,5 +447,56 @@ mod tests {
         let receipt: Value = serde_json::from_str(&receipt).unwrap();
         assert_eq!(receipt["reused_confirmed_intent"], true);
         assert_eq!(receipt["intent_key"], key);
+    }
+
+    /// J1: a loop body script runs once per iteration. The intent key
+    /// must distinguish iterations (and generations), or iteration 2
+    /// collides with iteration 1's confirmed intent and never executes.
+    #[test]
+    fn loop_iterations_get_distinct_script_intent_keys() {
+        let (s, dir) = test_store();
+        let def = s
+            .create_workflow(&json!({"name": "Script", "definition": {"steps": [
+                {"key": "probe", "kind": "script", "command": std::env::current_exe().unwrap()}
+            ]}}), 0)
+            .unwrap();
+        let workspace = dir.path().to_str().unwrap();
+        let run = s
+            .start_workflow_run_checked(&def.id, workspace, &json!({}), "intent-iter", 10, |_, w| {
+                Ok(Some(json!({"revision": w.revision, "definition": w.definition, "workspace": workspace})))
+            })
+            .unwrap();
+        let row1: i64 = s
+            .db()
+            .query_row(
+                "SELECT id FROM workflow_step_runs WHERE run_id=?1 AND step_key='probe'",
+                [&run.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        // A second iteration of the same step: same run, step, attempt
+        // and generation, only the iteration differs.
+        let row2: i64 = s
+            .db()
+            .query_row(
+                "INSERT INTO workflow_step_runs(run_id,step_key,kind,generation,attempt,status,iteration,created_at,updated_at) \
+                 SELECT run_id,step_key,kind,generation,attempt,'ready',2,created_at,updated_at \
+                 FROM workflow_step_runs WHERE id=?1 RETURNING id",
+                [row1],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let key1 = s.script_intent_key(row1).unwrap();
+        let key2 = s.script_intent_key(row2).unwrap();
+        assert_ne!(key1, key2, "iteration 2 must not share iteration 1's intent key");
+        // Confirming iteration 1's intent must not settle iteration 2.
+        s.tx(|c| {
+            Store::prepare_external_intent_in(c, &key1, &run.id, "probe", 1, "script", &json!({"command": "probe"}), false)?;
+            Store::mark_external_intent_dispatched_in(c, &key1, None)?;
+            Store::confirm_external_intent_in(c, &key1, Some("ext-9"))
+        })
+        .unwrap();
+        assert!(s.reuse_confirmed_script_intent(row1).unwrap());
+        assert!(!s.reuse_confirmed_script_intent(row2).unwrap());
     }
 }
