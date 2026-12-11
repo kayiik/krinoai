@@ -30,7 +30,13 @@ export const POLL_MS = 2000;
 export const POLL_HIDDEN_MS = 10000;
 
 function legacyKey(key) {
-  return key.startsWith('krino.') ? `krino.${key.slice(6)}` : null;
+  // The key before the `krino.` prefix was added: the bare name
+  // (e.g. `token` for `krino.token`). The old code rebuilt the very
+  // same key (`krino.${key.slice(6)}`), so writeStorage deleted the
+  // value it had just written — every `krino.*` write, including the
+  // operator token in sessionStorage, silently vanished, and a real
+  // page reload signed the desk out.
+  return key.startsWith('krino.') ? key.slice(6) : null;
 }
 
 function readStorage(storage, key) {
