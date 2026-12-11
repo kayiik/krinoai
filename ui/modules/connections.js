@@ -6,7 +6,7 @@
 // are write-only textareas.
 import { $, activeProject, act, agentById, api, byName, confirmBtn, desk, emptyEl, enc, h, icon, loadingEl, ls, K, plural, pollSoon, sigOf, store, timeEl, toast, wsName } from './core.js';
 
-export const connState = { list: [], loaded: false, loading: false, workspaceId: null, selected: null, detail: null };
+export const connState = { list: [], loaded: false, loading: false, workspaceId: null, selected: null, detail: null, promise: null };
 
 // The workspace id for a project folder path, or null when the path
 // is not a known workspace.
@@ -21,19 +21,32 @@ export function activeWorkspaceId() {
 }
 
 export async function loadConnections(workspaceId = null, force = false) {
-  if (connState.loading) return connState.list;
+  // J2: a load already in flight must return its promise, not the
+  // (stale) list. Returning the list makes this async function resolve
+  // at once, and every caller that chains .then(renderConnectionsPage)
+  // re-renders as a microtask — which queues another render, forever:
+  // the fetch's own continuation starves, loaded stays false, and the
+  // tab wedges (evaluate and Debugger.pause starve too). The route
+  // calls renderConnectionsPage twice in one task (applyRoute's switch
+  // and its trailing render()), so the second call always hit this
+  // while the first fetch was in flight.
+  if (connState.loading && connState.promise) return connState.promise;
   if (connState.loaded && !force && connState.workspaceId === workspaceId) return connState.list;
   connState.loading = true;
-  try {
-    const q = workspaceId != null ? `?workspace_id=${workspaceId}&kind=github` : '?kind=github';
-    const data = await api('GET', `/api/connections${q}`);
-    connState.list = Array.isArray(data.connections) ? data.connections : [];
-    connState.loaded = true;
-    connState.workspaceId = workspaceId;
-    return connState.list;
-  } finally {
-    connState.loading = false;
-  }
+  connState.promise = (async () => {
+    try {
+      const q = workspaceId != null ? `?workspace_id=${workspaceId}&kind=github` : '?kind=github';
+      const data = await api('GET', `/api/connections${q}`);
+      connState.list = Array.isArray(data.connections) ? data.connections : [];
+      connState.loaded = true;
+      connState.workspaceId = workspaceId;
+      return connState.list;
+    } finally {
+      connState.loading = false;
+      connState.promise = null;
+    }
+  })();
+  return connState.promise;
 }
 
 export function connectionById(id) {
@@ -96,7 +109,7 @@ export function renderConnectionsPage() {
   const note = h('p', { class: 'hint' }, 'Secrets are stored in Krino’s local database, same protection as runtime secrets; no separate vault exists yet. Access tokens are minted per launch and never stored.');
   const cards = list.length ? list.map((c) => connectionCard(c)) : [emptyEl('branch', 'No GitHub connections yet.', activeProject() ? 'Connect one for this project, or clear the project filter to see them all.' : 'Connect a GitHub App or authorise with OAuth to let agents work in your repos.')];
   const detail = connState.selected ? connectionDetail(connState.selected) : null;
-  box.replaceChildren(head, note, detail, h('div', { class: 'stack' }, cards));
+  box.replaceChildren(head, note, ...(detail ? [detail] : []), h('div', { class: 'stack' }, cards));
 }
 
 function connectionCard(c) {
