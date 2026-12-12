@@ -8,8 +8,10 @@ mod marketplace;
 mod mcp;
 mod relay;
 mod runner;
+mod secrets;
 mod service;
 mod store;
+mod tls;
 mod util;
 mod web;
 mod wire;
@@ -55,6 +57,13 @@ enum Commands {
         /// Most agents working at once.
         #[arg(long)]
         max_agents: Option<u32>,
+        /// Serve HTTPS with a TLS listener (dual-stack IPv4+IPv6):
+        /// the identity under <state>/tls (operator-supplied
+        /// cert.pem/key.pem, else a generated self-signed pair).
+        /// Without it the desk stays plain HTTP as before.
+        /// KRINO_TLS=1 enables it too.
+        #[arg(long)]
+        tls: bool,
         /// Open the desk in the default browser.
         #[arg(long)]
         open: bool,
@@ -131,6 +140,11 @@ enum Commands {
         /// Read the relay key from this environment variable instead.
         #[arg(long)]
         secret_env: Option<String>,
+        /// Pin the relay's self-signed certificate for https://
+        /// relays: path to the relay host's <state>/tls/cert.pem.
+        /// Without it a remote relay needs a publicly trusted cert.
+        #[arg(long)]
+        tls_cert: Option<PathBuf>,
         /// List registered machines (never prints secrets).
         #[arg(long)]
         list: bool,
@@ -205,8 +219,13 @@ async fn serve(
     copilot: Option<PathBuf>,
     agency: Option<PathBuf>,
     max_agents: Option<u32>,
+    tls: bool,
     open: bool,
 ) -> util::Result<()> {
+    let tls = tls
+        || std::env::var("KRINO_TLS")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
     let bind: IpAddr = match bind {
         Some(ip) => ip,
         None => match std::env::var("KRINO_BIND").ok().filter(|s| !s.trim().is_empty()) {
@@ -271,10 +290,27 @@ async fn serve(
     // the placeholder default. Nothing here chooses a CLI on the operator's behalf.
     store.ensure_assistant(&root.join("assistant"))?;
     let tokens = Arc::new(app::Tokens::default());
-    let listener = tokio::net::TcpListener::bind((bind, port))
-        .await
-        .map_err(|e| util::bad(format!("Cannot listen on {bind}:{port} ({e}). Is Krino already running? Try --port.")))?;
-    let port = listener.local_addr()?.port();
+    // Dual-stack where the OS supports it (one IPv6 socket serves
+    // both families when the bind is unspecified), single-family for
+    // a loopback bind. TLS wraps the same listener when requested.
+    // One listener only: a TLS listener binds its own socket, a
+    // plain listener binds the TCP socket. Both are dual-stack where
+    // the OS supports it (see tls::dual_stack_listener).
+    let (tcp_listener, tls_listener, port) = if tls {
+        let identity = tls::load_or_create_identity(&root)?;
+        let config = tls::server_config(&identity)?;
+        let listener = tls::TlsListener::bind(bind, port, config).await.map_err(|e| {
+            util::bad(format!("Cannot listen with TLS on {bind}:{port} ({e}). Is Krino already running? Try --port."))
+        })?;
+        let port = listener.local_addr()?.port();
+        (None, Some(listener), port)
+    } else {
+        let listener = tls::dual_stack_listener(bind, port)
+            .await
+            .map_err(|e| util::bad(format!("Cannot listen on {bind}:{port} ({e}). Is Krino already running? Try --port.")))?;
+        let port = listener.local_addr()?.port();
+        (Some(listener), None, port)
+    };
     let runner = runner::Runner::new(store.clone(), tokens.clone(), port);
     let (close, closing) = tokio::sync::watch::channel(false);
     let app = Arc::new(app::App {
@@ -288,7 +324,11 @@ async fn serve(
     });
     let _dispatcher = runner.spawn_dispatcher();
     let host_display = if bind.is_unspecified() { "127.0.0.1".to_owned() } else { bind.to_string() };
-    let base_url = format!("http://{host_display}:{port}/");
+    let scheme = if tls { "https" } else { "http" };
+    let base_url = format!("{scheme}://{host_display}:{port}/");
+    if tls {
+        println!("TLS: serving HTTPS (identity in {}).", tls::tls_dir(&root).display());
+    }
     if auth::has_access_code(&store) {
         println!("Krino is running on {bind}:{port}. Open the desk: {base_url}");
         println!("Sign in with your access code.");
@@ -309,13 +349,21 @@ async fn serve(
     let _ = std::io::stdout().flush();
     let stop = runner.clone();
     let checkpoint_store = store.clone();
-    axum::serve(listener, web::router_with_bind(app, allow_remote))
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            stop.shutdown();
-            let _ = close.send(true); // ends open desk streams, which would otherwise hold the exit
-        })
-        .await?;
+    let shutdown = async move {
+        shutdown_signal().await;
+        stop.shutdown();
+        let _ = close.send(true); // ends open desk streams, which would otherwise hold the exit
+    };
+    let router = web::router_with_bind(app, allow_remote);
+    match (tcp_listener, tls_listener) {
+        (Some(listener), None) => {
+            axum::serve(listener, router).with_graceful_shutdown(shutdown).await?;
+        }
+        (None, Some(listener)) => {
+            axum::serve(listener, router).with_graceful_shutdown(shutdown).await?;
+        }
+        _ => unreachable!("exactly one listener is bound"),
+    }
     // Flush SQLite WAL cleanly on shutdown so container/service restarts never replay large logs.
     let _ = checkpoint_store.db().execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
     drop(lock);
@@ -328,6 +376,7 @@ fn manage_machine(
     url: Option<String>,
     secret: Option<String>,
     secret_env: Option<String>,
+    tls_cert: Option<PathBuf>,
     list: bool,
     remove: Option<String>,
 ) -> util::Result<()> {
@@ -361,6 +410,11 @@ fn manage_machine(
     }
     if let Some(e) = secret_env {
         body["secret_env"] = serde_json::json!(e);
+    }
+    if let Some(path) = tls_cert {
+        let pem = std::fs::read_to_string(&path)
+            .map_err(|e| util::bad(format!("Could not read relay certificate {}: {e}", path.display())))?;
+        body["tls_cert_pem"] = serde_json::json!(pem);
     }
     let m = store.create_machine(&body, "operator")?;
     println!("Registered machine \"{}\" ({}) at {}. Create a runtime with driver \"relay\" and machine_id \"{}\" to use it.", m.name, m.id, m.base_url, m.id);
@@ -475,6 +529,7 @@ async fn main() {
         copilot: None,
         agency: None,
         max_agents: None,
+        tls: false,
         open: true,
     });
     let result = match command {
@@ -484,16 +539,16 @@ async fn main() {
             println!("Workspace contains {count} top-level entries.");
             Ok(())
         })(),
-        Commands::Serve { state, bind, port, access_code, access_code_file, copilot, agency, max_agents, open } => {
-            serve(state, bind, port, access_code, access_code_file, copilot, agency, max_agents, open).await
+        Commands::Serve { state, bind, port, access_code, access_code_file, copilot, agency, max_agents, tls, open } => {
+            serve(state, bind, port, access_code, access_code_file, copilot, agency, max_agents, tls, open).await
         }
         Commands::Setup { state, access_code } => setup_access_code(state, access_code),
         Commands::Service { action, state, port, bind } => service::run(&action, state, port, &bind).map(|msg| println!("{msg}")),
         Commands::McpKey { state, port, label, list, revoke, revoke_all } => {
             manage_mcp_key(state, port, label, list, revoke, revoke_all)
         }
-        Commands::Machine { state, name, url, secret, secret_env, list, remove } => {
-            manage_machine(state, name, url, secret, secret_env, list, remove)
+        Commands::Machine { state, name, url, secret, secret_env, tls_cert, list, remove } => {
+            manage_machine(state, name, url, secret, secret_env, tls_cert, list, remove)
         }
         Commands::Wire { state, port, remove, print, client } => (|| {
             if print && remove {
@@ -600,11 +655,11 @@ async fn terminal_journey_host() {
     let args = std::env::args_os().skip_while(|arg| arg != "--").skip(1);
     let cli = Cli::try_parse_from(std::iter::once("krino".into()).chain(args)).unwrap();
     let Some(Commands::Serve { state: Some(state), bind, port, access_code, access_code_file, copilot: Some(copilot), agency: Some(agency),
-                               max_agents, open: false }) = cli.command else {
+                               max_agents, tls, open: false }) = cli.command else {
         panic!("expected an isolated serve command with explicit fake agents");
     };
     assert!(port != 0 && port != 7878);
     assert_eq!(state.canonicalize().unwrap(), std::env::current_dir().unwrap().join("state").canonicalize().unwrap());
-    serve(Some(state), bind, port, access_code, access_code_file, Some(copilot), Some(agency), max_agents, false).await.unwrap();
+    serve(Some(state), bind, port, access_code, access_code_file, Some(copilot), Some(agency), max_agents, tls, false).await.unwrap();
 }
 

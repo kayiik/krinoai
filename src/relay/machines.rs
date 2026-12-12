@@ -23,6 +23,10 @@ pub struct MachineRow {
     pub secret_env: String,
     pub fingerprint: Option<String>,
     pub last_seen_at: Option<i64>,
+    /// PEM of the relay's self-signed certificate, pinned by the
+    /// operator (`krino machine --tls-cert`). Empty when the relay
+    /// has a publicly trusted certificate. Never in public JSON.
+    pub tls_cert_pem: String,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -37,13 +41,14 @@ fn machine_row(r: &rusqlite::Row) -> rusqlite::Result<MachineRow> {
         secret_env: r.get(5)?,
         fingerprint: r.get(6)?,
         last_seen_at: r.get(7)?,
+        tls_cert_pem: r.get::<_, Option<String>>(10)?.unwrap_or_default(),
         created_at: r.get(8)?,
         updated_at: r.get(9)?,
     })
 }
 
 const MACHINE_COLS: &str =
-    "id,name,base_url,auth_kind,secret,secret_env,fingerprint,last_seen_at,created_at,updated_at";
+    "id,name,base_url,auth_kind,secret,secret_env,fingerprint,last_seen_at,created_at,updated_at,tls_cert_pem";
 
 pub fn valid_machine_slug(id: &str) -> bool {
     !id.is_empty()
@@ -107,6 +112,7 @@ impl MachineRow {
             "has_secret": !self.secret.is_empty() || !self.secret_env.is_empty(),
             "secret_env": (!self.secret_env.is_empty()).then(|| self.secret_env.clone()),
             "fingerprint": self.fingerprint,
+            "has_tls_cert": !self.tls_cert_pem.trim().is_empty(),
             "last_seen_at": self.last_seen_at.map(rfc3339),
             "created_at": rfc3339(self.created_at),
             "updated_at": rfc3339(self.updated_at),
@@ -172,6 +178,25 @@ impl Store {
         if secret.len() > 4096 || secret.chars().any(char::is_control) {
             return Err(bad("Machine secret is too long or contains control characters"));
         }
+        // TLS (A1): an optional pinned certificate for a relay
+        // serving `https://` with a self-signed identity (see
+        // `krino serve --tls` / `krino-relay serve --tls`). It is
+        // validated as a certificate here and never echoed back.
+        let tls_cert_pem = body
+            .get("tls_cert_pem")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_default();
+        if !tls_cert_pem.is_empty() {
+            if tls_cert_pem.len() > 16_384 {
+                return Err(bad("Pinned relay certificate is too long"));
+            }
+            if let Err(e) = ureq::tls::Certificate::from_pem(tls_cert_pem.as_bytes()) {
+                return Err(bad(format!("Pinned relay certificate is not a valid certificate PEM: {e}")));
+            }
+        }
         let now = now_ms();
         let base = slugify_machine(&name);
         let id = self.tx(|c| {
@@ -182,9 +207,9 @@ impl Store {
                 n += 1;
             }
             c.execute(
-                "INSERT INTO machines(id,name,base_url,auth_kind,secret,secret_env,fingerprint,last_seen_at,created_at,updated_at)
-                 VALUES(?1,?2,?3,'relay_key',?4,?5,NULL,NULL,?6,?6)",
-                params![candidate, name, base_url, secret, secret_env, now],
+                "INSERT INTO machines(id,name,base_url,auth_kind,secret,secret_env,fingerprint,last_seen_at,tls_cert_pem,created_at,updated_at)
+                 VALUES(?1,?2,?3,'relay_key',?4,?5,NULL,NULL,?6,?7,?7)",
+                params![candidate, name, base_url, secret, secret_env, tls_cert_pem, now],
             )?;
             Self::audit_in(c, actor, "machine.create", &candidate, &format!("{name} ({base_url})"))?;
             Ok(candidate)
@@ -291,5 +316,32 @@ mod tests {
         assert!(s.pin_machine_fingerprint(&m.id, fp).unwrap());
         assert!(!s.pin_machine_fingerprint(&m.id, "sha256:other").unwrap());
         assert!(s.delete_machine(&m.id, "operator").is_ok());
+    }
+
+    #[test]
+    fn machine_pins_a_relay_certificate_without_echoing_it() {
+        let (s, _d) = test_store();
+        let dir = tempfile::tempdir().unwrap();
+        let identity = crate::tls::load_or_create_identity(dir.path()).unwrap();
+        let m = s
+            .create_machine(
+                &json!({"name": "TLS Box", "base_url": "https://relay.example.com:7879",
+                        "secret": "krino_relay_secret-1", "tls_cert_pem": identity.cert_pem}),
+                "operator",
+            )
+            .unwrap();
+        assert_eq!(m.tls_cert_pem, identity.cert_pem.trim());
+        let public = m.to_public_json();
+        assert_eq!(public["has_tls_cert"], true);
+        assert!(public.get("tls_cert_pem").is_none());
+        assert!(!public.to_string().contains("BEGIN CERTIFICATE"));
+        // A bogus PEM is refused at registration, not at first use.
+        assert!(s
+            .create_machine(
+                &json!({"name": "Bad Cert", "base_url": "https://relay.example.com:7879",
+                        "secret": "krino_relay_secret-1", "tls_cert_pem": "not a certificate"}),
+                "operator",
+            )
+            .is_err());
     }
 }
