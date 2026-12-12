@@ -5,3 +5,7 @@
 /ui/dev/screens/
 __pycache__/
 *.pyc
+gate/.state/
+gate/deterministic_results.json
+gate/gate_results*.json
+gate/coverage_report.txt

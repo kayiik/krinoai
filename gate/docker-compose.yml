@@ -1,0 +1,24 @@
+# Krino final gate — minimal deployment (main + relay), disposable volumes only.
+services:
+  krino:
+    build:
+      context: ..
+      dockerfile: gate/Dockerfile
+    ports:
+      - "7891:7891"
+    volumes:
+      - krino-state:/app/state
+      - krino-ws:/app/ws
+  relay:
+    build:
+      context: ..
+      dockerfile: gate/Dockerfile
+    command: ["krino-relay", "serve", "--state", "/app/state-relay", "--port", "7892"]
+    ports:
+      - "7892:7892"
+    volumes:
+      - relay-state:/app/state-relay
+volumes:
+  krino-state:
+  relay-state:
+  krino-ws:
