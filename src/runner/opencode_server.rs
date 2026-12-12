@@ -1523,7 +1523,7 @@ mod tests {
             let port = listener.local_addr().unwrap().port();
             let sse_owned = sse.to_owned();
             let handle = std::thread::spawn(move || {
-                for _ in 0..3 {
+                for _ in 0..5 {
                     let Ok((mut stream, _)) = listener.accept() else { break };
                     let mut reader = BufReader::new(stream.try_clone().unwrap());
                     let mut first = String::new();
@@ -1544,7 +1544,12 @@ mod tests {
                         let mut discard = vec![0u8; content_len];
                         let _ = reader.read_exact(&mut discard);
                     }
-                    if first.starts_with("POST /session ") || first.starts_with("POST /session?") {
+                    if first.starts_with("GET /api/info") {
+                        let _ = write!(stream, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    } else if first.starts_with("GET /global/health") {
+                        let body = r#"{"healthy":true,"version":"1.0.0"}"#;
+                        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    } else                     if first.starts_with("POST /session ") || first.starts_with("POST /session?") {
                         let body = r#"{"id":"ses_remote_42"}"#;
                         let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                     } else if first.starts_with("GET /event") {
