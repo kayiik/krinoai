@@ -300,7 +300,15 @@ fn build_url(endpoint: &OpenCodeEndpoint, path: &str, directory: Option<&str>) -
     match directory.map(str::trim).filter(|d| !d.is_empty()) {
         Some(dir) => {
             let sep = if path.contains('?') { '&' } else { '?' };
-            format!("{base}{path}{sep}directory={}", url_encode(dir))
+            // v2 scope is a Location, sent deep-object style as
+            // `location[directory]=<dir>` (OpenAPI `/api/model` parameter
+            // `location`, proven in the 2026-12-11 dry run); v2 ignores the
+            // v1 `?directory=` param. v1 paths keep `?directory=`.
+            if path.starts_with("/api/") {
+                format!("{base}{path}{sep}location[directory]={}", url_encode(dir))
+            } else {
+                format!("{base}{path}{sep}directory={}", url_encode(dir))
+            }
         }
         None => format!("{base}{path}"),
     }
@@ -344,7 +352,13 @@ fn request_raw(
     let timeout = if method == "GET" { 30 } else { 60 };
     let url = build_url(endpoint, path, directory);
     let agent = agent_for(Some(Duration::from_secs(timeout)), &url);
-    let dir_header = directory.map(str::trim).filter(|d| !d.is_empty());
+    // The directory header is a v1 mechanism; v2 scope travels in the
+    // `location[directory]=` query param (see build_url).
+    let dir_header = if path.starts_with("/api/") {
+        None
+    } else {
+        directory.map(str::trim).filter(|d| !d.is_empty())
+    };
     macro_rules! with_headers {
         ($req:expr) => {{
             let mut req = $req.header("Accept", "application/json");
@@ -507,15 +521,28 @@ fn discover_models_v1(endpoint: &OpenCodeEndpoint) -> Vec<RuntimeModel> {
     models
 }
 
-/// v2 `GET /api/model` returns `{location, data: [Model.Info...]}`. Field
-/// spellings have shifted across 2.x, so read id/provider/name flexibly.
-fn discover_models_v2(endpoint: &OpenCodeEndpoint) -> Vec<RuntimeModel> {
+/// Outcome of v2 model discovery. Empty-after-polling is distinct from a
+/// discovery error: the catalog may genuinely have no models, or may still
+/// be loading past the deadline — either way the probe must say so instead
+/// of reporting a plain "0 models available" success.
+enum ModelDiscovery {
+    Models(Vec<RuntimeModel>),
+    EmptyAfterPoll { attempts: usize, waited: Duration },
+}
+
+/// How long probe polls a cold v2 catalog, and how often. Dry run
+/// 2026-12-11 (2.4.5 and 2.5.1): cold Location answered 0, 0, then 12 at
+/// ~5s; a fresh location on a warm server populated ~2s later. 20s covers
+/// a remote server through a proxy without hanging the probe forever.
+const MODEL_POLL_DEADLINE: Duration = Duration::from_secs(20);
+const MODEL_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+fn parse_models_v2(payload: &Value) -> Result<Vec<RuntimeModel>> {
+    let items = payload["data"].as_array().ok_or_else(|| {
+        bad("OpenCode server model discovery failed: GET /api/model returned no data array")
+    })?;
     let mut models = Vec::new();
-    let Ok(payload) = get_json(endpoint, "/api/model", None) else {
-        return models;
-    };
-    let items = payload["data"].as_array().cloned().unwrap_or_default();
-    for item in &items {
+    for item in items {
         let mid = item["id"]
             .as_str()
             .or_else(|| item["modelID"].as_str())
@@ -552,39 +579,126 @@ fn discover_models_v2(endpoint: &OpenCodeEndpoint) -> Vec<RuntimeModel> {
             provider,
         });
     }
-    models
+    if models.is_empty() && !items.is_empty() {
+        return Err(bad(
+            "OpenCode server model discovery failed: GET /api/model returned entries with no usable model id",
+        ));
+    }
+    Ok(models)
+}
+
+/// v2 `GET /api/model` returns `{location, data: [Model.Info...]}`. The
+/// catalog loads asynchronously per Location (plugins load in the
+/// background; upstream changelog: one-shot clients should poll until the
+/// entry appears, long-lived clients refresh on `model.updated`). Krino's
+/// probe is one-shot, so poll until non-empty or the deadline, return as
+/// soon as it populates, and surface request/parse failures as errors
+/// instead of silently reporting 0 models. A known directory is passed as
+/// `location[directory]=` (see build_url); no directory polls the server
+/// default Location.
+fn discover_models_v2(endpoint: &OpenCodeEndpoint, deadline: Duration, interval: Duration) -> Result<ModelDiscovery> {
+    let started = std::time::Instant::now();
+    let mut attempts = 0usize;
+    loop {
+        attempts += 1;
+        let outcome = request_raw(endpoint, "GET", "/api/model", endpoint.default_workdir.as_deref(), None);
+        // Retryable: catalog still loading (503, a declared /api/model
+        // status), rate limited, or a transient transport failure after
+        // /api/info already answered. Everything else surfaces at once.
+        let retryable_error = match outcome {
+            Ok(raw) if (200..300).contains(&raw.status) => {
+                let payload = raw.json().ok_or_else(|| {
+                    bad("OpenCode server model discovery failed: GET /api/model returned invalid JSON")
+                })?;
+                let models = parse_models_v2(&payload)?;
+                if !models.is_empty() {
+                    return Ok(ModelDiscovery::Models(models));
+                }
+                None
+            }
+            Ok(raw) if matches!(raw.status, 429 | 503) => Some(status_error("GET", "/api/model", &raw)),
+            Ok(raw) => {
+                let e = status_error("GET", "/api/model", &raw);
+                return Err(bad(format!("OpenCode server model discovery failed: {}", e.message)));
+            }
+            Err(e) => Some(e),
+        };
+        let elapsed = started.elapsed();
+        if elapsed >= deadline {
+            return match retryable_error {
+                Some(e) => Err(bad(format!(
+                    "OpenCode server model discovery failed after polling for {}s ({attempts} attempts): {}",
+                    deadline.as_secs(),
+                    e.message
+                ))),
+                None => Ok(ModelDiscovery::EmptyAfterPoll { attempts, waited: elapsed }),
+            };
+        }
+        std::thread::sleep(interval.min(deadline - elapsed));
+    }
 }
 
 /// Probe the server (auto-detecting v1 vs v2) and fetch its live model catalog.
 pub fn probe_and_discover(endpoint: &OpenCodeEndpoint) -> Result<(Value, Vec<RuntimeModel>)> {
+    probe_and_discover_with_poll(endpoint, MODEL_POLL_DEADLINE, MODEL_POLL_INTERVAL)
+}
+
+fn probe_and_discover_with_poll(
+    endpoint: &OpenCodeEndpoint,
+    deadline: Duration,
+    interval: Duration,
+) -> Result<(Value, Vec<RuntimeModel>)> {
     let (version, info) = detect_version(endpoint)?;
     let server_version = info["version"].as_str().unwrap_or("unknown").to_owned();
     let healthy = match version {
         ApiVersion::V1 => info["healthy"].as_bool().unwrap_or(false),
         ApiVersion::V2 => true,
     };
-    let mut models = match version {
-        ApiVersion::V1 => discover_models_v1(endpoint),
-        ApiVersion::V2 => discover_models_v2(endpoint),
+    let (mut models, discovery, empty_poll) = match version {
+        ApiVersion::V1 => (discover_models_v1(endpoint), "ok", None),
+        ApiVersion::V2 => match discover_models_v2(endpoint, deadline, interval)? {
+            ModelDiscovery::Models(models) => (models, "ok", None),
+            ModelDiscovery::EmptyAfterPoll { attempts, waited } => {
+                (Vec::new(), "empty_after_poll", Some((attempts, waited)))
+            }
+        },
     };
     models.sort_by(|a, b| b.free.cmp(&a.free).then_with(|| a.id.cmp(&b.id)));
     models.dedup_by(|a, b| a.id == b.id);
-    let note = format!(
-        "Connected (OpenCode {} {}, {}), {} model{} available.",
-        version.label(),
-        server_version,
-        endpoint.url,
-        models.len(),
-        if models.len() == 1 { "" } else { "s" }
-    );
+    let (ok, ready, note) = match empty_poll {
+        Some((attempts, waited)) => (
+            false,
+            false,
+            format!(
+                "Connected (OpenCode {} {}, {}), but the model catalog was still empty after polling for {:.0}s ({attempts} attempts). It may still be loading, or no models are configured on the server.",
+                version.label(),
+                server_version,
+                endpoint.url,
+                waited.as_secs_f64()
+            ),
+        ),
+        None => (
+            healthy,
+            healthy,
+            format!(
+                "Connected (OpenCode {} {}, {}), {} model{} available.",
+                version.label(),
+                server_version,
+                endpoint.url,
+                models.len(),
+                if models.len() == 1 { "" } else { "s" }
+            ),
+        ),
+    };
     Ok((
         json!({
-            "ok": healthy,
+            "ok": ok,
             "connected": true,
-            "ready": healthy,
+            "ready": ready,
             "version": server_version,
             "api_version": version.label(),
             "model_count": models.len(),
+            "model_discovery": discovery,
             "note": note,
         }),
         models,
@@ -859,8 +973,10 @@ pub fn run_server_turn(
     if let Some(auth) = &req.endpoint.auth_header {
         sse_req = sse_req.header("Authorization", auth);
     }
-    if let Some(dir) = req.directory.map(str::trim).filter(|d| !d.is_empty()) {
-        sse_req = sse_req.header("x-opencode-directory", dir);
+    if version == ApiVersion::V1 {
+        if let Some(dir) = req.directory.map(str::trim).filter(|d| !d.is_empty()) {
+            sse_req = sse_req.header("x-opencode-directory", dir);
+        }
     }
     let mut sse_resp = sse_req
         .call()
@@ -1384,6 +1500,123 @@ mod tests {
         assert_eq!(models[0].id, "opencode/big-pickle");
         assert_eq!(models[1].id, "acme/pro-model");
         let _ = handle.join();
+    }
+
+    #[test]
+    fn probe_v2_polls_model_catalog_until_it_populates() {
+        // Dry run 2026-12-11 (2.4.5 + 2.5.1): cold Location answers
+        // GET /api/model 200 count 0, 0, then 12 as plugins load async.
+        // Krino is a one-shot client, so probe must poll, not single-shot.
+        let mut model_calls = 0usize;
+        let (port, seen, handle) = mock_server(4, move |first, _| {
+            if first.starts_with("GET /api/info") {
+                (200, "application/json", r#"{"version":"2.4.5"}"#.into())
+            } else if first.starts_with("GET /api/model") {
+                model_calls += 1;
+                if model_calls < 3 {
+                    (200, "application/json", r#"{"location":{"directory":"/remote/repo dir"},"data":[]}"#.into())
+                } else {
+                    let items: Vec<String> = (0..12)
+                        .map(|i| format!(r#"{{"id":"model-{i}","providerID":"opencode","name":"Model {i}","cost":{{"input":0,"output":0}}}}"#))
+                        .collect();
+                    (200, "application/json", format!(r#"{{"location":{{"directory":"/remote/repo dir"}},"data":[{}]}}"#, items.join(",")))
+                }
+            } else {
+                (404, "application/json", "{}".into())
+            }
+        });
+        let ep = OpenCodeEndpoint {
+            url: format!("http://127.0.0.1:{port}"),
+            auth_header: None,
+            default_workdir: Some("/remote/repo dir".into()),
+        };
+        let (probe, models) = probe_and_discover_with_poll(&ep, Duration::from_secs(5), Duration::from_millis(10)).unwrap();
+        assert_eq!(probe["ok"], true);
+        assert_eq!(probe["model_count"], 12);
+        assert_eq!(probe["model_discovery"], "ok");
+        assert_eq!(models.len(), 12);
+        let _ = handle.join();
+        let reqs = seen.lock().unwrap().join("\n---\n");
+        // v2 location is deep-object location[directory]=, not ?directory=
+        // (ignored by v2 per dry run), and no v1 directory header on v2 calls.
+        assert!(reqs.contains("GET /api/model?location[directory]=/remote/repo%20dir"), "{reqs}");
+        assert!(!reqs.contains("?directory="), "{reqs}");
+        assert!(!reqs.to_ascii_lowercase().contains("x-opencode-directory"), "{reqs}");
+    }
+
+    #[test]
+    fn probe_v2_surfaces_model_discovery_errors_and_retries_503() {
+        // 503 is a declared /api/model status while catalog loads: retry it.
+        let mut model_calls = 0usize;
+        let (port, _seen, handle) = mock_server(3, move |first, _| {
+            if first.starts_with("GET /api/info") {
+                (200, "application/json", r#"{"version":"2.4.5"}"#.into())
+            } else if first.starts_with("GET /api/model") {
+                model_calls += 1;
+                if model_calls == 1 {
+                    (503, "application/json", r#"{"message":"catalog loading"}"#.into())
+                } else {
+                    (200, "application/json", r#"{"location":{"directory":"/workspace"},"data":[{"id":"big-pickle","providerID":"opencode","name":"Big Pickle","cost":{"input":0,"output":0}}]}"#.into())
+                }
+            } else {
+                (404, "application/json", "{}".into())
+            }
+        });
+        let (probe, models) =
+            probe_and_discover_with_poll(&endpoint(port), Duration::from_secs(5), Duration::from_millis(10)).unwrap();
+        assert_eq!(probe["model_count"], 1);
+        assert_eq!(models.len(), 1);
+        let _ = handle.join();
+
+        // A hard discovery failure must surface, never become probe-ok 0 models.
+        let (port, _seen, handle) = mock_server(2, |first, _| {
+            if first.starts_with("GET /api/info") {
+                (200, "application/json", r#"{"version":"2.4.5"}"#.into())
+            } else {
+                (500, "application/json", r#"{"message":"model catalog exploded"}"#.into())
+            }
+        });
+        let err = probe_and_discover_with_poll(&endpoint(port), Duration::from_secs(5), Duration::from_millis(10)).unwrap_err();
+        assert!(err.message.contains("model discovery"), "{}", err.message);
+        assert!(err.message.contains("500"), "{}", err.message);
+        assert!(err.message.contains("model catalog exploded"), "{}", err.message);
+        let _ = handle.join();
+
+        // Malformed catalog shape is an error too, not an empty catalog.
+        let (port, _seen, handle) = mock_server(2, |first, _| {
+            if first.starts_with("GET /api/info") {
+                (200, "application/json", r#"{"version":"2.4.5"}"#.into())
+            } else {
+                (200, "application/json", r#"{"location":{"directory":"/workspace"}}"#.into())
+            }
+        });
+        let err = probe_and_discover_with_poll(&endpoint(port), Duration::from_secs(5), Duration::from_millis(10)).unwrap_err();
+        assert!(err.message.contains("model discovery"), "{}", err.message);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn probe_v2_empty_catalog_after_polling_is_reported_honestly() {
+        // Attempt count is timing-dependent (sleep overshoot), so serve
+        // generously and do not join the mock thread.
+        let (port, _seen, _handle) = mock_server(20, |first, _| {
+            if first.starts_with("GET /api/info") {
+                (200, "application/json", r#"{"version":"2.4.5"}"#.into())
+            } else if first.starts_with("GET /api/model") {
+                (200, "application/json", r#"{"location":{"directory":"/workspace"},"data":[]}"#.into())
+            } else {
+                (404, "application/json", "{}".into())
+            }
+        });
+        let (probe, models) =
+            probe_and_discover_with_poll(&endpoint(port), Duration::from_millis(120), Duration::from_millis(40)).unwrap();
+        assert_eq!(probe["connected"], true);
+        assert_eq!(probe["ok"], false);
+        assert_eq!(probe["ready"], false);
+        assert_eq!(probe["model_count"], 0);
+        assert_eq!(probe["model_discovery"], "empty_after_poll");
+        assert!(probe["note"].as_str().unwrap_or("").contains("still empty after polling"), "{probe}");
+        assert!(models.is_empty());
     }
 
     #[test]
