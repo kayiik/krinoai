@@ -86,6 +86,10 @@ pub struct AcpTurnOutcome {
     pub final_text: String,
     pub exit_code: Option<i64>,
     pub aborted: bool,
+    /// Terminal provider/stream error that ended the turn, if any.
+    /// Carried so the caller can record it (RUN_ERROR event + audit)
+    /// instead of the session silently staying `running`.
+    pub error: Option<String>,
 }
 
 /// Normalize one ACP `session/update` payload into Krino AG-UI events + activity summary.
@@ -241,6 +245,17 @@ pub fn run_acp_turn(
                 }
                 Err(e) => return Err(e),
             };
+            // A JSON-RPC error with no id is a notification, not a
+            // response to a request in flight: a provider stream that
+            // died (e.g. OpenCode's "Free usage limit reached") is
+            // reported this way, and ignoring it left the session
+            // hanging in `running` until the prompt timeout.
+            if msg.get("error").is_some() && msg.get("id").is_none() {
+                let m = msg["error"]["message"]
+                    .as_str()
+                    .unwrap_or("ACP stream error");
+                return Err(bad(format!("ACP stream error: {m}")));
+            }
             // Client-bound RPC request (e.g. session/request_permission)
             if msg.get("method").is_some() && msg.get("id").is_some() {
                 let req_method = msg["method"].as_str().unwrap_or("");
@@ -263,6 +278,20 @@ pub fn run_acp_turn(
             // Streaming session/update notification
             if msg["method"].as_str() == Some("session/update") {
                 let update = &msg["params"]["update"];
+                // A provider error delivered as an update (not as the
+                // prompt response) is terminal: the turn cannot
+                // continue past it. A failed *tool* call is not a
+                // turn error — it arrives as tool_call_update with a
+                // status, not as an error object.
+                let update_kind = update["sessionUpdate"].as_str().unwrap_or("");
+                if update_kind == "error" || (update_kind != "tool_call_update" && update.get("error").is_some()) {
+                    let m = update["error"]["message"]
+                        .as_str()
+                        .or_else(|| update["error"].as_str())
+                        .or_else(|| update["message"].as_str())
+                        .unwrap_or("The provider reported an error");
+                    return Err(bad(format!("ACP stream error: {m}")));
+                }
                 if update["sessionUpdate"].as_str() == Some("agent_message_chunk") {
                     if let Some(chunk) = update["content"]["text"]
                         .as_str()
@@ -382,8 +411,28 @@ pub fn run_acp_turn(
     let _ = child.wait();
     let _ = reader.join();
 
-    match prompt_result {
-        Ok(_) => {
+    // A prompt response with stopReason "error" is a failed turn,
+    // not a finished one: the provider died (e.g. the free-limit
+    // stream error) and the agent produced no usable result. It
+    // must surface as a failure, never as exit 0 / "Finished".
+    let prompt_error = if was_aborted {
+        None
+    } else {
+        match &prompt_result {
+            Ok(result) if result["stopReason"].as_str() == Some("error") => Some(
+                result["error"]["message"]
+                    .as_str()
+                    .or_else(|| result["message"].as_str())
+                    .unwrap_or("The provider reported an error and the turn stopped")
+                    .to_owned(),
+            ),
+            Ok(_) => None,
+            Err(err) => Some(err.message.clone()),
+        }
+    };
+
+    match prompt_error {
+        None => {
             sink(
                 vec![json!({"type": "RUN_FINISHED", "threadId": req.krino_session, "runId": req.run_id.to_string(), "result": {"exitCode": 0}})],
                 Some("Finished".into()),
@@ -393,12 +442,13 @@ pub fn run_acp_turn(
                 final_text: pending_text,
                 exit_code: Some(0),
                 aborted: was_aborted,
+                error: None,
             })
         }
-        Err(err) => {
+        Some(message) => {
             if !was_aborted {
                 sink(
-                    vec![json!({"type": "RUN_ERROR", "message": err.message})],
+                    vec![json!({"type": "RUN_ERROR", "message": message})],
                     Some("Failed".into()),
                 );
             }
@@ -407,6 +457,7 @@ pub fn run_acp_turn(
                 final_text: pending_text,
                 exit_code: Some(1),
                 aborted: was_aborted,
+                error: Some(message),
             })
         }
     }
@@ -483,6 +534,112 @@ for line in sys.stdin:
         assert!(events.iter().any(|e| e["type"] == "TOOL_CALL_START"));
         assert!(events.iter().any(|e| e["type"] == "TOOL_CALL_RESULT" && e["success"] == true));
         assert!(events.iter().any(|e| e["type"] == "TEXT_MESSAGE_CONTENT" && e["delta"] == "Done from ACP"));
+        assert!(events.iter().any(|e| e["type"] == "RUN_FINISHED"));
+    }
+
+    fn fake_acp_child(script: &str) -> Option<Child> {
+        if Command::new("python").arg("--version").output().is_err() {
+            return None;
+        };
+        Some(
+            Command::new("python")
+                .args(["-u", "-c", script])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    fn acp_turn_with_fake(script: &str) -> Option<(AcpTurnOutcome, Vec<Value>)> {
+        let mut events = Vec::new();
+        let out = run_acp_turn(
+            fake_acp_child(script)?,
+            AcpTurnRequest {
+                krino_session: "s-acp",
+                run_id: 1,
+                cwd: ".",
+                prompt: "Hello",
+                existing_external_id: None,
+                mcp_servers: vec![],
+            },
+            None,
+            |_| {},
+            |_| {},
+            |ev, _| events.extend(ev),
+        )
+        .unwrap();
+        Some((out, events))
+    }
+
+    const ACP_HANDSHAKE: &str = r#"
+import json, sys
+def reply(mid, result):
+    print(json.dumps({"jsonrpc":"2.0","id":mid,"result":result}), flush=True)
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    mid = msg.get("id")
+    if m == "initialize":
+        reply(mid, {"protocolVersion":1})
+    elif m == "session/new":
+        reply(mid, {"sessionId":"ses_acp_1"})
+    elif m == "session/prompt":
+"#;
+
+    #[test]
+    fn acp_provider_error_stop_reason_fails_the_turn_with_the_provider_message() {
+        // N4: OpenCode's free-limit stream error used to leave the
+        // session `running` with nothing surfaced. A prompt response
+        // with stopReason "error" is a failed turn, not a finish.
+        let script = format!(
+            r#"{ACP_HANDSHAKE}
+        reply(mid, {{"stopReason":"error","error":{{"message":"AI_APICallError: Free usage limit reached"}}}})
+        break
+"#
+        );
+        let Some((out, events)) = acp_turn_with_fake(&script) else { return; };
+        assert_eq!(out.exit_code, Some(1));
+        assert!(out.error.as_deref().unwrap_or("").contains("Free usage limit reached"), "error: {:?}", out.error);
+        assert!(events.iter().any(|e| e["type"] == "RUN_ERROR" && e["message"].as_str().unwrap_or("").contains("Free usage limit reached")));
+        assert!(!events.iter().any(|e| e["type"] == "RUN_FINISHED"));
+    }
+
+    #[test]
+    fn acp_error_notification_during_prompt_fails_the_turn_promptly() {
+        // N4: a JSON-RPC error notification (no id) mid-prompt must
+        // end the turn at once — ignoring it hung until the 1h
+        // prompt timeout while the session displayed as running.
+        let script = format!(
+            r#"{ACP_HANDSHAKE}
+        print(json.dumps({{"jsonrpc":"2.0","error":{{"code":-32000,"message":"AI_APICallError: Free usage limit reached"}}}}), flush=True)
+        import time; time.sleep(30)
+        break
+"#
+        );
+        let start = std::time::Instant::now();
+        let Some((out, events)) = acp_turn_with_fake(&script) else { return; };
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "error notification must fail fast, not wait out the prompt");
+        assert_eq!(out.exit_code, Some(1));
+        assert!(out.error.as_deref().unwrap_or("").contains("Free usage limit reached"), "error: {:?}", out.error);
+        assert!(events.iter().any(|e| e["type"] == "RUN_ERROR"));
+    }
+
+    #[test]
+    fn acp_failed_tool_call_is_not_a_turn_error() {
+        // The error-notification detection must not mistake a failed
+        // tool call (status failed, rawOutput) for a dead provider.
+        let script = format!(
+            r#"{ACP_HANDSHAKE}
+        print(json.dumps({{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"tool_call_update","toolCallId":"tc1","status":"failed","rawOutput":"boom"}}}}}}), flush=True)
+        reply(mid, {{"stopReason":"end_turn"}})
+        break
+"#
+        );
+        let Some((out, events)) = acp_turn_with_fake(&script) else { return; };
+        assert_eq!(out.exit_code, Some(0));
+        assert!(out.error.is_none());
         assert!(events.iter().any(|e| e["type"] == "RUN_FINISHED"));
     }
 }

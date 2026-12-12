@@ -1329,17 +1329,22 @@ impl Runner {
         Ok(())
     }
 
-    fn attach_live(&self, session: &str, run_id: i64, deadline: Option<i64>) -> Result<()> {
+    /// Attach a live (non-native-job) run: the `release` closure runs
+    /// inside the activation gate, exactly like [`attach`]'s resume —
+    /// a suspended child is only released once activation succeeds,
+    /// so a held launch never execs. Server/relay launches release
+    /// nothing and pass `|| Ok(())`.
+    fn attach_live<T>(&self, session: &str, run_id: i64, deadline: Option<i64>, release: impl FnOnce() -> Result<T>) -> Result<T> {
         let mut procs = self.procs.lock().unwrap();
         let stopped = self.stopping.lock().unwrap().contains(session);
         if stopped || !procs.get(session).is_some_and(|p| p.run_id == 0) {
             return Err(conflict("SESSION_STOPPED", "The session was stopped before it started"));
         }
-        self.store.activate_run(session, run_id, false, || Ok(()))?;
+        let released = self.store.activate_run(session, run_id, false, release)?;
         let p = procs.get_mut(session).unwrap();
         p.run_id = run_id;
         p.deadline = deadline;
-        Ok(())
+        Ok(released)
     }
 
     fn set_live_control(&self, session: &str, run_id: i64, control: Arc<dyn runtime::LiveControl>) {
@@ -1347,6 +1352,71 @@ impl Runner {
         if let Some(p) = procs.get_mut(session).filter(|p| p.run_id == run_id) {
             p.live_control = Some(control);
         }
+    }
+
+    /// N2: file paths a mission brief (or done_when) names as its
+    /// deliverable, e.g. `relay-hello2.txt` or `src/main.rs`. The
+    /// zero-MCP auto-report verifies these exist before marking the
+    /// task done; a run that merely says "DONE" must not complete a
+    /// mission whose file was never created. Conservative on purpose:
+    /// prose words, versions (`v1.2`), URLs and absolute paths are
+    /// not deliverables, and a brief naming no file verifies nothing
+    /// (the auto-report then behaves as before).
+    fn deliverable_names(brief: &str, done_when: Option<&str>) -> Vec<String> {
+        fn looks_like_file(token: &str) -> Option<String> {
+            let token = token.trim_matches(|c: char| matches!(c, '`' | '"' | '\'' | '(' | '[' | '{' | '<'));
+            let token = token.trim_end_matches(|c: char| matches!(c, '`' | '"' | '\'' | '.' | ',' | ';' | ':' | ')' | ']' | '}' | '>'));
+            if token.is_empty() || token.len() > 256 || token.contains("://") || token.contains('\\') || token.contains('\0') {
+                return None;
+            }
+            if token.starts_with('/') || token.starts_with('~') || token.starts_with('.') {
+                return None;
+            }
+            if !token.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b)) {
+                return None;
+            }
+            if token.split('/').any(|part| part.is_empty() || part == "..") {
+                return None;
+            }
+            let last = token.rsplit('/').next().unwrap_or(token);
+            let Some(dot) = last.rfind('.') else { return None };
+            let (stem, ext) = (&last[..dot], &last[dot + 1..]);
+            if stem.is_empty() || ext.len() < 2 || ext.len() > 10 || !ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return None;
+            }
+            Some(token.to_owned())
+        }
+        let mut text = brief.to_owned();
+        if let Some(dw) = done_when {
+            text.push('\n');
+            text.push_str(dw);
+        }
+        let mut names: Vec<String> = Vec::new();
+        let mut push = |name: String| {
+            if names.len() < 8 && !names.contains(&name) {
+                names.push(name);
+            }
+        };
+        // Backticked spans first: `relay-hello2.txt`.
+        let mut rest = text.as_str();
+        while let Some(start) = rest.find('`') {
+            let after = &rest[start + 1..];
+            match after.find('`') {
+                Some(end) => {
+                    if let Some(name) = looks_like_file(&after[..end]) {
+                        push(name);
+                    }
+                    rest = &after[end + 1..];
+                }
+                None => break,
+            }
+        }
+        for token in text.split_whitespace() {
+            if let Some(name) = looks_like_file(token) {
+                push(name);
+            }
+        }
+        names
     }
 
     fn format_deliverables_note(artifacts: &[(ArtifactRow, Option<PathBuf>)], inline_bytes: &[(ArtifactRow, Vec<u8>)]) -> String {
@@ -1478,7 +1548,13 @@ impl Runner {
             cleanup_cfg(&opencode_cfg);
             return Err(self.reject_startup(run_id, e, &exe));
         }
-        let mut cmd = Command::new(&exe);
+        // N6: ACP launches get the same suspension guarantee as
+        // native launches (13e97d3): the child stops itself before
+        // execing the agent and only runs once activation releases
+        // it, so a held ACP launch cannot exec early. (On Windows
+        // spawn_suspended applies CREATE_NO_WINDOW | CREATE_SUSPENDED
+        // itself, so the manual creation flag is gone too.)
+        let mut cmd = process::suspended_command(&exe);
         if is_opencode {
             cmd.arg("acp");
         } else if let Some(args) = rt.config["args"].as_array() {
@@ -1490,11 +1566,6 @@ impl Runner {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
         if let Some((runtime_dir, cfg_path)) = &opencode_cfg {
             runtime::apply_opencode_runtime_env(&mut cmd, runtime_dir, cfg_path);
         }
@@ -1513,8 +1584,8 @@ impl Runner {
         for (k, v) in self.github_env(input)? {
             cmd.env(k, v);
         }
-        let child = match cmd.spawn() {
-            Ok(c) => c,
+        let suspended = match process::spawn_suspended(&mut cmd, false, true) {
+            Ok(suspended) => suspended,
             Err(e) => {
                 self.tokens.revoke(&token);
                 cleanup_cfg(&opencode_cfg);
@@ -1522,11 +1593,44 @@ impl Runner {
             }
         };
         let deadline = input.schedule.as_ref().and_then(|sc| sc.max_minutes()).map(|m| now_ms() + m * 60_000);
-        if let Err(e) = self.attach_live(&s.id, run_id, deadline) {
-            self.tokens.revoke(&token);
-            cleanup_cfg(&opencode_cfg);
-            return Err(self.reject_startup(run_id, e, &exe));
+        // Test hook at the same point as the native path's
+        // before_release: a stop landing between spawn and
+        // activation must abandon the suspended child unrun.
+        #[cfg(test)]
+        {
+            let hook = self.before_release.lock().unwrap().take();
+            if let Some(hook) = hook { hook(&cmd); }
         }
+        // The release closure runs inside the activation gate: the
+        // child only starts once the run is activated, and a failed
+        // activation abandons it without it ever running (N6).
+        let mut suspended = Some(suspended);
+        let owned = match self.attach_live(&s.id, run_id, deadline, || {
+            suspended.take().unwrap().resume().map_err(|e| internal(e.to_string()))
+        }) {
+            Ok(owned) => owned,
+            Err(e) => {
+                if let Some(suspended) = suspended {
+                    suspended.abandon();
+                }
+                self.tokens.revoke(&token);
+                cleanup_cfg(&opencode_cfg);
+                return Err(self.reject_startup(run_id, e, &exe));
+            }
+        };
+        // Keep the job so stop/shutdown can terminate the whole tree,
+        // like native runs; the ACP driver takes the plain child.
+        let job = owned.job.clone();
+        let child = match process::into_std_child(owned.child) {
+            Some(child) => child,
+            None => {
+                job.terminate();
+                self.tokens.revoke(&token);
+                cleanup_cfg(&opencode_cfg);
+                return Err(self.reject_startup(run_id, internal("ACP launch did not produce a plain child process"), &exe));
+            }
+        };
+        self.procs.lock().unwrap().get_mut(&s.id).map(|p| p.job = Some(job));
         let _ = self.store.set_run_pid(run_id, child.id());
         let _ = self.store.add_event(Some(&s.id), Some(run_id), json!({"type": "CUSTOM", "name": "krino.prompt",
             "value": {"kind": kind, "text": prompt_text, "permissions": recorded}}));
@@ -1573,7 +1677,7 @@ impl Runner {
                 let _ = std::fs::remove_file(p);
             }
             let (code, err_text) = match outcome {
-                Ok(out) => (out.exit_code, String::new()),
+                Ok(out) => (out.exit_code, out.error.unwrap_or_default()),
                 Err(e) => (Some(1), e.message),
             };
             if let Err(e) = me.finish(&sid, run_id, code, &err_text) {
@@ -1655,7 +1759,7 @@ impl Runner {
             return Err(self.reject_startup(run_id, e, std::path::Path::new(&endpoint.url)));
         }
         let deadline = input.schedule.as_ref().and_then(|sc| sc.max_minutes()).map(|m| now_ms() + m * 60_000);
-        if let Err(e) = self.attach_live(&s.id, run_id, deadline) {
+        if let Err(e) = self.attach_live(&s.id, run_id, deadline, || Ok(())) {
             return Err(self.reject_startup(run_id, e, std::path::Path::new(&endpoint.url)));
         }
         let _ = self.store.add_event(Some(&s.id), Some(run_id), json!({"type": "CUSTOM", "name": "krino.prompt",
@@ -1714,9 +1818,37 @@ impl Runner {
                             refs.push(json!({"kind": "file", "label": format!("Patch artifact {}", art.id), "value": art.name}));
                         }
                     }
+                    // N2: verify the brief-named deliverable exists
+                    // on the server host before auto-reporting done —
+                    // same rule as the relay path (a run that says
+                    // DONE without creating the file fails instead of
+                    // completing the mission). A brief naming no file
+                    // verifies nothing.
+                    let mut verify_error: Option<String> = None;
+                    if out.exit_code == Some(0) && !out.aborted {
+                        if let Some(tid) = task_id {
+                            if let Ok(task) = me.store.task(tid) {
+                                if task.status == "active" {
+                                    for name in Self::deliverable_names(&task.brief, task.done_when.as_deref()) {
+                                        match opencode_server::file_exists(&endpoint, &name, remote_dir.as_deref()) {
+                                            Ok(true) => {}
+                                            Ok(false) => {
+                                                verify_error = Some(format!("claimed deliverable {name} not found on the OpenCode server host"));
+                                                break;
+                                            }
+                                            Err(e) => {
+                                                verify_error = Some(format!("could not verify claimed deliverable {name} on the OpenCode server host: {}", e.message));
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     // Outbound-only zero-MCP completion: if the mission is still active and the turn
                     // completed with a substantive answer, record its report automatically.
-                    if out.exit_code == Some(0) && !out.aborted && !out.final_text.trim().is_empty() {
+                    if out.exit_code == Some(0) && !out.aborted && verify_error.is_none() && !out.final_text.trim().is_empty() {
                         if let Some(tid) = task_id {
                             if let Ok(task) = me.store.task(tid) {
                                 if task.status == "active" {
@@ -1736,7 +1868,10 @@ impl Runner {
                             }
                         }
                     }
-                    (out.exit_code, String::new())
+                    match verify_error {
+                        Some(message) => (Some(1), message),
+                        None => (out.exit_code, out.error.unwrap_or_default()),
+                    }
                 }
                 Err(e) => (Some(1), e.message),
             };
@@ -1822,9 +1957,13 @@ impl Runner {
             }
         }
         // Zero-MCP first cut: there is no separate system channel
-        // on the relay, so the agent's system prompt is inlined at
-        // the top of the turn prompt (the profile files carry the
-        // same instructions for CLIs that read them).
+        // on the relay, so the agent's system prompt is inlined in
+        // the turn prompt (the profile files carry the same
+        // instructions for CLIs that read them). N3: the brief goes
+        // FIRST — the v1 relay protocol is first-line-only for the
+        // prompt, so a CLI that only reads line 1 must see the
+        // mission, not the "# Relay Writer" profile header. The
+        // profile header and instructions follow after the brief.
         if let Some(p) = &input.profile {
             let mut body = format!("# {}\n\n{}\n", p.agent.name, p.agent.role);
             if !p.agent.instructions.trim().is_empty() {
@@ -1832,7 +1971,7 @@ impl Runner {
                 body.push_str(&p.agent.instructions);
                 body.push('\n');
             }
-            prompt_text = format!("{body}\n\n{prompt_text}");
+            prompt_text = format!("{prompt_text}\n\n{body}");
         }
         let settings = &input.settings;
         let grants = &input.grants;
@@ -1975,19 +2114,29 @@ impl Runner {
         // configuration is unavailable"). Native paths record `files`
         // only for config that lives on this host; the ACP and
         // OpenCode-server launches already record `files: []`.
+        // N1: the relay child is already running at this point, so
+        // abandoning the run without telling the relay orphans it
+        // (two orphan relay-cli.sh processes had to be killed by hand
+        // after the T-2 hold). Abort best-effort on every
+        // post-dispatch failure below.
+        let abort_dispatched = || {
+            let _ = relay_client::abort_run(&endpoint, &dispatched.relay_run_id);
+        };
         let prepared = json!({"ceilings": input.ceilings, "runtime": rt.id, "driver": "relay", "relay": endpoint.url,
             "relay_run_id": dispatched.relay_run_id, "permissions": recorded, "allow_publish": false, "interactive": false,
             "files": [],
             "relay_files": dispatched.file_hashes.iter().map(|f| json!({"path": f.path, "sha256": f.sha256})).collect::<Vec<_>>(),
             "lease_digest": lease_token.as_ref().map(|t| sha256_hex(t))});
         if let Err(e) = self.store.record_prepared_native_run(run_id, &prepared) {
+            abort_dispatched();
             if let Some(t) = &lease_token {
                 self.store.drop_relay_lease(t);
             }
             return Err(self.reject_startup(run_id, e, std::path::Path::new(&endpoint.url)));
         }
         let deadline = input.schedule.as_ref().and_then(|sc| sc.max_minutes()).map(|m| now_ms() + m * 60_000);
-        if let Err(e) = self.attach_live(&s.id, run_id, deadline) {
+        if let Err(e) = self.attach_live(&s.id, run_id, deadline, || Ok(())) {
+            abort_dispatched();
             if let Some(t) = &lease_token {
                 self.store.drop_relay_lease(t);
             }
@@ -2006,6 +2155,12 @@ impl Runner {
         let relay_run_id = dispatched.relay_run_id.clone();
         let remote_dir_for_turn = remote_dir.clone();
         std::thread::spawn(move || {
+            // N1: a stop that landed between activation and this
+            // thread starting has no live control to abort through
+            // yet — abort the relay child directly so it cannot run on.
+            if me.stopping.lock().unwrap().contains(&sid) {
+                let _ = relay_client::abort_run(&endpoint, &relay_run_id);
+            }
             let outcome = relay_client::run_relay_turn(
                 relay_client::RelayTurnRequest {
                     endpoint: &endpoint,
@@ -2044,9 +2199,37 @@ impl Runner {
                             refs.push(json!({"kind": "file", "label": format!("Patch artifact {}", art.id), "value": art.name}));
                         }
                     }
+                    // N2: verify the brief-named deliverable exists
+                    // on the relay host before auto-reporting done. A
+                    // run that says DONE without creating the file
+                    // fails instead of completing the mission (T-3
+                    // reported done while relay-hello2.txt did not
+                    // exist). A brief naming no file verifies nothing.
+                    let mut verify_error: Option<String> = None;
+                    if out.exit_code == Some(0) && !out.aborted {
+                        if let Some(tid) = task_id {
+                            if let Ok(task) = me.store.task(tid) {
+                                if task.status == "active" {
+                                    for name in Self::deliverable_names(&task.brief, task.done_when.as_deref()) {
+                                        match relay_client::relay_file_exists(&endpoint, &relay_run_id, &name) {
+                                            Ok(true) => {}
+                                            Ok(false) => {
+                                                verify_error = Some(format!("claimed deliverable {name} not found on the relay host"));
+                                                break;
+                                            }
+                                            Err(e) => {
+                                                verify_error = Some(format!("could not verify claimed deliverable {name} on the relay host: {}", e.message));
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     // Outbound-only zero-MCP completion: if the mission is still active and the turn
                     // completed with a substantive answer, record its report automatically.
-                    if out.exit_code == Some(0) && !out.aborted && !out.final_text.trim().is_empty() {
+                    if out.exit_code == Some(0) && !out.aborted && verify_error.is_none() && !out.final_text.trim().is_empty() {
                         if let Some(tid) = task_id {
                             if let Ok(task) = me.store.task(tid) {
                                 if task.status == "active" {
@@ -2066,9 +2249,18 @@ impl Runner {
                             }
                         }
                     }
-                    (out.exit_code, String::new())
+                    match verify_error {
+                        Some(message) => (Some(1), message),
+                        None => (out.exit_code, out.error.unwrap_or_default()),
+                    }
                 }
-                Err(e) => (Some(1), e.message),
+                Err(e) => {
+                    // The turn itself failed to stream (the relay may
+                    // still have a live child): abort it rather than
+                    // leaving an orphan behind (N1).
+                    let _ = relay_client::abort_run(&endpoint, &relay_run_id);
+                    (Some(1), e.message)
+                }
             };
             // The lease dies with the run, whatever the outcome.
             if let Some(t) = &lease_token {
@@ -2145,6 +2337,12 @@ impl Runner {
         if !ok && !stopped && !steered && !stderr.trim().is_empty() {
             let _ = self.store.add_event(Some(id), Some(run_id), json!({"type": "RUN_ERROR",
                 "message": first_line(stderr.trim(), 300), "code": code}));
+            // The failure must be visible in the audit log with the
+            // provider's own text, not only in the session timeline:
+            // a dead provider stream used to leave the session
+            // displaying as `running` with nothing anywhere.
+            let _ = self.store.audit("krino", "run.failed", id,
+                &format!("run {run_id} failed: {}", first_line(stderr.trim(), 300)));
         }
         if let Some(sc) = s.schedule_id.as_ref().filter(|_| !steered) {
             self.store.schedule_result(sc, ok || stopped)?;
@@ -2727,6 +2925,13 @@ mod tests {
             events.iter().any(|e| e.contains("TEXT_MESSAGE_CONTENT") && e.contains("Done:")),
             "events: {events:?}"
         );
+        // N3: the brief is the prompt's first stdin line — the fake
+        // CLI echoes line 1, so it must be the mission line, not
+        // the "# Relay Writer" profile header.
+        assert!(
+            events.iter().any(|e| e.contains("TEXT_MESSAGE_CONTENT") && e.contains("Done: Mission T-")),
+            "first stdin line must be the brief: {events:?}"
+        );
         assert!(events.iter().any(|e| e.contains("RUN_FINISHED")));
         // The relay edit landed and the diff became a patch artifact.
         assert!(std::fs::read_to_string(repo.join("main.rs")).unwrap().contains("// relay edit"));
@@ -2872,6 +3077,307 @@ mod tests {
         // The session now runs in the relay worktree.
         assert_eq!(r.store.session(&s.id).unwrap().workspace, worktree.to_string_lossy());
         assert_eq!(r.store.task(task.id).unwrap().status, "done");
+        server.abort();
+        drop(rt_tokio);
+    }
+
+    #[test]
+    fn relay_zero_mcp_report_does_not_complete_without_the_claimed_deliverable() {
+        // N2 (T-3): a relay turn that replies DONE without creating
+        // the brief-named file must not auto-report the mission done.
+        // The run fails with the missing deliverable named, the task
+        // stays active, and the session needs the operator.
+        let relay_dir = tempfile::tempdir().unwrap();
+        let relay_root = relay_dir.path().join("relay-state");
+        let relay_store = crate::store::Store::open(&relay_root).unwrap();
+        let (relay_key, _) = crate::auth::generate_relay_key(&relay_store, "main-test").unwrap();
+        let relay_state = crate::relay::server::RelayState::new(
+            relay_store.clone(),
+            relay_root.clone(),
+            crate::relay::server::relay_id(&relay_store).unwrap(),
+        );
+        let rt_tokio = tokio::runtime::Runtime::new().unwrap();
+        let listener = rt_tokio
+            .block_on(tokio::net::TcpListener::bind(("127.0.0.1", 0)))
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = rt_tokio.spawn(crate::relay::server::serve_relay_on(listener, relay_state));
+
+        let (r, dir) = queue_fixture();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        // Fake CLI: reads the prompt's first line, claims DONE, and
+        // creates nothing — the stand-in shape from live T-3.
+        let fake = dir.path().join("fake-cli.sh");
+        std::fs::write(&fake, "#!/bin/sh\nIFS= read -r line\necho \"DONE\"\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let runtime = r
+            .store
+            .create_runtime(
+                &json!({"name": "Relay Box", "driver": "relay", "config": {
+                    "url": format!("http://127.0.0.1:{port}"),
+                    "secret": relay_key,
+                    "cli": fake.to_string_lossy(),
+                    "default_workdir": repo.to_string_lossy(),
+                }}),
+                "operator",
+            )
+            .unwrap();
+        let task = r
+            .store
+            .create_tasks(vec![NewTask {
+                workspace: repo.to_string_lossy().to_string(),
+                title: "Write the greeting file".into(),
+                brief: "Create relay-hello2.txt in the workspace with a greeting.".into(),
+                done_when: Some("relay-hello2.txt exists with a greeting.".into()),
+                priority: "p2".into(),
+                created_by: "operator".into(),
+                ..Default::default()
+            }])
+            .unwrap()
+            .remove(0);
+        r.store
+            .db()
+            .execute("UPDATE tasks SET status='active' WHERE id=?1", rusqlite::params![task.id])
+            .unwrap();
+        let s = r
+            .store
+            .create_session(NewSession {
+                id: None,
+                name: "relay-lead".into(),
+                workspace: repo.to_string_lossy().to_string(),
+                origin: "launched".into(),
+                tool: runtime.id.clone(),
+                model: None,
+                permissions: "guarded".into(),
+                parent_id: None,
+                task_id: Some(task.id),
+                schedule_id: None,
+                env: None,
+                prompt: None,
+                agent_id: Some("writer".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        r.store.take_pending(&s.id).unwrap();
+        r.launch(&s.id, "start", "Write the greeting file", false, None).unwrap();
+
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while r.is_running(&s.id) && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!r.is_running(&s.id), "relay run must finish");
+        assert!(!repo.join("relay-hello2.txt").exists(), "the stand-in must not create the file");
+        assert_eq!(r.store.task(task.id).unwrap().status, "active", "unverified mission must not report done");
+        let runs = r.store.runs(&s.id).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].exit_code, Some(1), "unverified deliverable fails the run");
+        let session = r.store.session(&s.id).unwrap();
+        assert_eq!(session.state, "needs_you");
+        assert_eq!(session.waiting.as_deref(), Some("failed"));
+        let events: Vec<String> = {
+            let db = r.store.db();
+            let mut st = db.prepare("SELECT data FROM events WHERE session_id=?1 ORDER BY id").unwrap();
+            st.query_map([&s.id], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert!(
+            events.iter().any(|e| e.contains("RUN_ERROR") && e.contains("relay-hello2.txt")),
+            "the missing deliverable must be named in the failure: {events:?}"
+        );
+        server.abort();
+        drop(rt_tokio);
+    }
+
+    #[test]
+    fn relay_abandoned_launch_aborts_the_relay_child() {
+        // N1: when main abandons a relay run after dispatching it
+        // (here the prepared-run record fails: the relay answered
+        // with so many profile-file hashes that the 32KiB prepared
+        // bound trips), the relay child must be aborted — not left
+        // running as an orphan the way the T-2 hold left two
+        // relay-cli.sh processes behind.
+        use std::io::{BufRead, BufReader, Read, Write};
+        let abort_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let abort_flag = abort_seen.clone();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mock = std::thread::spawn(move || {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut handled = 0;
+            while handled < 2 && std::time::Instant::now() < until {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut content_len: usize = 0;
+                loop {
+                    let mut hline = String::new();
+                    if reader.read_line(&mut hline).unwrap_or(0) == 0 || hline.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = hline.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if content_len > 0 {
+                    let mut discard = vec![0u8; content_len];
+                    let _ = reader.read_exact(&mut discard);
+                }
+                if first.starts_with("POST /relay/v1/runs ") {
+                    // Far more file hashes than the 32KiB prepared
+                    // record can hold: the launch must fail after
+                    // dispatch, and then abort the relay run.
+                    let mut hashes = String::new();
+                    for i in 0..400 {
+                        hashes.push_str(&format!("{{\"path\":\"profile-{i:03}.md\",\"sha256\":\"{}\"}}", "a".repeat(64)));
+                        hashes.push(',');
+                    }
+                    hashes.pop();
+                    let body = format!("{{\"relay_run_id\":\"rr-abort-1\",\"file_hashes\":[{hashes}],\"status\":\"running\"}}");
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                } else if first.starts_with("POST /relay/v1/runs/rr-abort-1/abort") {
+                    abort_flag.store(true, std::sync::atomic::Ordering::Release);
+                    let body = r#"{"ok":true,"status":"aborted"}"#;
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                }
+                let _ = stream.flush();
+                handled += 1;
+            }
+        });
+
+        let (r, dir) = queue_fixture();
+        let runtime = r
+            .store
+            .create_runtime(
+                &json!({"name": "Relay Box", "driver": "relay", "config": {
+                    "url": format!("http://127.0.0.1:{port}"),
+                    "secret": "krino_relay_mock-secret",
+                    "cli": "/bin/true",
+                    "default_workdir": dir.path().to_string_lossy(),
+                }}),
+                "operator",
+            )
+            .unwrap();
+        let s = r
+            .store
+            .create_session(NewSession {
+                id: None,
+                name: "relay-lead".into(),
+                workspace: dir.path().to_string_lossy().to_string(),
+                origin: "launched".into(),
+                tool: runtime.id.clone(),
+                model: None,
+                permissions: "guarded".into(),
+                parent_id: None,
+                task_id: None,
+                schedule_id: None,
+                env: None,
+                prompt: None,
+                agent_id: Some("writer".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        r.store.take_pending(&s.id).unwrap();
+        let err = r.launch(&s.id, "start", "Do it", false, None).unwrap_err();
+        assert!(err.message.contains("Prepared native authority exceeds its private bound"), "launch error: {err:?}");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !abort_seen.load(std::sync::atomic::Ordering::Acquire) && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(abort_seen.load(std::sync::atomic::Ordering::Acquire), "abandoned relay run was not aborted");
+        let _ = mock.join();
+    }
+
+    #[test]
+    fn relay_abort_kills_a_blocked_child_and_its_group() {
+        // N1, relay side: abort must kill the child's whole process
+        // group — a child blocked on stdin (the live-test orphan
+        // shape: relay-cli.sh blocked in `cat`) must not survive it.
+        let relay_dir = tempfile::tempdir().unwrap();
+        let relay_root = relay_dir.path().join("relay-state");
+        let relay_store = crate::store::Store::open(&relay_root).unwrap();
+        let (relay_key, _) = crate::auth::generate_relay_key(&relay_store, "main-test").unwrap();
+        let relay_state = crate::relay::server::RelayState::new(
+            relay_store.clone(),
+            relay_root.clone(),
+            crate::relay::server::relay_id(&relay_store).unwrap(),
+        );
+        let rt_tokio = tokio::runtime::Runtime::new().unwrap();
+        let listener = rt_tokio
+            .block_on(tokio::net::TcpListener::bind(("127.0.0.1", 0)))
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = rt_tokio.spawn(crate::relay::server::serve_relay_on(listener, relay_state));
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let fake = dir.path().join("blocking-cli.sh");
+        std::fs::write(&fake, "#!/bin/sh\necho $$ > child.pid\ncat > /dev/null\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let endpoint = crate::relay::client::RelayEndpoint::from_parts(&format!("http://127.0.0.1:{port}"), &relay_key).unwrap();
+        let dispatched = crate::relay::client::dispatch_run(
+            &endpoint,
+            &crate::relay::protocol::RelayRunRequest {
+                run_id: 7,
+                session_id: "s-blocked".into(),
+                cwd: repo.to_string_lossy().to_string(),
+                argv: vec![fake.to_string_lossy().to_string()],
+                env: vec![],
+                profile_files: vec![],
+                prompt: "Do it".into(),
+                model: None,
+                flags: vec![],
+                allowed_dirs: vec![],
+                lease: None,
+            },
+        )
+        .unwrap();
+        let pid_file = repo.join("child.pid");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let pid: u32 = loop {
+            if let Ok(text) = std::fs::read_to_string(&pid_file) {
+                if let Ok(pid) = text.trim().parse::<u32>() {
+                    break pid;
+                }
+            }
+            assert!(std::time::Instant::now() < until, "blocked relay child never started");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        crate::relay::client::abort_run(&endpoint, &dispatched.relay_run_id).unwrap();
+        let status = crate::relay::client::fetch_run_status(&endpoint, &dispatched.relay_run_id).unwrap();
+        assert_eq!(status["status"], "aborted");
+        #[cfg(unix)]
+        {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let alive = unsafe { libc::kill(pid as i32, 0) } == 0;
+                if !alive {
+                    break;
+                }
+                assert!(std::time::Instant::now() < until, "aborted relay child {pid} still alive");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
         server.abort();
         drop(rt_tokio);
     }

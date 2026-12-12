@@ -110,6 +110,12 @@ pub struct RelayRunRequest {
     pub argv: Vec<String>,
     pub env: Vec<(String, String)>,
     pub profile_files: Vec<RelayProfileFile>,
+    /// The turn prompt, written to the child's stdin. Wire order
+    /// (N3): the FIRST line is the brief (the mission line for a
+    /// mission turn) — the v1 protocol is first-line-only for the
+    /// prompt plus an open stdin for steering, so a CLI that only
+    /// reads line 1 must see the brief, not the agent-profile header.
+    /// The profile header and instructions follow after the brief.
     pub prompt: String,
     pub model: Option<String>,
     /// The exact permission flags, duplicated here (and inside the
