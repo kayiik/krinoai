@@ -18,18 +18,11 @@ Known harness limits (not Krino behaviour):
   test `loop_repeats_until_until_holds_and_exits`; here loops are
   proven by the exit path (verdict holds on iteration 1) and by the
   re-entry + max_iterations path (verdict never holds).
-- Script steps inside a loop body never run past iteration 1, and a
-  script step re-run by a gate send-back never runs either: the
-  script intent key `wf:<run>:<step>:attempt:<n>` does not include the
-  loop iteration or the generation, so the re-execution (still attempt
-  1) is mistaken for an already-confirmed retry and dies with
-  "Interrupted script attempt; not replayed".
-  See `w00_script_in_loop_body` (expected FAIL, issue J1); W22's
-  prepare step is a task step for exactly this reason. Loops in
-  this file therefore use task steps, not script steps.
+- W00 uses a real local script to exercise the fail-then-pass path
+  and verify that each loop iteration has its own intent key.
 
     python tests/workflows_ontology.py --krino target/debug/krino --fake target/debug/examples/fake_agent
-        [--only W01,W02] [--keep] [--evidence-dir target/workflows-ontology] [-v]
+        [--only W01-fix-a-bug,W02-ship-feature] [--keep] [--evidence-dir target/workflows-ontology] [-v]
 
 Prints PASS/FAIL/SKIP per workflow with the reason and exits non-zero
 when any workflow fails (SKIP does not fail the run).
@@ -114,10 +107,13 @@ def write_script_fixture(j):
         "    p.write_text((p.read_text() if p.exists() else '') + rest[1] + '\\n'); print('APPENDED')\n"
         "elif cmd == 'idem-write':\n"
         "    p = pathlib.Path(rest[0])\n"
+        "    with open(rest[0] + '.attempts', 'a') as f: f.write('run\\n')\n"
         "    print('EXISTS ' + rest[0] if p.exists() else 'CREATED ' + rest[0])\n"
         "    if not p.exists(): p.write_text(rest[1])\n"
         "elif cmd == 'count':\n"
-        "    p = pathlib.Path(rest[0]); print('COUNT=' + str(len(p.read_text().splitlines())) if p.exists() else 'COUNT=0')\n"
+        "    p = pathlib.Path(rest[0])\n"
+        "    with p.open('a') as f: f.write('run\\n')\n"
+        "    print('COUNT=' + str(len(p.read_text().splitlines())))\n"
         "elif cmd == 'fail':\n"
         "    print('controlled rejection', file=sys.stderr); sys.exit(7)\n",
         encoding="utf-8")
@@ -213,9 +209,7 @@ def check_role_bindings(j, rid, expected):
 # ---------------------------------------------------------------------------
 
 def w00_script_in_loop_body(j):
-    """A script step in a loop body must run on every iteration. Currently
-    fails: iteration 2 dies with 'Interrupted script attempt; not
-    replayed' because the script intent key lacks the iteration."""
+    """A script step runs once per iteration with a distinct intent key."""
     write_script_fixture(j)
     counter = os.path.join(j.workspace, "count.txt")
     steps = [
@@ -234,6 +228,12 @@ def w00_script_in_loop_body(j):
             f"W00 run ended {run['status']}: {run.get('error')}")
     j.check(m4_step(run, "verify")["iteration"] == 2,
             "loop did not reach iteration 2")
+    j.check(pathlib.Path(counter).read_text().splitlines() == ["run", "run"],
+            "loop script did not execute exactly twice")
+    receipts = [s["script_receipt"] for s in run["steps"] if s["step_key"] == "test"]
+    keys = [r.get("intent_key") for r in receipts]
+    j.check(len(keys) == 2 and all(keys) and len(set(keys)) == 2,
+            f"expected two distinct script intent keys, got {keys}")
 
 
 # ---------------------------------------------------------------------------
@@ -569,7 +569,7 @@ def w07_handle_engagement(j):
           ["join_drafts"], send_back=["classify"],
           policy={"when": "rule", "evaluator": "operator",
                   "route_back_to": ["classify"],
-                  "rule": {"kind": "auto_send", "action_kinds": ["message"]}}),
+                  "rule": {"kind": "relax_after_approvals", "n": 3}}),
         T("send", "writer", "Approved replies sent; 1 escalated", ["send_gate"]),
         {"key": "watch_threads", "kind": "wait", "depends_on": ["send"],
          "event_key": "reply_received", "correlation_key": "w07-thread-1",
@@ -578,7 +578,9 @@ def w07_handle_engagement(j):
     wf = create_workflow(j, "W07 handle engagement", steps)
     rid = start_run(j, wf, "w07-1")
     run = wait_run(j, rid, lambda r: m4_step(r, "send_gate")["status"] == "gate",
-                   "W07 rule gate to open (rule gates still need a decision)")
+                   "W07 rule gate to open before any approvals")
+    j.check(m4_step(run, "send")["status"] == "waiting",
+            "replies were dispatched before the first approval")
     decide_gate(j, rid, "send_gate", "approve")
     run = wait_run(j, rid, lambda r: m4_step(r, "send")["status"] == "done",
                    "W07 send step to complete")
@@ -658,15 +660,15 @@ def w09_find_clients(j):
     decide_gate(j, rid, "confirm", "approve")
     run = wait_run(j, rid, lambda r: r["status"] == "completed", "W09 run to complete")
 
-    # Zero items is legitimate: the split must skip the join, not fail —
-    # the run proceeds to the confirm gate instead of stalling.
+    # The default skip_join policy completes verify with an empty array.
     rid0 = start_run(j, wf, "w09-2", inputs={"candidates": []})
     run0 = wait_run(j, rid0, lambda r: m4_step(r, "confirm")["status"] == "gate",
                     "W09 empty run to reach the confirm gate")
-    j.check(m4_step(run0, "join_enriched")["status"] in ("skipped", "done"),
-            f"empty split left the join {m4_step(run0, 'join_enriched')['status']}")
-    j.note("empty fan-out: the join completes vacuously (done, empty result), "
-           "not skipped — the run still proceeds to the gate")
+    j.check(not any(s["step_key"].startswith("enrich:") for s in run0["steps"]),
+            "empty split unexpectedly created a branch")
+    joined = m4_step(run0, "join_enriched")
+    j.check(joined["status"] == "done" and json.loads(joined["output_summary"]) == [],
+            f"empty verify join did not return []: {joined}")
     decide_gate(j, rid0, "confirm", "approve")
     run0 = wait_run(j, rid0, lambda r: r["status"] == "completed",
                     "W09 empty run to complete")
@@ -1139,6 +1141,8 @@ def w21_filing(j):
     j.check(again["run"]["id"] == rid, "request_id started a second filing run")
     j.check(pathlib.Path(receipt).read_text() == first,
             "receipt changed on the repeated start")
+    j.check(pathlib.Path(receipt + ".attempts").read_text().splitlines() == ["run"],
+            "a repeated start invoked the submit script twice")
     # Cancel path: a cancelled run files nothing.
     filing2 = os.path.join(j.workspace, "filing-2026-12.json")
     receipt2 = os.path.join(j.workspace, "filing-2026-12.receipt.json")
@@ -1155,7 +1159,8 @@ def w21_filing(j):
     decide_gate(j, rid2, "approve_filing", "stop", note="Filing cancelled by operator.")
     run2 = wait_run(j, rid2, lambda r: r["status"] == "cancelled",
                     "W21b run to cancel")
-    j.check(not os.path.exists(receipt2), "cancelled run still filed a receipt")
+    j.check(not os.path.exists(receipt2) and not os.path.exists(receipt2 + ".attempts"),
+            "cancelled run still invoked the filing script")
 
 
 # ---------------------------------------------------------------------------
@@ -1167,9 +1172,10 @@ def w22_payment_deploy(j):
     approval rejected after a send-back re-prepares the action."""
     write_script_fixture(j)
     effect = os.path.join(j.workspace, "deploy-v1.effect.json")
-    make_agents(j, "Preparer", "Reviewer", "Executor")
+    prepared = os.path.join(j.workspace, "prepared.txt")
+    make_agents(j, "Reviewer")
     steps = [
-        T("prepare", "preparer", {"build": "v1", "target": "prod"}),
+        script_step("prepare", j, ["append", prepared, '{"build": "v1", "target": "prod"}']),
         T("verify", "reviewer", "Target, version and no duplicate checked", ["prepare"]),
         G("approve_action", "Approve this exact version", ["verify"],
           send_back=["prepare"],
@@ -1186,6 +1192,7 @@ def w22_payment_deploy(j):
     run = wait_run(j, rid, lambda r: m4_step(r, "approve_action")["status"] == "gate",
                    "W22 approve gate to open")
     gate = m4_step(run, "approve_action")
+    first_intent = m4_step(run, "prepare")["script_receipt"]["intent_key"]
     # Stale approval: send the action back, re-prepare, then try the old
     # decision id — it must be refused.
     decide_gate(j, rid, "approve_action", "send_back", target_step="prepare",
@@ -1193,6 +1200,10 @@ def w22_payment_deploy(j):
     run = wait_run(j, rid, lambda r: m4_step(r, "approve_action")["status"] == "gate"
                    and m4_step(r, "approve_action")["generation"] == 2,
                    "W22 gate to reopen after send-back")
+    revised = m4_step(run, "prepare")
+    j.check(revised["generation"] == 2 and revised["script_receipt"]["intent_key"] != first_intent
+            and len(pathlib.Path(prepared).read_text().splitlines()) == 2,
+            "send-back did not run a new preparation script generation")
     try:
         j.api("POST", f"/api/workflow-runs/{rid}/gates/approve_action",
               {"decision_id": gate["decision_id"], "action": "approve"})
@@ -1200,13 +1211,16 @@ def w22_payment_deploy(j):
     except ApiError as error:
         j.check(error.status == 409 and "GATE_DECISION_CHANGED" in str(error),
                 f"stale decision got {error}, not 409 GATE_DECISION_CHANGED")
+    j.check(not os.path.exists(effect + ".attempts"), "execute ran before fresh approval")
     decide_gate(j, rid, "approve_action", "approve")
     run = wait_run(j, rid, lambda r: r["status"] == "completed", "W22 run to complete")
     j.check(os.path.isfile(effect), "execute step did not record its external reference")
     j.check(m4_step(run, "verify_effect")["status"] == "done",
             "effect verification did not complete")
-    j.check(pathlib.Path(effect).read_text().count("DEPLOY-1") == 1,
-            "execute step ran more than once")
+    j.check(json.loads(pathlib.Path(effect).read_text()) == {"build": "v1", "ref": "DEPLOY-1"},
+            "execute recorded the wrong effect")
+    j.check(pathlib.Path(effect + ".attempts").read_text().splitlines() == ["run"],
+            "execute did not run exactly once")
 
 
 # ---------------------------------------------------------------------------

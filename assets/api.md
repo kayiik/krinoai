@@ -703,7 +703,12 @@ forces a quarantined lane to release.
 - `POST /api/runtimes/{id}` `{name?, config?, tiers?}` → `{runtime}` (operator-only). Updates display name, config (blank `secret` preserves an existing stored credential), or per-runtime tier mappings.
 - `POST /api/runtimes/{id}/test` → `{ok, runtime, probe}` (operator-only). Probes health/version and refreshes discovered `models` (for example via OpenCode's `GET /config/providers`).
 - `DELETE /api/runtimes/{id}` → `{ok, deleted}` (operator-only). Deletes a non-built-in runtime (returns `409 RUNTIME_IN_USE` while referenced by an active agent or `default_tool`).
-- `GET /api/settings`. Settings responses include the configured names, `names`, the offered `accents` list, `runtimes`, and `runtime_drivers`. `POST /api/settings` with any of `{max_agents?, default_agent?,
+- `GET /api/settings` includes the configured names, `names`, the offered `accents` list, `runtimes`, `runtime_drivers`, and read-only `trust` policy metadata.
+  `trust.grant_scope` lists the workflow, revision, workspace and optional operator fields.
+  `auto_send_requires_grant` is true. `supported_auto_send_kinds` and `irreversible_auto_send_kinds`
+  describe the available actions. These lists confer no permission and contain no grant records.
+  Manage individual grants through `/api/workflows/{id}/trust-grant`.
+- `POST /api/settings` with any of `{max_agents?, default_agent?,
   default_tool?, default_model?, model_tiers?, default_permissions?, extra_deny?, operator?,
   product_name?, home_name?, assistant_name?, accent?}`. Personal names are trimmed and limited
   to 1–40 characters on one line without control characters. The operator name may be blank;

@@ -1826,6 +1826,10 @@ mod tests {
     #[test]
     fn secrets_are_encrypted_at_rest_and_legacy_rows_migrate_on_read() {
         let (s, d) = test_store();
+        // Pin this fixture's backend before the first write. Auto may choose
+        // the host keyring, while this test verifies keyfile status below.
+        crate::secrets::SecretVault::load_with(&s.root, crate::secrets::KeyPreference::Keyfile)
+            .unwrap();
         let ws = workspace(&s, &d);
         let row = s.create_connection(&app_body(ws), "operator").unwrap();
         // The stored row holds ciphertext, never the key.

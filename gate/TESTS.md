@@ -1,8 +1,6 @@
 # Krino final gate — deterministic test list
 
-Branch: `fix/john-final-gate` (off `fbe47cc`). Runnable via `gate/run_gate.sh`
-(one command: builds, starts disposable main+relay on 127.0.0.1:7891/7892,
-runs `gate/gate_api.py`, stops everything, writes `gate/gate_results.json`).
+Run `gate/run_gate.sh --full` to build, run the Rust suites and the m4/m5 journeys, then start the disposable main and relay servers on ports 7891 and 7892 for a single API checkpoint. The gate saves a new `gate/gate_results.json` and preserves any previous report under `gate/.state/`.
 No real LLM calls anywhere: local missions use `examples/fake_agent` as the
 Copilot/Agency CLI; relay missions use `gate/gate_cli.sh`, a deterministic
 mock relay CLI. Disposable state only, under `gate/.state/` (git-ignored).
@@ -45,11 +43,10 @@ refusal is enforced in `--full` mode only.
 - **SKIP** — the check could not run in this environment; the reason is
   recorded, never silently passed.
 
-The gate is written against the public API + documented fix behaviour, not
-against one branch's internals, so it re-runs unchanged after the sibling
-branches (top-5 live issues; structural TLS/worktrees/encryption/GatePolicy)
-merge. Where a sibling fix changes an API contract, the check's *criterion*
-is the contract in the action plan, and the script notes the assumption.
+The API runner exits nonzero on any failed or missing check. Only B8 can
+skip because the offline suite uses a fake CLI. `gate/test_runner.sh`
+exercises failed builds, failed tests, empty filters, missing journey
+arguments and stale report handling without launching any servers.
 
 ## 1. Deterministic unit / integration tests (cargo)
 
@@ -63,11 +60,18 @@ and spot-checks these filters.
 | U-N1 | Relay hold cause (1d918ce) | relay e2e test in `src/relay` (Writer launch; pre-fix repro `APPROVAL_CONTEXT_CHANGED "Prepared native configuration is unavailable"`) | Relay launch with an agent profile completes. PASS on HEAD. |
 | U-B4 | Relay leases | `lease_mint_validate_revoke_scopes_to_one_run`, `expired_lease_is_rejected`, `token_for_lease_rejects_a_dead_lease_without_minting`, `brokering_denies_oauth_revoked_and_out_of_scope_before_any_mint` | Lease scoped to one run; expired/revoked rejected. |
 | U-A1 | Relay plaintext refusal | `relay_endpoint_rejects_plaintext_remote_and_operator_keys`, `relay_url_validation_refuses_plaintext_remote`, `profile_file_rejects_paths_and_oversize_content`, `run_request_validation_rejects_tokens_in_env_and_bad_hashes` | Plaintext remote + operator keys refused; tokens never in env. |
-| U-C1 | GatePolicy validation | `rule_and_trust_gates_require_a_rule_with_a_kind`, `conditional_gate_requires_a_condition`, `v2_task_role_gate_policy_and_constraints`, `gate_routes_must_target_immediate_successors` | Rule/trust gates without a rule kind are rejected at definition time. (Definition-time only on HEAD — runtime evaluation is G-C1.) |
+| U-A2 | At-rest migration | `secrets_are_encrypted_at_rest_and_legacy_rows_migrate_on_read` | The test pins a temporary key file and checks decryption and migration. |
+| U-C1 | Rule and trust validation | `rule_and_trust_gates_require_a_rule_with_a_kind`, `conditional_gate`, `v2_task_role_gate_policy_and_constraints`, `gate_routes_must_target_immediate_successors`, `rule_gate_relaxes_after_n_consecutive_approvals` | Validate the rule and gate routing, then check the approval threshold. |
+| U-C2 | Reviewer assignment | `reviewer_gate_dispatches_a_review_task_and_applies_its_recommendation` | An independent reviewer decides the gate. |
+| U-C3 | Trust grants | `settings_trust_describes_policy_without_exposing_grants`, `trust_gate_auto_send_covered_by_grant`, `trust_gate_revoked_grant_blocks` | Settings expose only policy. The runtime checks grant coverage and revocation. |
 | U-E1 | Local timezone | `m3_clock_os_local_unavailable_is_actionable_without_utc_fallback`, `m3_clock_windows_dynamic_rules_skip_gap_and_resolve_both_fold_instants`, `m3_clock_os_local_saved_future_cursor_is_stable` | Unavailable OS zone is an actionable error, never a silent UTC fallback. (Linux `OsLocalZone` read itself is G-E1.) |
 | U-D2 | Compensation validation | `failure_policy_retry_limit_and_compensation_validation` | Compensation shape validated at definition. (Execution honesty is G-D2.) |
-| U-I1 | m4 approval journey | `cargo test` + journeys `m4_approval_dir_and_expiry` (`python3 tests/journeys.py --krino target/debug/krino --fake target/debug/examples/fake_agent m4_approval_dir_and_expiry`) | Journey passes. PASS on HEAD (43/43 full suite, 2026-12-10). |
-| U-I3 | m5 flake watch | `m5_script_lifecycle` journey | Passes; any recurrence is recorded, not retried silently. |
+| U-I1-store | Workflow definitions | `m4_workflow_def` | Workflow definitions enforce dependencies, revision checks and role constraints. |
+| U-I3 | Script lifecycle | `web::m4::tests::m5_script_lifecycle` | Cancellation waits for the settled script receipt in the same workflow snapshot. |
+
+The full deterministic checkpoint also builds both journey binaries and runs
+`python3 tests/journeys.py --krino target/debug/krino --fake target/debug/examples/fake_agent --only m4_approval_dir_and_expiry,m5_script_lifecycle`.
+Failure at any stage stops the checkpoint.
 
 ## 2. API smoke (gate_api.py, `smoke` phase)
 
@@ -78,54 +82,55 @@ and spot-checks these filters.
 | S3 | GET /api/desk without token | Rejected (401/403), not served |
 | S4 | GET /api/desk with operator token | 200 |
 | S5 | GET /api/agents, /api/runtimes | 200; fake Copilot runtime + writer agent present after onboarding |
-| S6 | POST /api/tasks (fake writer mission) | Task created; run completes; task state done |
-| S7 | POST /api/workflows + POST /api/workflows/{id}/runs (human_task v2) | Run reaches `awaiting_human`; POST /api/tasks/{id}/complete-human 200 |
-| S8 | POST /api/workflow-runs/{id}/gates/{step} (gate decision) | 200; decision recorded on the run |
+| S6 | POST /api/tasks (fake writer mission) | Task reaches done with the exact requested MCP report |
+| S7 | Human task and completion | The run awaits the matching human task, saves the exact result and completes. |
+| S8 | Workflow gate decision | Approval completes the gate and the downstream mission reports its exact result. |
 | S9 | GET /api/approvals | 200 (list; may be empty) |
-| S10 | GET /api/marketplace + activate/deactivate | 200; activate lists in /api/addons; deactivate removes |
+| S10 | GET /api/marketplace + activate, deactivate and remove | Activation attaches the skill to the writer. Deactivation detaches it while keeping the library entry. Removal deletes the entry. |
 | S11 | POST /api/schedules + run_now | 200; a session is created for the schedule |
-| S12 | GET /api/settings | 200. **Trust object: EXPECTED FAIL on HEAD** — settings has no `trust` object (C3 open); check records its absence as FAIL (fix pending), not as a pass. |
+| S12 | GET /api/settings | HTTP 200 and the read-only trust policy match the grant scope and action kinds. |
 | S13 | GET /api/sessions/{id}/stream (SSE) | Returns `event:`/`data:` frames within 6 s |
 | S14 | Relay direct: GET /relay/v1/health without key → 401; with key → 200; POST /relay/v1/worktrees with key → 200, without → 401, bad repo → 400 | Exact status codes. The 200 case MUST use a real git repo (`gate/.state/repo-smoke`, created by the gate): since B1 the endpoint runs real git worktree ops, so a non-repo path correctly 400s. |
-| S15 | Relay mission via main (relay-writer agent) | Run ok; brief-named file created on the relay side |
+| S15 | Relay mission via main (relay-writer agent) | Session returns to idle with a nonempty file named by the brief on the relay side |
 | S16 | IPv6 single-socket bind (`krino serve --bind ::1`) | /api/health on [::1] 200; 127.0.0.1 refused |
-| S17 | TLS handshake on 127.0.0.1 and ::1 (plaintext ports) | **EXPECTED FAIL on HEAD** — no TLS listener (A1 open). Checked by attempting a TLS handshake and recording refusal; flips to PASS when A1 lands. |
-| S17b | TLS positive probe: `--tls` server (only if `krino serve --help` offers `--tls`; otherwise SKIP) | TLS handshake succeeds AND `https /api/health` returns `ok:true` (self-signed identity accepted with an unverified context). Detected, not hard-coded — on clean HEAD this is SKIP, on the sibling TLS tree it runs and must PASS. |
+| S17 | Plain HTTP listener | The listener rejects the TLS handshake with a protocol error, then answers HTTP health. |
+| S17b | Dedicated `--tls` listener | A TLS handshake succeeds and HTTPS health returns `ok:true`. The disposable listener uses a self-signed certificate. |
 
 ## 3. Battle (gate_api.py, `battle` phase)
 
 | ID | Check | Criterion |
 |---|---|---|
-| B1 | 5 concurrent fake missions | All 5 complete done; no run stuck in `running` after 120 s |
+| B1 | Five concurrent fake missions | All five report their distinct expected results within 120 seconds. |
 | B2 | Held/aborted run: start a slow fake mission (`FAKE:` sleep script), POST /api/sessions/{id}/stop, then observe | Session leaves `running` within 30 s of stop; no orphan fake_agent process remains |
-| B3 | N3 probe: relay mission whose brief names a file the CLI must read from stdin line 1 (`gate-n3.txt`) | **EXPECTED FAIL on HEAD** — first stdin line is the `# Relay Writer` profile header, not the brief, so the line-1 reader creates the default file and the brief-named file is missing. Flips to PASS when N3 lands (brief first). |
-| B4 | N2 probe: relay mission, CLI in `nofile` mode (replies DONE, creates nothing) | **EXPECTED FAIL on HEAD** — zero-MCP auto-report marks the task done with no deliverable. Criterion after the fix: task NOT done; desk shows missing-deliverable / needs-review state. |
-| B5 | C1 probe: v2 workflow with a `when:"rule"` gate; run it; inspect run + audit | **EXPECTED FAIL on HEAD** — rule is recorded, not evaluated (`workflow.gate.rule_recorded` only). Criterion after the fix: evaluation result recorded on the run (allowed/blocked). |
-| B6 | C2 probe: gate with `evaluator:"independent_reviewer"` | **EXPECTED FAIL on HEAD** — no runtime proposal flow; gate just waits for the operator. Criterion after the fix: a review task is dispatched to a bound reviewer agent (never the producing agent). |
-| B7 | N5 probe: hold a relay run (only reproducible pre-1d918ce; on HEAD the hold cause is fixed) — instead: create a workflow gate, leave it awaiting, list /api/approvals + desk needs_you | Every awaiting gate has exactly one visible actionable card. On HEAD this is a live observation, not a forced hold. |
-| B8 | N4 probe: provider stream error surfacing — NOT runnable with the fake CLI (no real provider stream). Recorded as SKIP with reason; live step L-3 (real OpenCode mission) is the real probe. The gate asserts the negative instead: a fake mission that exits non-zero must not stay `running` (covered by B2). |
+| B3 | First-line relay prompt | The relay writes the file named in the brief. |
+| B4 | Missing relay deliverable | The task stays active, its session requests attention and an error identifies the missing file. |
+| B5 | Rule threshold | Three runs require human approval. The fourth completes automatically under the rule. |
+| B6 | Independent reviewer | The writer produces the work. The analyst receives the run-specific review task. Its plain report leaves the gate open. |
+| B7 | Actionable gate cards | Each of the three pending operator decisions has exactly one card with the matching decision ID. |
+| B8 | Live provider error reporting | The offline gate records a skip. Rust tests cover simulated ACP and OpenCode stream errors separately. |
 
 ## 4. Stress (gate_api.py, `stress` phase)
 
 | ID | Check | Criterion |
 |---|---|---|
-| T1 | 10 sequential fake missions | All complete; desk GET still < 2 s after the burst |
-| T2 | N1 probe: relay mission with `hang`-mode CLI; abandon it via session stop; list relay-side child processes | **EXPECTED FAIL on HEAD** — abandoned relay child keeps running (orphan); resume re-dispatch spawns another. Criterion after the fix: relay child gone within 30 s of abandon; no second child on resume while the first is held. |
-| T3 | Slow/hanging provider stream simulation: fake mission with a 60 s sleep script, stopped at 10 s | Session reaches a terminal state within 30 s of stop; server still answers /api/health |
-| T4 | Relay abort storm: 3 hang-mode relay missions started, all stopped | No relay children remain; relay still answers health with key |
+| T1 | Ten sequential fake missions | Each reports its exact result. The final desk GET takes under two seconds. |
+| T2 | Stop a hanging relay session | Observe a live child first, then verify the child is gone after 30 seconds. |
+| T3 | Stop a sleeping fake agent after 10 seconds | The observed process exits and the server still reports healthy. |
+| T4 | Stop three hanging relay sessions | Observe three concurrent children, three successful stops, no remaining children and a healthy relay. |
 
 ## 5. Container (`gate/Dockerfile`, `gate/docker-compose.yml`)
 
 | ID | Check | Criterion |
 |---|---|---|
 | K1 | `docker build` (or `podman build`) from `gate/Dockerfile` | Image builds from a clean checkout of this branch |
-| K2 | `docker compose up` → API smoke (`gate_api.py --phase smoke --base-url http://127.0.0.1:7891`) | S1–S16 pass inside the container (S17 expected-fail carried over) |
-| K3 | `docker compose down -v` | No state left behind; no host paths touched |
+| K2 | Run the smoke client inside the Krino container | All S1–S17b checks pass, including a real relay workspace and the separate TLS listener |
+| K3 | Tear down the unique Compose project with volumes | The teardown command succeeds even when a check failed |
 
-**Environment note (2026-12-10, this VM): no container runtime is installed
-(no docker/podman binary, no sudo). K1–K3 are SKIP in this VM with that
-reason; the Dockerfile/compose/run script are delivered so the check runs
-where a runtime exists. The Dockerfile is validated by inspection only here.**
+Run `gate/docker-run.sh` with Docker or Podman and Compose. It writes
+`gate/gate_results_container.json` when the smoke client produces results.
+The two containers share loopback and a disposable test volume. No host ports
+are published. A missing runtime returns 3 (SKIP). A failed build, missing
+result, failed probe or failed teardown returns a nonzero status.
 
 ## 6. Coverage (`gate/coverage.sh`)
 

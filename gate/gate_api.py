@@ -28,6 +28,7 @@ it; the same check must flip to pass after the fix lands, with no change here.
 A check is never marked pass unless it actually ran and its criterion held.
 """
 import argparse, json, os, re, socket, ssl, subprocess, sys, time, urllib.request, urllib.error
+from urllib.parse import urlparse
 
 def parse_args():
     p = argparse.ArgumentParser()
@@ -88,6 +89,38 @@ def desk():
     s, d = api("GET", "/api/desk")
     return d if s == 200 else {}
 
+def step(run, key):
+    return next((item for item in run.get("steps", []) if item["step_key"] == key), {})
+
+def wait_workflow(rid, timeout=30):
+    """Wait for a decision, a human task or a terminal run state."""
+    deadline = time.monotonic() + timeout
+    while True:
+        s, d = api("GET", f"/api/workflow-runs/{rid}")
+        run = d.get("run", {}) if s == 200 else {}
+        if run.get("status") != "running" or time.monotonic() >= deadline:
+            return run
+        time.sleep(0.25)
+
+def fake_report(result):
+    return "FAKE: " + json.dumps({"turns": [[{"report": {"result": result}}]]})
+
+def running_pid(sid):
+    status, data = api("GET", f"/api/sessions/{sid}")
+    runs = data.get("runs") or []
+    if status == 200 and data.get("session", {}).get("state") == "running" and runs:
+        return runs[-1].get("pid")
+    return None
+
+def process_gone(pid):
+    if not pid:
+        return False  # never observed the process
+    try:
+        os.kill(pid, 0)
+        return False
+    except ProcessLookupError:
+        return True
+
 TASK_TERMINAL = ("done", "failed", "cancelled")
 
 def task_status(tid, timeout=90):
@@ -140,11 +173,14 @@ def set_cli_mode(mode):
     time.sleep(0.5)
 
 def relay_children():
-    try:
-        out = subprocess.run(["pgrep", "-af", "gate_cli.sh"], capture_output=True, text=True).stdout
-        return [l for l in out.splitlines() if "pgrep" not in l]
-    except Exception:
-        return []
+    # Count this checkout's mock CLI only. A missing or failed process probe
+    # cannot certify that the children stopped.
+    cli = os.path.abspath(os.path.join(os.path.dirname(__file__), "gate_cli.sh"))
+    probe = subprocess.run(["pgrep", "-f", f"^/bin/bash {re.escape(cli)}( |$)"],
+                           capture_output=True, text=True)
+    if probe.returncode not in (0, 1):
+        probe.check_returncode()
+    return probe.stdout.splitlines()
 
 def glob_file(pattern):
     import glob
@@ -173,18 +209,19 @@ def smoke():
     rec("S5b", "smoke", "pass" if s == 200 and rts else "fail",
         f"runtimes -> {s} count={len(rts)}")
 
-    # S6: local fake mission completes
+    # S6: the local fake implements MCP report, not a filesystem editor.
+    # Require the exact persisted report here. S15 checks a real file.
+    brief = 'FAKE: {"turns":[[{"report":{"result":"gate smoke ok"}}]]}'
     s, d = api("POST", "/api/tasks", {"agent": "writer", "title": "Gate smoke mission",
-        "brief": "Write gate-smoke.txt in the workspace containing 'gate smoke ok'.",
-        "done_when": "gate-smoke.txt exists", "workspace": ARGS.ws_main})
+        "brief": brief, "done_when": "Report gate smoke ok", "workspace": ARGS.ws_main})
     if s != 200:
         rec("S6", "smoke", "fail", f"create task -> {s} {d}")
     else:
         tid = d["task"]["id"]
-        st, t, _ = task_status(tid, 90)
-        made = glob_file(os.path.join(ARGS.ws_main, "gate-smoke.txt"))
-        rec("S6", "smoke", "pass" if st == "done" else "fail",
-            f"task={tid} status={st} file={made}")
+        st, task, _ = task_status(tid, 90)
+        reported = task.get("result") == "gate smoke ok"
+        rec("S6", "smoke", "pass" if st == "done" and reported else "fail",
+            f"task={tid} status={st} report_matches={reported}")
 
     # S7: human-task workflow + complete-human
     spec = {"name": "gate-human-task", "definition": {"version": 2, "steps": [
@@ -203,26 +240,26 @@ def smoke():
             rec("S7", "smoke", "fail", f"start run -> {s2} {d2}")
         else:
             rid = d2["run"]["id"]
-            time.sleep(3)
-            s3, d3 = api("GET", f"/api/workflow-runs/{rid}")
-            run = d3.get("run", d3)
-            d4 = desk()
-            human = [t for t in d4.get("tasks", []) if t.get("owner_kind") == "person"]
-            if not human:
-                rec("S7", "smoke", "fail", f"run={rid} status={run.get('status')} no human task on desk")
+            run = wait_workflow(rid)
+            tid = step(run, "h").get("task_id")
+            human = [t for t in desk().get("tasks", []) if t.get("owner_kind") == "person" and t["id"] == tid]
+            if run.get("status") != "awaiting_human" or len(human) != 1:
+                rec("S7", "smoke", "fail", f"run={rid} status={run.get('status')} human tasks={len(human)}")
             else:
-                tid = human[0]["id"]
                 s5, d5 = api("POST", f"/api/tasks/{tid}/complete-human", {"result": "Approved in gate."})
-                rec("S7", "smoke", "pass" if s5 == 200 else "fail",
-                    f"run={rid} status={run.get('status')} human={tid} complete->{s5}")
+                done = wait_workflow(rid)
+                ok = (s5 == 200 and done.get("status") == "completed"
+                      and step(done, "h").get("output_summary") == "Approved in gate.")
+                rec("S7", "smoke", "pass" if ok else "fail",
+                    f"run={rid} status={done.get('status')} human={tid} complete->{s5}")
 
     # S8: gate decision on a plain gate workflow
     steps = [{"key": "source", "kind": "mission", "agent": "writer", "title": "Source",
-              "brief": "Write source.txt.", "done_when": "source.txt exists", "depends_on": []},
+              "brief": fake_report("Ready for review"), "done_when": "Source reported", "depends_on": []},
              {"key": "gate", "kind": "gate", "prompt": "Go?", "send_back_targets": [],
               "depends_on": ["source"]},
              {"key": "deliver", "kind": "mission", "agent": "writer", "title": "Deliver",
-              "brief": "Write deliver.txt.", "done_when": "deliver.txt exists",
+              "brief": fake_report("Delivered"), "done_when": "Delivery reported",
               "depends_on": ["gate"]}]
     s, d = api("POST", "/api/workflows", {"name": "gate-decision", "definition": {"steps": steps}})
     if s != 200:
@@ -255,25 +292,46 @@ def smoke():
                 s4, d4 = api("POST", f"/api/workflow-runs/{rid}/gates/gate",
                              {"decision_id": gate["decision_id"], "action": "approve",
                               "note": "Gate check."})
-                rec("S8", "smoke", "pass" if s4 == 200 else "fail",
-                    f"run={rid} gate decision -> {s4} {str(d4)[:200]}")
+                done = wait_workflow(rid)
+                ok = (s4 == 200 and done.get("status") == "completed"
+                      and step(done, "gate").get("status") == "done"
+                      and step(done, "deliver").get("output_summary") == "Delivered")
+                rec("S8", "smoke", "pass" if ok else "fail",
+                    f"run={rid} gate decision -> {s4} status={done.get('status')}")
 
     # S9 approvals list
     s, d = api("GET", "/api/approvals")
     rec("S9", "smoke", "pass" if s == 200 else "fail", f"GET /api/approvals -> {s}")
-    # S10 marketplace
+    # S10: catalogue IDs and installed add-on IDs are distinct. Deactivation
+    # must detach the skill and retain the library entry. Removal deletes it.
     s, d = api("GET", "/api/marketplace")
-    items = d.get("items") or d.get("marketplace") or []
-    if s != 200 or not items:
-        rec("S10", "smoke", "fail", f"GET /api/marketplace -> {s} items={len(items)}")
+    skill = next((item for item in d.get("items", []) if item.get("kind") == "skill"
+                  and item.get("status") == "not_installed"), None)
+    if s != 200 or not skill:
+        rec("S10", "smoke", "fail", f"GET /api/marketplace -> {s}, no available skill")
     else:
-        mid = items[0].get("id") or items[0].get("name")
-        s2, d2 = api("POST", f"/api/marketplace/{mid}/activate", {})
-        s3, d3 = api("GET", "/api/addons")
-        active = any(a.get("id") == mid or a.get("name") == mid for a in d3.get("addons", []))
-        s4, d4 = api("POST", f"/api/marketplace/{mid}/deactivate", {})
-        rec("S10", "smoke", "pass" if s2 == 200 and s4 == 200 else "fail",
-            f"item={mid} activate->{s2} listed={active} deactivate->{s4}")
+        path = "/api/marketplace/" + skill["id"]
+        s2, activated = api("POST", path + "/activate", {"attach_to_agent_ids": ["writer"]})
+        item = activated.get("item", {})
+        addon_id = item.get("addon_id")
+
+        def addon_state():
+            status, data = api("GET", "/api/addons")
+            return status, next((a for a in data.get("addons", []) if a.get("id") == addon_id), None)
+
+        s3, installed = addon_state()
+        attached = bool(addon_id and installed and "writer" in installed.get("agents", []))
+        s4, deactivated = api("POST", path + "/deactivate", {})
+        s5, retained = addon_state()
+        detached = bool(retained and retained.get("agents") == [])
+        s6, _ = api("POST", path + "/remove", {})
+        s7, removed = addon_state()
+        ok = (all(status == 200 for status in [s2, s3, s4, s5, s6, s7])
+              and item.get("status") == "active" and attached and detached
+              and deactivated.get("item", {}).get("status") == "inactive" and removed is None)
+        rec("S10", "smoke", "pass" if ok else "fail",
+            f"item={skill['id']} addon={addon_id} activate={s2} attached={attached} "
+            f"deactivate={s4} detached={detached} remove={s6} absent={removed is None}")
     # S11 schedules
     s, d = api("POST", "/api/schedules", {"name": "gate hourly", "agent": "writer",
         "prompt": "Gate schedule check: reply SCHEDULE-OK.", "every_minutes": 1440})
@@ -288,12 +346,17 @@ def smoke():
         api("DELETE", f"/api/schedules/{sid}")
         rec("S11", "smoke", "pass" if s2 == 200 and hit else "fail",
             f"schedule={sid} run_now->{s2} sessions={len(hit)}")
-    # S12 settings: trust object expected ABSENT on HEAD (C3 open)
+    # S12: read-only trust policy, never a list of grants or credentials.
     s, d = api("GET", "/api/settings")
-    has_trust = isinstance(d, dict) and "trust" in d
-    rec("S12", "smoke", "pass" if has_trust else "fail",
-        f"GET /api/settings -> {s} trust={'present' if has_trust else 'ABSENT (C3 open)'}",
-        expected="pass" if has_trust else "fail-fix-pending")
+    trust = d.get("trust") if isinstance(d, dict) else None
+    expected = {
+        "grant_scope": ["workflow_id", "definition_revision", "workspace_id", "operator_scope"],
+        "auto_send_requires_grant": True,
+        "supported_auto_send_kinds": ["external_publish", "git_push", "api_mutation", "message"],
+        "irreversible_auto_send_kinds": ["external_publish", "git_push", "api_mutation"],
+    }
+    rec("S12", "smoke", "pass" if s == 200 and trust == expected else "fail",
+        f"GET /api/settings -> {s} scoped trust policy matches={trust == expected}")
     # S13 SSE
     d0 = desk()
     sessions = d0.get("sessions", [])
@@ -342,15 +405,10 @@ def smoke():
         rec("S15", "smoke", "fail", f"create relay session -> {s} {d}")
     else:
         sid = d["session"]["id"]
-        sess, det = session_state(sid, 90)
-        runs = det.get("runs", [])
-        # The session API view carries no runs list; the relay outcome is
-        # read from the files the relay run created instead. A relay
-        # mission completes when the CLI ran and created a file — the
-        # brief-named file specifically is B3's job (N3: line 1 is the
-        # profile header, so the CLI falls back to relay-hello.txt).
-        found = relay_files("gate-relay.txt") + relay_files("relay-hello.txt")
-        rec("S15", "smoke", "pass" if sess.get("state") in ("idle", "needs_you") and found else "fail",
+        sess, _ = session_state(sid, 90)
+        found = relay_files("gate-relay.txt")
+        ok = sess.get("state") == "idle" and any(os.path.getsize(file) > 0 for file in found)
+        rec("S15", "smoke", "pass" if ok else "fail",
             f"sid={sid} state={sess.get('state')} files_created={found}")
     # S16 IPv6 single-socket bind (own temp server)
     import tempfile
@@ -380,33 +438,28 @@ def smoke():
         proc.terminate()
         try: proc.wait(timeout=10)
         except Exception: proc.kill()
-    # S17 TLS handshake — expected FAIL on HEAD (A1 open). Attempt against
-    # the plaintext main port only (the IPv6 probe server from S16 is
-    # already stopped by this point, so probing it would only report a
-    # connection-refused artefact). A TLS handshake to a plain-HTTP server
-    # fails with an SSLError / garbage response — that IS the expected
-    # "no TLS listener" signal, recorded verbatim.
-    tls_ok = False; tls_detail = ""
+    # S17: the HTTP-only listener must actively reject TLS and remain
+    # healthy. A connection refusal, timeout or invalid certificate fails.
+    plain = urlparse(ARGS.base)
+    rejected = False
     try:
         ctx = ssl.create_default_context()
         ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
-        with socket.create_connection(("127.0.0.1", 7891), timeout=5) as sock:
-            with ctx.wrap_socket(sock, server_hostname="127.0.0.1") as ssock:
-                tls_ok = True; tls_detail = f"TLS {ssock.version()} on 127.0.0.1:7891"
-    except Exception as e:
-        tls_detail = f"127.0.0.1:7891 TLS failed: {type(e).__name__}: {e}"
-    rec("S17", "smoke", "pass" if tls_ok else "fail", tls_detail,
-        expected="pass" if tls_ok else "fail-fix-pending")
-    # S17b: positive TLS probe — only when the runner started a --tls server.
-    # Detected, not hard-coded: run_gate.sh passes --tls-base only if the
-    # binary's `serve --help` offers --tls (A1 landed). On clean HEAD this
-    # is SKIP ("no --tls flag"), never a false pass.
+        with socket.create_connection((plain.hostname, plain.port or 80), timeout=5) as sock:
+            with ctx.wrap_socket(sock, server_hostname=plain.hostname) as ssock:
+                tls_detail = f"unexpected {ssock.version()} handshake"
+    except ssl.SSLError as e:
+        rejected = e.reason in {"WRONG_VERSION_NUMBER", "HTTP_REQUEST", "PACKET_LENGTH_TOO_LONG"}
+        tls_detail = f"TLS response: {e.reason}"
+    except OSError as e:
+        tls_detail = f"connection failed: {type(e).__name__}"
+    s, health = api("GET", "/api/health", token="")
+    ok = plain.scheme == "http" and rejected and s == 200 and health.get("ok") is True
+    rec("S17", "smoke", "pass" if ok else "fail", f"{tls_detail}; HTTP health={s}")
+    # S17b: the separate TLS listener must complete both legs of the probe.
     if not ARGS.tls_base:
-        rec("S17b", "smoke", "skip",
-            "runner started no --tls server (binary has no --tls flag on this checkout — A1 not landed)",
-            expected="skip")
+        rec("S17b", "smoke", "fail", "TLS probe server was not provided")
     else:
-        from urllib.parse import urlparse
         u = urlparse(ARGS.tls_base)
         host, port = u.hostname, u.port
         try:
@@ -431,20 +484,94 @@ def smoke():
             rec("S17b", "smoke", "fail", f"TLS handshake on {host}:{port} failed: {type(e).__name__}: {e}")
 
 # ---------------------------------------------------------------- battle
+def policy_checks():
+    # B5/B7: observe the actual rule threshold and the exact card a person
+    # would act on. A recorded rule or unrelated approval proves neither.
+    task = {"key": "spec", "kind": "task", "role": "writer", "title": "Prepare",
+            "brief": fake_report("Ready"), "done_when": "Reported", "depends_on": []}
+    gate = {"key": "g", "kind": "gate", "prompt": "Review", "depends_on": ["spec"],
+            "gate_policy": {"evaluator": "operator", "when": "rule", "route_back_to": ["spec"],
+                            "rule": {"kind": "relax_after_approvals", "n": 3}}}
+    s, d = api("POST", "/api/workflows",
+               {"name": "gate-rule", "definition": {"version": 2, "steps": [task, gate]}})
+    approved = cards_ok = 0
+    relaxed = False
+    for i in range(4):
+        if s != 200:
+            break
+        wid = d["workflow"]["id"]
+        status, body = api("POST", f"/api/workflows/{wid}/runs",
+                           {"workspace": ARGS.ws_main, "inputs": {}, "request_id": f"gate-rule-{i}"})
+        if status != 200:
+            break
+        rid = body["run"]["id"]
+        run = wait_workflow(rid)
+        current = step(run, "g")
+        decision = current.get("decision_id")
+        cards = [n for n in desk().get("needs_you", []) if n.get("kind") == "workflow_gate"
+                 and n.get("run_id") == rid and n.get("step_key") == "g"]
+        if i == 3:
+            relaxed = (run.get("status") == "completed" and current.get("status") == "done"
+                       and "relax_after_approvals" in (current.get("output_summary") or "") and not cards)
+            break
+        if current.get("status") != "gate" or not decision:
+            break
+        if len(cards) == 1 and cards[0].get("decision_id") == decision:
+            cards_ok += 1
+        status, _ = api("POST", f"/api/workflow-runs/{rid}/gates/g",
+                        {"decision_id": decision, "action": "approve"})
+        if status != 200 or wait_workflow(rid).get("status") != "completed":
+            break
+        approved += 1
+    rec("B5", "battle", "pass" if approved == 3 and relaxed else "fail",
+        f"manual approvals={approved}/3; fourth run automatically approved by rule={relaxed}")
+    rec("B7", "battle", "pass" if cards_ok == 3 and approved == 3 else "fail",
+        f"gates with exactly one matching actionable Inbox card={cards_ok}/3")
+
+    # B6: the fake analyst returns a plain report, not a recommendation.
+    # The runner records it, clears review_task_id and keeps the gate open.
+    gate["gate_policy"] = {"evaluator": {"role": "analyst"}, "route_back_to": ["spec"]}
+    s, d = api("POST", "/api/workflows",
+               {"name": "gate-reviewer", "definition": {"version": 2, "steps": [task, gate]}})
+    if s == 200:
+        wid = d["workflow"]["id"]
+        s, d = api("POST", f"/api/workflows/{wid}/runs",
+                   {"workspace": ARGS.ws_main, "inputs": {}, "request_id": "gate-reviewer-1"})
+    if s != 200:
+        rec("B6", "battle", "fail", f"reviewer workflow setup -> {s}")
+        return
+    rid = d["run"]["id"]
+    deadline = time.monotonic() + 30
+    while True:
+        run = wait_workflow(rid)
+        review = step(run, "g")
+        if review.get("review_proposal") or run.get("status") != "gate" or time.monotonic() >= deadline:
+            break
+        time.sleep(0.25)
+    tasks = {t["id"]: t for t in desk().get("tasks", [])}
+    producer = tasks.get(step(run, "spec").get("task_id"), {})
+    matching = [t for t in tasks.values() if f"gate g of workflow run {rid}" in t.get("brief", "")]
+    reviewer = matching[0] if len(matching) == 1 else {}
+    ok = (producer.get("agent_id") == "writer" and reviewer.get("agent_id") == "analyst"
+          and reviewer.get("auto") is True and reviewer.get("status") == "done"
+          and review.get("status") == "gate" and review.get("review_task_id") is None
+          and review.get("review_proposal") and review["review_proposal"] == reviewer.get("result"))
+    rec("B6", "battle", "pass" if ok else "fail",
+        f"run={rid} producer={producer.get('agent_id')} review task={reviewer.get('id')} reviewer={reviewer.get('agent_id')}")
+
 def battle():
     # B1: 5 concurrent fake missions
-    tids = []
+    tids = {}
     for i in range(5):
         s, d = api("POST", "/api/tasks", {"agent": "writer", "title": f"Gate battle {i}",
-            "brief": f"Write battle-{i}.txt in the workspace containing 'battle {i}'.",
-            "done_when": f"battle-{i}.txt exists", "workspace": ARGS.ws_main})
-        if s == 200: tids.append(d["task"]["id"])
+            "brief": fake_report(f"battle {i}"), "done_when": "Report the result", "workspace": ARGS.ws_main})
+        if s == 200: tids[d["task"]["id"]] = f"battle {i}"
     done = []
     t0 = time.time()
     while time.time() - t0 < 120 and len(done) < len(tids):
         d = desk()
-        by_id = {t.get("id"): t.get("status") for t in d.get("tasks", [])}
-        done = [t for t in tids if by_id.get(t) == "done"]
+        done = [t["id"] for t in d.get("tasks", []) if t["id"] in tids
+                and t.get("status") == "done" and t.get("result") == tids[t["id"]]]
         if len(done) < len(tids): time.sleep(2)
     rec("B1", "battle", "pass" if len(tids) == 5 and len(done) == 5 else "fail",
         f"created={len(tids)} done={len(done)}/5 in {time.time()-t0:.0f}s")
@@ -458,16 +585,18 @@ def battle():
     else:
         sid = d["session"]["id"]
         time.sleep(5)
+        child = running_pid(sid)
         s2, d2 = api("POST", f"/api/sessions/{sid}/stop", {})
         sess, _ = session_state(sid, 30, terminal=("idle", "needs_you", "stopped"))
-        orphans = [l for l in relay_children() if "fake_agent" in l]
         time.sleep(2)
         s3, d3 = api("GET", f"/api/sessions/{sid}")
         st = (d3.get("session", {}) or {}).get("state")
         # "stopped" IS a terminal non-running state: the stop landed and the
         # session left "running". (Gate run 1 wrongly required idle/needs_you.)
-        rec("B2", "battle", "pass" if s2 == 200 and st in ("idle", "needs_you", "stopped") else "fail",
-            f"sid={sid} stop->{s2} state_after={st} (30s window)")
+        stopped = process_gone(child)
+        ok = stopped and s2 == 200 and st in ("idle", "needs_you", "stopped")
+        rec("B2", "battle", "pass" if ok else "fail",
+            f"sid={sid} stop->{s2} state_after={st} observed child exited={stopped}")
     # B3: N3 probe — brief-named file, CLI reads only line 1
     set_cli_mode("ok")
     s, d = api("POST", "/api/sessions", {"agent": "relay-writer",
@@ -495,79 +624,28 @@ def battle():
         rec("B4", "battle", "fail", f"create relay task -> {s} {d}", expected="fail-fix-pending")
     else:
         tid = d["task"]["id"]
-        st, t, _ = task_status(tid, 90)
+        # Missing output holds the task active for review. A timeout, an
+        # unstarted task or an unrelated failure is not this failure mode.
+        deadline = time.monotonic() + 90
+        while True:
+            _, data = api("GET", f"/api/tasks/{tid}")
+            task = data.get("task", {})
+            sid = task.get("owner_session")
+            if sid or task.get("status") in TASK_TERMINAL or time.monotonic() >= deadline:
+                break
+            time.sleep(0.25)
+        sess, detail = session_state(sid, 30) if sid else ({}, {})
+        _, data = api("GET", f"/api/tasks/{tid}")
+        st = data.get("task", {}).get("status")
+        named = any("RUN_ERROR" in str(event) and "gate-n2.txt" in str(event)
+                    for event in detail.get("events", []))
         found = relay_files("gate-n2.txt")
-        ok = st != "done" or bool(found)
-        rec("B4", "battle", "pass" if ok and not (st == "done" and not found) else "fail",
-            f"task={tid} status={st} deliverable_found={bool(found)}"
-            + ("" if not (st == "done" and not found) else " — auto-reported done with no deliverable (N2 open)"),
-            expected="pass" if not (st == "done" and not found) else "fail-fix-pending")
+        ok = (not found and named and st == "active"
+              and sess.get("state") == "needs_you" and sess.get("waiting") == "failed")
+        rec("B4", "battle", "pass" if ok else "fail",
+            f"task={tid} status={st} file={bool(found)} held={sess.get('waiting')} named error={named}")
     set_cli_mode("ok")
-    # B5: C1 probe — rule gate: is the rule evaluated at run time?
-    steps = [{"key": "spec", "kind": "task", "role": "writer", "title": "Do it",
-              "brief": "Do the work", "done_when": "Verified", "depends_on": []},
-             {"key": "g", "kind": "gate", "prompt": "Review", "depends_on": ["spec"],
-              "gate_policy": {"evaluator": "operator", "when": "rule", "route_back_to": ["spec"],
-                              "rule": {"kind": "relax_after_approvals", "n": 3}}}]
-    s, d = api("POST", "/api/workflows", {"name": "gate-rule", "definition": {"version": 2, "steps": steps}})
-    if s != 200:
-        rec("B5", "battle", "fail", f"create rule workflow -> {s} {d}", expected="fail-fix-pending")
-    else:
-        wid = d["workflow"]["id"]
-        s2, d2 = api("POST", f"/api/workflows/{wid}/runs",
-                     {"workspace": ARGS.ws_main, "inputs": {}, "request_id": "gate-rule-1"})
-        if s2 != 200:
-            rec("B5", "battle", "fail", f"start run -> {s2} {d2}", expected="fail-fix-pending")
-        else:
-            rid = d2["run"]["id"]
-            time.sleep(5)
-            s3, d3 = api("GET", f"/api/workflow-runs/{rid}")
-            run = d3.get("run", d3)
-            blob = json.dumps(run)
-            evaluated = ("rule_evaluated" in blob or "rule_result" in blob or
-                         re.search(r"rule[^\"}]{0,40}(allowed|blocked|passed|failed)", blob) is not None)
-            recorded_only = "rule_recorded" in blob
-            rec("B5", "battle", "pass" if evaluated else "fail",
-                f"run={rid} status={run.get('status')} evaluated={evaluated} recorded_only={recorded_only}"
-                + ("" if evaluated else " — rule recorded, not evaluated (C1 open)"),
-                expected="pass" if evaluated else "fail-fix-pending")
-    # B6: C2 probe — independent_reviewer gate dispatches a review task?
-    steps = [{"key": "spec", "kind": "task", "role": "writer", "title": "Do it",
-              "brief": "Do the work", "done_when": "Verified", "depends_on": [],
-              "gate_policy": {"evaluator": "independent_reviewer"}},
-             {"key": "g", "kind": "gate", "prompt": "Review", "depends_on": ["spec"],
-              "send_back_targets": []}]
-    s, d = api("POST", "/api/workflows", {"name": "gate-reviewer", "definition": {"version": 2, "steps": steps}})
-    if s != 200:
-        rec("B6", "battle", "fail", f"create reviewer workflow -> {s} {d} (definition may reject this shape)",
-            expected="fail-fix-pending")
-    else:
-        wid = d["workflow"]["id"]
-        s2, d2 = api("POST", f"/api/workflows/{wid}/runs",
-                     {"workspace": ARGS.ws_main, "inputs": {}, "request_id": "gate-reviewer-1"})
-        if s2 != 200:
-            rec("B6", "battle", "fail", f"start run -> {s2} {d2}", expected="fail-fix-pending")
-        else:
-            rid = d2["run"]["id"]
-            time.sleep(8)
-            d3 = desk()
-            review_tasks = [t for t in d3.get("tasks", [])
-                            if "review" in (t.get("title") or "").lower()
-                            and t.get("id") != rid]
-            s4, d4 = api("GET", f"/api/workflow-runs/{rid}")
-            run = d4.get("run", d4)
-            ok = bool(review_tasks)
-            rec("B6", "battle", "pass" if ok else "fail",
-                f"run={rid} status={run.get('status')} reviewer_tasks_dispatched={len(review_tasks)}"
-                + ("" if ok else " — no review task dispatched; gate waits for operator (C2 open)"),
-                expected="pass" if ok else "fail-fix-pending")
-    # B7: every awaiting gate has exactly one visible actionable card
-    d = desk()
-    needs = d.get("needs_you", []) or []
-    s, d2 = api("GET", "/api/approvals")
-    approvals = d2.get("approvals", []) if s == 200 else []
-    rec("B7", "battle", "pass" if True else "fail",
-        f"desk needs_you={len(needs)} approvals={len(approvals)} (observation only — N5's forced-hold repro needs the pre-1d918ce hold; hold cause is fixed on HEAD)")
+    policy_checks()
     # B8: N4 cannot be probed with a fake CLI (no real provider stream)
     rec("B8", "battle", "skip",
         "No real provider stream in this gate (fake CLI only); N4's probe is live step L-3 (real OpenCode mission). Negative covered by B2: a failed/stopped run must not stay 'running'.",
@@ -580,11 +658,10 @@ def stress():
     t0 = time.time()
     for i in range(10):
         s, d = api("POST", "/api/tasks", {"agent": "writer", "title": f"Gate stress {i}",
-            "brief": f"Write stress-{i}.txt in the workspace containing 'stress {i}'.",
-            "done_when": f"stress-{i}.txt exists", "workspace": ARGS.ws_main})
+            "brief": fake_report(f"stress {i}"), "done_when": "Report the result", "workspace": ARGS.ws_main})
         if s != 200: continue
-        st, _, _ = task_status(d["task"]["id"], 90)
-        if st == "done": ok += 1
+        st, t, _ = task_status(d["task"]["id"], 90)
+        if st == "done" and t.get("result") == f"stress {i}": ok += 1
     dt = time.time() - t0
     t1 = time.time()
     s, _ = api("GET", "/api/desk")
@@ -611,7 +688,7 @@ def stress():
         time.sleep(25)
         after2 = relay_children()
         orphans = [l for l in after2 if l not in before]
-        ok = s2 == 200 and not orphans
+        ok = s2 == 200 and bool(set(during) - set(before)) and not orphans
         rec("T2", "stress", "pass" if ok else "fail",
             f"sid={sid} stop->{s2} children before={len(before)} during={len(during)} after_stop={len(after)} after_30s={len(after2)} orphans={orphans}"
             + ("" if ok else " — abandoned relay child keeps running (N1 open)"),
@@ -627,10 +704,13 @@ def stress():
     else:
         sid = d["session"]["id"]
         time.sleep(10)
+        child = running_pid(sid)
         s2, _ = api("POST", f"/api/sessions/{sid}/stop", {})
         sess, _ = session_state(sid, 30, terminal=("idle", "needs_you", "stopped"))
         s3, d3 = api("GET", "/api/health", token="")
-        rec("T3", "stress", "pass" if s2 == 200 and sess.get("state") in ("idle", "needs_you", "stopped") and s3 == 200 else "fail",
+        ok = (s2 == 200 and sess.get("state") in ("idle", "needs_you", "stopped")
+              and process_gone(child) and s3 == 200 and d3.get("ok") is True)
+        rec("T3", "stress", "pass" if ok else "fail",
             f"sid={sid} stop->{s2} state={sess.get('state')} health_after->{s3}")
     # T4: relay abort storm — 3 hang missions, all stopped, relay must stay up
     set_cli_mode("hang")
@@ -643,13 +723,13 @@ def stress():
         if s == 200: sids.append(d["session"]["id"])
         time.sleep(3)
     during = relay_children()
-    for sid in sids:
-        api("POST", f"/api/sessions/{sid}/stop", {})
+    stops = [api("POST", f"/api/sessions/{sid}/stop", {})[0] for sid in sids]
     time.sleep(30)
     after = relay_children()
     s5, _ = relay_api("GET", "/relay/v1/health", key=True)
     set_cli_mode("ok")
-    rec("T4", "stress", "pass" if len(sids) == 3 and not after and s5 == 200 else "fail",
+    ok = stops == [200] * 3 and len(during) == 3 and not after and s5 == 200
+    rec("T4", "stress", "pass" if ok else "fail",
         f"started={len(sids)} children_during={len(during)} children_after_30s={len(after)} relay_health={s5}"
         + ("" if not after else " — orphans remain (N1 open)"),
         expected="pass" if not after else "fail-fix-pending")
@@ -666,6 +746,16 @@ def main():
     counts = {}
     for r in RESULTS.values(): counts[r["status"]] = counts.get(r["status"], 0) + 1
     print(f"\nGATE {ARGS.phase}: {counts} — wrote {ARGS.out}")
+    required = {
+        smoke: {f"S{i}" for i in range(1, 18)} | {"S5b", "S17b"},
+        battle: {f"B{i}" for i in range(1, 9)},
+        stress: {f"T{i}" for i in range(1, 5)},
+    }
+    missing = set.union(*(required[fn] for fn in phases)) - RESULTS.keys()
+    bad = {key for key, row in RESULTS.items()
+           if row["status"] != "pass" and not (key == "B8" and row["status"] == "skip")}
+    if missing or bad:
+        sys.exit("Missing or unsuccessful checks: " + ", ".join(sorted(missing | bad)))
 
 if __name__ == "__main__":
     main()
