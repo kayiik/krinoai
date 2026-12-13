@@ -54,3 +54,9 @@ overlapping assignments and inspects each resulting file without executing
 it. Both providers claim success. Exactly one file must be correct. The
 check also stops one server and verifies that the surviving one still works.
 It exercises the server protocol and file tools without live model inference.
+
+Add `--workers 8` to rehearse a larger batch. This checks all eight file
+edits and expects two deliberate errors. Register all project paths before
+dispatch. Adding projects during launch can change the approval context and
+put work on hold. Keep the approval check enabled. The test sets the desk
+concurrency limit to match the number of disposable workers.

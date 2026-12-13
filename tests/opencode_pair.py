@@ -1,7 +1,7 @@
-"""Direct dispatch to two local OpenCode 2.4.5 servers with scripted models.
+"""Direct dispatch to local OpenCode 2.4.5 servers with scripted models.
 
-Use only temporary projects and local credentials. Both models claim success.
-The supervisor must check the actual changes and reject the incorrect one.
+Use only temporary projects and local credentials. All models claim success.
+The supervisor must check the actual changes and reject each incorrect one.
 This tests routing and file tools, independently of the collaborative relay.
 """
 import argparse
@@ -42,9 +42,10 @@ def launch(stack, command, folder, home, **extra):
     return process
 
 
-def desk(stack, folder, krino):
+def desk(stack, folder, krino, count):
     state, listen = folder / "state", port()
-    process = launch(stack, [krino, "serve", "--state", state, "--port", listen, "--max-agents", "2"], folder, folder)
+    process = launch(stack, [krino, "serve", "--state", state, "--port", listen,
+                             "--max-agents", str(count)], folder, folder)
 
     def api(path, data=None, *, expect_unreachable=False):
         token = (state / "operator.token").read_text().strip()
@@ -91,7 +92,7 @@ class Model(BaseHTTPRequestHandler):
         model = self.server
         messages = data["messages"]
         names = {t["function"]["name"] for t in data.get("tools", []) if "function" in t}
-        if model.other in str(messages):
+        if any(label in str(messages) for label in model.others):
             model.misrouted = True
         if not data.get("stream"):
             self.send_json({"id": "meta", "model": "probe", "object": "chat.completion",
@@ -102,7 +103,7 @@ class Model(BaseHTTPRequestHandler):
         finish = "stop"
         if (model.label in str(messages) and "write" in names
                 and not any(m["role"] == "tool" for m in messages)):
-            # Both providers must reach this point before either returns a file edit.
+            # Every provider must reach this point before any file edit.
             try:
                 model.barrier.wait(timeout=20)
             except threading.BrokenBarrierError:
@@ -130,8 +131,12 @@ class Model(BaseHTTPRequestHandler):
 def start_box(stack, folder, api, opencode, i, labels, candidate, barrier):
     work = folder / f"checkout-{i}"
     subprocess.run(["git", "init", "-q", work], check=True)
+    # Launch authority includes the registered project set. A project added
+    # during another launch can legitimately hold that launch for approval.
+    api("projects", {"path": str(work), "name": f"Assignment project {i}"})
     model = ThreadingHTTPServer(("127.0.0.1", 0), Model)
-    model.folder, model.label, model.other = work, labels[i], labels[1 - i]
+    model.folder, model.label = work, labels[i]
+    model.others = [label for label in labels if label != model.label]
     model.barrier, model.candidate = barrier, candidate
     model.writes, model.misrouted = 0, False
     threading.Thread(target=model.serve_forever, daemon=True).start()
@@ -181,7 +186,8 @@ def dispatch(api, worker, answer):
         raise RuntimeError(f"Unsuccessful OpenCode turn on {agent} ({run['outcome']}): "
                            + str(result["output"])[-370:])
     output = str(result["output"])
-    check("All tests passed" in output and model.label in output and model.other not in output,
+    check("All tests passed" in output and model.label in output
+          and all(label not in output for label in model.others),
           "Missing or mismatched completion")
     return sid
 
@@ -201,16 +207,17 @@ def verify(model, expected):
     return value == expected
 
 
-def run(stack, folder, krino, opencode):
-    api, process = desk(stack, folder, krino)
-    barrier = threading.Barrier(2)
-    labels = [secrets.token_hex(12) for _ in range(2)]
-    expected = [secrets.randbelow(10000) + 1 for _ in range(2)]
-    # The second model is deliberately wrong.
-    workers = [start_box(stack, folder, api, opencode, i, labels, expected[i] + i, barrier)
-               for i in range(2)]
+def run(stack, folder, krino, opencode, count):
+    api, process = desk(stack, folder, krino, count)
+    barrier = threading.Barrier(count)
+    labels = [secrets.token_hex(12) for _ in range(count)]
+    expected = [secrets.randbelow(10000) + 1 for _ in range(count)]
+    # Seed one incorrect edit in the pair and two in the larger rehearsal.
+    incorrect = {1} if count == 2 else {1, 6}
+    workers = [start_box(stack, folder, api, opencode, i, labels, expected[i] + int(i in incorrect), barrier)
+               for i in range(count)]
     stop(process)
-    api, _ = desk(stack, folder, krino)
+    api, _ = desk(stack, folder, krino, count)
     agents = api("agents")["agents"]
     for _, rt, agent, server in workers:
         check(any(a["id"] == agent and a["tool"] == rt and a["model"] == "localtest/probe"
@@ -224,24 +231,28 @@ def run(stack, folder, krino, opencode):
                 return False
 
         eventually(discovered)
-    with ThreadPoolExecutor(2) as pool:
-        ids = list(pool.map(lambda i: dispatch(api, workers[i], expected[i]), range(2)))
-    check(ids[0] != ids[1], "The two assignments shared a session")
-    check([verify(w[0], answer) for w, answer in zip(workers, expected)] == [True, False],
-          "The independent check must accept exactly the correct file")
+    with ThreadPoolExecutor(count) as pool:
+        ids = list(pool.map(lambda i: dispatch(api, workers[i], expected[i]), range(count)))
+    check(len(set(ids)) == count, "Assignments shared a session")
+    rejected = {i for i, w in enumerate(workers) if not verify(w[0], expected[i])}
+    check(rejected == incorrect, f"Expected incorrect edits at {incorrect}, rejected {rejected}")
     stop(workers[1][3])
     error = api(f"runtimes/{workers[1][1]}/test", {}, expect_unreachable=True)
     check("connect" in error["error"]["message"].lower(), "Missing connection failure reason")
-    check(api(f"runtimes/{workers[0][1]}/test", {})["ok"], "Healthy server unavailable")
+    for i, (_, runtime, _, _) in enumerate(workers):
+        if i != 1:
+            check(api(f"runtimes/{runtime}/test", {})["ok"], "Healthy server unavailable")
     check(next(a for a in api("agents")["agents"] if a["id"] == workers[1][2])["tool"] == workers[1][1],
           "Unreachable server silently replaced")
-    print("PASS parallel dispatch, independent file checks, desk restart and single-server failure")
+    print(f"PASS {count} concurrent servers, rejected {len(rejected)} of {count} edits, "
+          "desk restart and single-server failure")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--krino", type=Path, default=Path("target/debug/krino"))
     parser.add_argument("--opencode", type=Path, required=True)
+    parser.add_argument("--workers", type=int, choices=[2, 8], default=2)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
-        run(stack, Path(tmp), args.krino.resolve(), args.opencode.resolve())
+        run(stack, Path(tmp), args.krino.resolve(), args.opencode.resolve(), args.workers)
