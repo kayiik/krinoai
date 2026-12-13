@@ -90,6 +90,7 @@ pub struct TaskRow {
     pub status: String,
     pub parent_id: Option<i64>,
     pub auto: bool,
+    pub requires_worker_tools: bool,
     pub tool: Option<String>,
     pub model: Option<String>,
     pub permissions: Option<String>,
@@ -142,7 +143,7 @@ pub struct TaskRow {
     pub completed_by: Option<String>,
 }
 
-const TASK_COLS: &str = "t.id,t.workspace_id,w.path,t.title,t.brief,t.priority,t.status,t.parent_id,t.auto,t.tool,t.model,t.permissions,t.owner_session,t.note,t.result,t.handoff,t.created_by,t.reviewed,t.created_at,t.updated_at,t.completed_at,t.isolation,t.agent_id,t.done_when,t.origin,(SELECT json_object('routine_id',rr.routine_id,'run_id',rr.id,'definition_revision',rr.definition_revision,'status',rr.status,'reason',rr.reason) FROM routine_runs rr WHERE rr.task_id=t.id),t.outcome,t.workflow_step_run_id,t.stance,t.extra_addons,t.inherited_fields,t.refs,t.route,t.revises_task_id,t.owner_kind,t.due_at,t.on_overdue,t.overdue_notified_at,t.criteria,t.connection_id,t.assigned_to,t.completed_by";
+const TASK_COLS: &str = "t.id,t.workspace_id,w.path,t.title,t.brief,t.priority,t.status,t.parent_id,t.auto,t.tool,t.model,t.permissions,t.owner_session,t.note,t.result,t.handoff,t.created_by,t.reviewed,t.created_at,t.updated_at,t.completed_at,t.isolation,t.agent_id,t.done_when,t.origin,(SELECT json_object('routine_id',rr.routine_id,'run_id',rr.id,'definition_revision',rr.definition_revision,'status',rr.status,'reason',rr.reason) FROM routine_runs rr WHERE rr.task_id=t.id),t.outcome,t.workflow_step_run_id,t.stance,t.extra_addons,t.inherited_fields,t.refs,t.route,t.revises_task_id,t.owner_kind,t.due_at,t.on_overdue,t.overdue_notified_at,t.criteria,t.connection_id,t.assigned_to,t.completed_by,t.requires_worker_tools";
 
 fn task_row(r: &rusqlite::Row) -> rusqlite::Result<TaskRow> {
     Ok(TaskRow {
@@ -191,6 +192,7 @@ fn task_row(r: &rusqlite::Row) -> rusqlite::Result<TaskRow> {
         connection_id: r.get(39)?,
         assigned_to: r.get(40)?,
         completed_by: r.get(41)?,
+        requires_worker_tools: r.get(42)?,
         routine: r.get::<_, Option<String>>(25)?.map(|s| serde_json::from_str(&s).map_err(|e|
             rusqlite::Error::FromSqlConversionFailure(25, rusqlite::types::Type::Text, Box::new(e)))).transpose()?,
     })
@@ -269,6 +271,7 @@ impl TaskRow {
             "refs": self.refs, "route": self.route,
         });
         let object = value.as_object_mut().expect("task json is an object");
+        object.insert("requires_worker_tools".into(), json!(self.requires_worker_tools));
         object.insert("owner_kind".into(), json!(self.owner_kind));
         object.insert("assigned_to".into(), json!(self.assigned_to));
         object.insert("completed_by".into(), json!(self.completed_by));
@@ -331,6 +334,7 @@ pub struct NewTask {
     pub priority: String,
     pub parent_id: Option<i64>,
     pub auto: bool,
+    pub requires_worker_tools: bool,
     pub tool: Option<String>,
     pub model: Option<String>,
     pub permissions: Option<String>,
@@ -676,6 +680,11 @@ impl Store {
                 c.execute("UPDATE tasks SET stance=?2,extra_addons=?3 WHERE id=?1",params![id,stance,serde_json::to_string(&extras)?])?;
             }
             c.execute("UPDATE tasks SET updated_at=?2 WHERE id=?1", params![id, now_ms()])?;
+            if let Some(required) = v.get("requires_worker_tools") {
+                let required = required.as_bool().ok_or_else(|| bad("requires_worker_tools must be a boolean"))?;
+                c.execute("UPDATE tasks SET requires_worker_tools=?2 WHERE id=?1", params![id,required])?;
+            }
+            Self::check_task_runtime_in(c, id)?;
             Self::audit_in(c, actor, "task.edit", &code(id), &clip(&v.to_string(), 2000))?;
             Ok(())
         })?;
@@ -730,6 +739,19 @@ impl Store {
         let ids = self.tx(|c| Self::create_tasks_in(c, &items))?;
         self.notify();
         ids.into_iter().map(|id| self.task(id)).collect()
+    }
+
+    fn check_task_runtime_in(c: &Connection, id: i64) -> Result<()> {
+        let t = Self::task_in(c, id)?;
+        if t.requires_worker_tools {
+            let agent = match &t.agent_id {
+                Some(id) => Some(Self::agent_in(c, id)?),
+                None => Self::default_agent_in(c)?,
+            };
+            let runtime = t.dispatch_settings(&Self::settings_in(c)?, agent.as_ref()).tool;
+            Self::runtime_in(c, &runtime)?.require_worker_tools()?;
+        }
+        Ok(())
     }
 
     fn validate_task_profile_in(c: &Connection, agent_id: Option<&str>, stance: Option<&str>, extras: &[String]) -> Result<()> {
@@ -882,6 +904,10 @@ impl Store {
                     owner_kind, n.due_at, n.on_overdue, criteria.as_ref().map(|v| v.to_string()), n.connection_id, assigned_to],
             )?;
             let id = c.last_insert_rowid();
+            if n.requires_worker_tools {
+                c.execute("UPDATE tasks SET requires_worker_tools=1 WHERE id=?1", [id])?;
+                Self::check_task_runtime_in(c, id)?;
+            }
             if let Some(parent)=n.parent_id {
                 Self::inherit_authorized_work_in(c,"task",&parent.to_string(),"task",&id.to_string())?;
             }
@@ -2067,7 +2093,7 @@ impl Store {
                         brief:format!("Follow-up on {} \"{}\".\nPrevious result:\n{}\n\nNow: {text}", t.code(), t.title, t.result.clone().unwrap_or_default()),
                         priority:t.priority.clone(), auto:true, tool:t.tool.clone(), model:t.model.clone(), permissions:t.permissions.clone(),
                         stance:t.stance.clone(), extra_addons:t.extra_addons.clone(),
-                        inherited_fields:t.inherited_fields,
+                        inherited_fields:t.inherited_fields, requires_worker_tools:t.requires_worker_tools,
                         created_by:"operator".into(), isolation:t.isolation.clone(), agent_id:t.agent_id.clone(),
                         done_when:t.done_when.clone(), origin:Some("operator".into()), ..Default::default()
                     }])?;
@@ -2105,6 +2131,9 @@ impl Store {
             let ag = Self::agent_in(c, agent)?;
             if ag.archived || ag.is_assistant() {
                 return Err(bad(format!("{} can't take missions", ag.name)));
+            }
+            if t.requires_worker_tools {
+                Self::runtime_in(c, &ag.tool)?.require_worker_tools()?;
             }
             retire_occurrence_in(c, id, "Mission reassigned; explicitly Start when ready", now_ms())?;
             let retired: bool = c.query_row(

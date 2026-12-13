@@ -636,6 +636,7 @@ impl Store {
     /// own its task's dependencies and its parent task. Decisions answered once reach every
     /// dependent agent without the operator relaying them.
     fn decisions_for(&self, s: &SessionRow, task: Option<&TaskRow>) -> Result<Vec<Value>> {
+        let project_id = task.map_or(s.workspace_id, |t| t.workspace_id);
         let mut sources: Vec<String> = vec![s.id.clone()];
         if let Some(p) = &s.parent_id {
             sources.push(p.clone());
@@ -657,6 +658,9 @@ impl Store {
         }
         let mut out = vec![];
         for src in &sources {
+            if src != &s.id && !self.session(src).and_then(|other| self.session_project(&other)).is_ok_and(|(id, _)| id == project_id) {
+                continue;
+            }
             for set in self.session_question_sets(src)? {
                 if matches!(set.state.as_str(), "answered" | "settled" | "implementing") || set.round > 1 {
                     let last_answered = if set.state == "open" { set.round - 1 } else { set.round };
@@ -689,11 +693,13 @@ impl Store {
                     .depends_on
                     .iter()
                     .filter_map(|d| self.task(*d).ok())
+                    .filter(|d| d.workspace_id == project_id)
                     .map(|d| json!({"id": d.id, "code": d.code(), "title": d.title, "status": d.status, "result": d.result}))
                     .collect::<Vec<_>>();
                 let subs = self
                     .subtasks(t.id)?
                     .iter()
+                    .filter(|x| x.workspace_id == project_id)
                     .map(|x| {
                         let owner = x.owner_session.as_ref().and_then(|o| self.session(o).ok()).map(|o| o.name);
                         json!({"id": x.id, "code": x.code(), "title": x.title, "status": x.status, "owner": owner, "result": x.result, "note": x.note})
@@ -702,6 +708,7 @@ impl Store {
                 let parent = t
                     .parent_id
                     .and_then(|p| self.task(p).ok())
+                    .filter(|p| p.workspace_id == project_id)
                     .map(|p| json!({"id": p.id, "code": p.code(), "title": p.title, "brief": clip(&p.brief, 4000)}));
                 json!({"id": t.id, "code": t.code(), "title": t.title, "brief": t.brief, "done_when": t.done_when, "status": t.status,
                     "note": t.note, "result": t.result, "outcome":t.outcome, "routine":t.routine,
@@ -717,14 +724,14 @@ impl Store {
                 && self.session_project(o).is_ok_and(|(id, _)| id == project_id))
             .map(|o| json!({"id": o.id, "name": o.name, "state": o.state, "task": o.task_id.map(code), "activity": o.activity}))
             .collect::<Vec<_>>();
-        let open_tasks = self
-            .tasks()?
-            .into_iter()
-            .filter(|t| t.workspace_id == project_id && matches!(t.status.as_str(), "open" | "active" | "blocked"))
+        let project_tasks: Vec<_> = self.tasks()?.into_iter().filter(|t| t.workspace_id == project_id).collect();
+        let project_task_ids: std::collections::HashSet<_> = project_tasks.iter().map(|t| t.id).collect();
+        let open_tasks = project_tasks.iter()
+            .filter(|t| matches!(t.status.as_str(), "open" | "active" | "blocked"))
             .map(|t| {
                 let owner = t.owner_session.as_ref().and_then(|o| self.session(o).ok()).map(|o| o.name);
                 json!({"id": t.id, "code": t.code(), "title": t.title, "status": t.status, "owner": owner,
-                    "priority": t.priority, "depends_on": t.depends_on})
+                    "priority": t.priority, "depends_on": t.depends_on.iter().filter(|id| project_task_ids.contains(id)).collect::<Vec<_>>()})
             })
             .collect::<Vec<_>>();
         let board = self.native_mail_presentation(self.project_mail(project_id, true, 10)?,native_run)?;
@@ -733,13 +740,15 @@ impl Store {
         let operator = names.quoted_operator();
         let product = names.quoted_product();
         let me = s.agent_id.as_deref().and_then(|a| self.agent(a).ok());
-        let all_sessions = self.sessions()?;
+        let all_sessions: Vec<_> = self.sessions()?.into_iter()
+            .filter(|o| self.session_project(o).is_ok_and(|(id, _)| id == project_id)).collect();
         let team: Vec<Value> = self
             .agents(false)?
             .into_iter()
-            .filter(|a| a.builtin.is_none())
+            .filter(|a| a.builtin.is_none() && a.workspace_id.is_none_or(|id| id == project_id))
             .map(|a| {
-                let (working, open) = self.agent_counts(&a.id).unwrap_or((0, 0));
+                let working = all_sessions.iter().filter(|o| o.agent_id.as_ref() == Some(&a.id) && o.state == "running").count();
+                let open = project_tasks.iter().filter(|t| t.agent_id.as_ref() == Some(&a.id) && matches!(t.status.as_str(), "open" | "active" | "blocked")).count();
                 // Where to reach the agent with krino-message: its conversations that aren't stopped.
                 let conversations: Vec<Value> = all_sessions
                     .iter()

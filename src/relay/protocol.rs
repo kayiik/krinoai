@@ -5,14 +5,9 @@
 //! `krino_relay_...` key on every request; the key is never an
 //! operator token or operator MCP key.
 //!
-//! HONEST LIMIT (v1): Krino has no TLS stack — no TLS listener
-//! exists today. The client side speaks https via ureq/rustls, and
-//! [`validate_relay_url`] refuses plaintext remote relays, so a
-//! remote relay over plain HTTP can never be configured by mistake.
-//! What remains is either adding a TLS listener to Krino (rustls,
-//! certificate pinned on first pairing) or running the relay behind
-//! an operator-provided tunnel. Until one of those lands, remote
-//! relays are configuration-refused, not silently insecure.
+//! Remote relays use HTTPS with public roots or a pinned certificate.
+//! A relay worker lease authorizes one local MCP listener. No desk
+//! credential or callback address is sent to the relay.
 use crate::util::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -27,9 +22,7 @@ pub const RELAY_MAX_FILES_TOTAL_BYTES: usize = 256 * 1024;
 
 /// A relay URL is valid only as loopback http (local/test) or remote
 /// https — the same rule as [`crate::store::valid_server_url`].
-/// Plaintext remote HTTP is refused: there is no TLS listener to
-/// terminate it, and a relay carrying launch leases and GitHub tokens
-/// must never run over plaintext.
+/// Launch leases and GitHub tokens must never travel over plaintext remotely.
 pub fn validate_relay_url(url: &str) -> bool {
     crate::store::valid_server_url(url)
 }
@@ -99,6 +92,35 @@ pub struct RelayLeaseDelivery {
     pub allowed_dirs: Vec<String>,
 }
 
+/// Correlation data for a worker bridge. The desk holds its own copy and
+/// compares the complete lease on each request. The relay mints a separate
+/// worker-only bearer locally. Neither value grants access to desk HTTP.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkerGrant {
+    pub lease_id: String,
+    pub session_id: String,
+    pub run_id: i64,
+    pub project_id: i64,
+    pub expires_at: i64,
+    /// None for a custom relay CLI. An OpenCode adapter receives a
+    /// standalone process and an explicit workspace policy.
+    #[serde(default)]
+    pub opencode_read_only: Option<bool>,
+}
+
+impl WorkerGrant {
+    pub fn new(session_id: &str, run_id: i64, project_id: i64) -> Self {
+        Self {
+            lease_id: new_uuid(),
+            session_id: session_id.into(),
+            run_id,
+            project_id,
+            expires_at: now_ms() + super::leases::LEASE_TTL_MS,
+            opencode_read_only: None,
+        }
+    }
+}
+
 /// One launch lease: the exact argv/env/flags a relay child runs
 /// with. `argv[0]` is the relay-side CLI (from the runtime's `cli`
 /// config); the rest is the exact flag set main computed.
@@ -124,6 +146,8 @@ pub struct RelayRunRequest {
     pub flags: Vec<String>,
     pub allowed_dirs: Vec<String>,
     pub lease: Option<RelayLeaseDelivery>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<WorkerGrant>,
 }
 
 impl RelayRunRequest {
@@ -133,6 +157,14 @@ impl RelayRunRequest {
         }
         if self.session_id.trim().is_empty() || self.session_id.len() > 128 {
             return Err(bad("Relay run request needs a session id"));
+        }
+        if let Some(worker) = &self.worker {
+            let now = now_ms();
+            if worker.run_id != self.run_id || worker.session_id != self.session_id
+                || worker.project_id <= 0 || uuid::Uuid::parse_str(&worker.lease_id).is_err()
+                || worker.expires_at <= now || worker.expires_at > now + super::leases::LEASE_TTL_MS + 30_000 {
+                return Err(bad("Invalid or expired relay worker lease"));
+            }
         }
         if self.cwd.trim().is_empty() || self.cwd.len() > 4096 || self.cwd.contains('\0') {
             return Err(bad("Relay run request needs a working directory"));
@@ -247,6 +279,7 @@ mod tests {
             flags: vec!["--allow-all-tools".into()],
             allowed_dirs: vec![],
             lease: None,
+            worker: None,
         };
         assert!(req.validate().is_ok());
         req.env.push(("GH_TOKEN".into(), "ghp_secret".into()));

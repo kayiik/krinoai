@@ -44,6 +44,64 @@ fn bound_host_tools(app: &App, bound: &Bound) -> Vec<String> {
     }
 }
 
+/// The relay never receives a desk token. Only these worker tools are
+/// offered to a remote child; operator, host and registration tools are
+/// denied even if the configured agent changes during the turn.
+const RELAY_WORKER_TOOLS: &[&str] = &[
+    "state", "update", "delegate", "message", "messages", "report", "claim", "release",
+    "publish_questions", "read_answers", "settle_questions", "withdraw_question",
+    "set_attention", "clear_attention",
+];
+
+pub(crate) fn handle_relay_worker(
+    app: &Shared, session: &str, run: i64, project: i64, request: Value,
+) -> Result<Value> {
+    let task = {
+        let db = app.store.db();
+        Store::check_native_run_in(&db, session, run)?;
+        let me = Store::session_in(&db, session)?;
+        let task = Store::call_task_in(&db, &me, Some(run), None)?;
+        let active: bool = db.query_row(
+            "SELECT activated_at IS NOT NULL AND task_id IS ?2 FROM runs WHERE id=?1",
+            rusqlite::params![run, me.task_id], |r| r.get(0),
+        )?;
+        if !active || me.state == "stopped" || Store::is_assistant_session_in(&db, &me)?
+            || task.as_ref().map_or(me.workspace_id, |t| t.workspace_id) != project
+            || task.as_ref().is_some_and(|t| t.owner_session.as_deref() != Some(session)) {
+            return Err(conflict("RUN_CHANGED", "Worker authorization no longer matches this run"));
+        }
+        task.map(|t| t.id)
+    };
+    let method = request["method"].as_str().unwrap_or_default();
+    if method == "tools/call" {
+        let name = request["params"]["name"].as_str().unwrap_or_default();
+        let args = &request["params"]["arguments"];
+        let wrong_task = |id: &Value| parse_task_ref(id).ok().is_none_or(|id| Some(id) != task);
+        if !RELAY_WORKER_TOOLS.contains(&name)
+            || args.get("session").is_some_and(|id| id != session)
+            || mission_arg(args).is_some_and(wrong_task)
+            || args.get("parent").is_some_and(|id| !id.is_null() && wrong_task(id))
+            || ["project", "workspace", "project_id", "workspace_id", "run_id", "session_id"].iter().any(|k| args.get(k).is_some()) {
+            let denied = Error::new(403, "NOT_ALLOWED", "This worker can only use authorized tools for its current mission and project");
+            return Ok(json!({"jsonrpc":"2.0","id":request["id"],"result":tool_error(denied)}));
+        }
+    }
+    let list = method == "tools/list";
+    let bound = Bound::Native { session: session.to_owned(), run };
+    let mut result = handle(app, bound, request).ok_or_else(|| bad("Missing worker request id"))?;
+    if list {
+        if let Some(tools) = result["result"]["tools"].as_array_mut() {
+            tools.retain(|t| t["name"].as_str().is_some_and(|name| RELAY_WORKER_TOOLS.contains(&name)));
+            for tool in tools {
+                if let Some(props) = tool["inputSchema"]["properties"].as_object_mut() {
+                    props.remove("session");
+                }
+            }
+        }
+    }
+    Ok(result)
+}
+
 /// Handle one JSON-RPC message. `None` means a notification (HTTP 202).
 pub fn handle(app: &Shared, bound: Bound, request: Value) -> Option<Value> {
     let id = request.get("id").cloned();
@@ -387,6 +445,12 @@ fn dispatch(app: &Shared, me: &SessionRow, name: &str, args: &Value, native_run:
                     Some(n) => Some(store.agent(n)?),
                     None => mine.clone(),
                 };
+                if str_arg(it, "workspace").is_some_and(|path| path != project)
+                    || agent.as_ref().and_then(|a| a.workspace_id).is_some_and(|ws| ws != project_id)
+                    || parent.is_some_and(|id| !store.task(id).is_ok_and(|t| t.workspace_id == project_id))
+                    || deps.iter().any(|d| matches!(d, DepRef::Id(id) if !store.task(*id).is_ok_and(|t| t.workspace_id == project_id))) {
+                    return Err(Error::new(403, "NOT_ALLOWED", "Delegation must stay in this project"));
+                }
                 let (tool, model, wanted) = match &agent {
                     Some(a) => (None, str_arg(it, "model").map(str::to_owned), str_arg(it, "permissions").unwrap_or(&a.permissions).to_owned()),
                     None => (
@@ -418,6 +482,9 @@ fn dispatch(app: &Shared, me: &SessionRow, name: &str, args: &Value, native_run:
                     priority: str_arg(it, "priority").unwrap_or("p2").to_owned(),
                     parent_id: parent,
                     auto: it["auto"].as_bool().unwrap_or(default_auto),
+                    requires_worker_tools: task.as_ref().is_some_and(|t| t.requires_worker_tools)
+                        || it.get("requires_worker_tools").map(|v| v.as_bool()
+                            .ok_or_else(|| bad("requires_worker_tools must be a boolean"))).transpose()?.unwrap_or(false),
                     tool,
                     model,
                     // Delegation never widens what the caller may do.

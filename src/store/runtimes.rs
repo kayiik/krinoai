@@ -222,8 +222,20 @@ pub fn validate_runtime_config(driver: &str, raw: &Value, existing: Option<&Valu
             if out.get("machine_id").is_none() && out.get("url").is_none() {
                 return Err(bad("Relay runtime requires a machine_id (a registered relay machine) or a direct url"));
             }
+            if let Some(enabled) = obj.get("worker_tools") {
+                let enabled = enabled.as_bool().ok_or_else(|| bad("worker_tools must be a boolean"))?;
+                out.insert("worker_tools".into(), json!(enabled));
+            }
+            if let Some(adapter) = obj.get("adapter") {
+                if adapter != "opencode" || out.get("worker_tools") != Some(&Value::Bool(true)) {
+                    return Err(bad("The opencode relay adapter requires worker_tools enabled"));
+                }
+                out.insert("adapter".into(), adapter.clone());
+            }
             if let Some(cli) = clean_opt_str(obj.get("cli"), 1024)? {
                 out.insert("cli".into(), json!(cli));
+            } else if out.get("worker_tools") == Some(&Value::Bool(true)) {
+                return Err(bad("Worker tools require a relay CLI configured for MCP"));
             }
             if let Some(wd) = clean_opt_str(obj.get("default_workdir"), 1024)? {
                 out.insert("default_workdir".into(), json!(wd));
@@ -318,6 +330,33 @@ fn validate_tiers(raw: Option<&Value>) -> Result<ModelTiers> {
 }
 
 impl RuntimeRow {
+    pub fn worker_tools(&self) -> bool {
+        match self.driver.as_str() {
+            "relay" => self.config["worker_tools"] == true,
+            "copilot" | "agency" | "opencode-acp" | "custom-acp" => true,
+            _ => false,
+        }
+    }
+
+    pub fn require_worker_tools(&self) -> Result<()> {
+        if !self.worker_tools() {
+            return Err(conflict("WORKER_TOOLS_REQUIRED", format!(
+                "{} is dispatch-only. Choose a local worker runtime or a Krino Relay with worker tools enabled.", self.name
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn capabilities(&self) -> Value {
+        let mut caps = crate::runner::runtime::driver_capabilities(&self.driver);
+        caps["worker_tools"] = json!(self.worker_tools());
+        caps["dispatch_only"] = json!(!self.worker_tools());
+        if self.driver == "relay" && self.config["adapter"] == "opencode" {
+            caps["live_steering"] = json!(false);
+        }
+        caps
+    }
+
     /// Public JSON for API and UI: strips raw stored `secret` and exposes `has_secret: bool`.
     pub fn to_public_json(&self) -> Value {
         let mut cfg = self.config.clone();
@@ -339,7 +378,7 @@ impl RuntimeRow {
             "tiers": self.tiers,
             "models": self.models,
             "status": self.status,
-            "capabilities": crate::runner::runtime::driver_capabilities(&self.driver),
+            "capabilities": self.capabilities(),
             "builtin": self.builtin,
             "created_at": rfc3339(self.created_at),
             "updated_at": rfc3339(self.updated_at),
@@ -352,13 +391,13 @@ pub fn runtime_driver_specs() -> Value {
         {
             "driver": "opencode-server",
             "label": "OpenCode Server",
-            "description": "Connect to your own running OpenCode server over loopback HTTP or remote HTTPS.",
+            "description": "Dispatch-only. Send prompts to OpenCode Server and collect results. Use Krino Relay for in-session worker tools.",
             "capabilities": crate::runner::runtime::driver_capabilities("opencode-server"),
         },
         {
             "driver": "relay",
             "label": "Krino Relay",
-            "description": "Run an agent CLI on another machine via krino-relay over loopback HTTP or remote HTTPS. Zero-MCP first cut: prompt in, final text and diff out.",
+            "description": "Run a remote CLI with optional session-scoped Krino worker tools. Pair the machine first.",
             "capabilities": crate::runner::runtime::driver_capabilities("relay"),
         },
         {

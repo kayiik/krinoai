@@ -126,6 +126,19 @@ impl Store {
             return Err(bad("subject is required"));
         }
             let (session, task) = Self::mail_target_in(c, workspace_id, to)?;
+            if let (Some(project), Some(_)) = (workspace_id, from) {
+                let destination = match (session.as_deref(), task) {
+                    (Some(id), _) => {
+                        let s = Self::session_in(c, id)?;
+                        Self::current_task_in(c, &s)?.map_or(s.workspace_id, |t| t.workspace_id)
+                    }
+                    (_, Some(id)) => Self::task_in(c, id)?.workspace_id,
+                    _ => project,
+                };
+                if project != destination {
+                    return Err(Error::new(403, "NOT_ALLOWED", "Worker mail must stay in this project"));
+                }
+            }
             if Self::approved_watch_mutation() {
                 let recipient=match (&session,task) {
                     (Some(id),_)=>Some(id.clone()),
@@ -170,6 +183,7 @@ impl Store {
               m.to_session=?1 OR EXISTS(SELECT 1 FROM tasks t WHERE t.id=m.to_task AND t.owner_session=?1)
               OR (?4=0 AND m.to_session IS NULL AND m.to_task IS NULL
                 AND (m.workspace_id=?2 OR m.workspace_id IS NULL) AND COALESCE(m.from_session,'')!=?1 AND m.created_at>=?3))
+             AND (m.workspace_id IS NULL OR m.workspace_id=?2)
              AND (?4=0 OR m.from_session IS NULL OR m.from_session!=?1)
              AND (?5=0 OR m.from_session IS NULL)
              AND (?8 IS NULL OR (m.from_session IS NOT NULL AND m.from_session!=?1
