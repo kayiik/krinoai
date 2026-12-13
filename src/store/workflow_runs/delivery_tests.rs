@@ -36,6 +36,17 @@ fn delivery_gate_checks_actual_commit_independence_and_positive_test_count() {
         "stale",
         "zero",
         "failed",
+        "nonzero-exit",
+        "missing-timeout",
+        "missing-count",
+        "missing-failures",
+        "negative-count",
+        "boolean-count",
+        "float-count",
+        "boolean-failures",
+        "boolean-exit",
+        "numeric-timeout",
+        "timed-out",
         "different",
         "self",
         "tamper",
@@ -76,16 +87,36 @@ fn delivery_gate_checks_actual_commit_independence_and_positive_test_count() {
             );
             let id = step(&s, &run.id, "local-test")["id"].as_i64().unwrap();
             assert!(s.claim_script(id).unwrap());
-            let checked = json!({"commit_sha":if case=="different" {"bad"} else {&sha},
-            "passed":if case=="zero" {0} else {3}, "failed":if case=="failed" {1} else {0}})
-            .to_string();
-            s.finish_script(
-                id,
-                &json!({"exit_code":0,"timed_out":false,"stdout":checked,"output":null}),
-                &checked,
-                None,
-            )
-            .unwrap();
+            // Vary one receipt field at a time. The saved summary agrees
+            // with stdout, so a mismatch cannot mask a missing type check.
+            let mut result = json!({"commit_sha":sha,"passed":3,"failed":0});
+            let mut receipt = json!({"exit_code":0,"timed_out":false,"output":null});
+            match case {
+                "different" => result["commit_sha"] = json!("bad"),
+                "zero" => result["passed"] = json!(0),
+                "failed" => result["failed"] = json!(1),
+                "nonzero-exit" => receipt["exit_code"] = json!(1),
+                "missing-timeout" => {
+                    receipt.as_object_mut().unwrap().remove("timed_out").unwrap();
+                }
+                "missing-count" => {
+                    result.as_object_mut().unwrap().remove("passed").unwrap();
+                }
+                "missing-failures" => {
+                    result.as_object_mut().unwrap().remove("failed").unwrap();
+                }
+                "negative-count" => result["passed"] = json!(-1),
+                "boolean-count" => result["passed"] = json!(true),
+                "float-count" => result["passed"] = json!(1.0),
+                "boolean-failures" => result["failed"] = json!(false),
+                "boolean-exit" => receipt["exit_code"] = json!(false),
+                "numeric-timeout" => receipt["timed_out"] = json!(0),
+                "timed-out" => receipt["timed_out"] = json!(true),
+                _ => {}
+            }
+            let checked = result.to_string();
+            receipt["stdout"] = json!(checked);
+            s.finish_script(id, &receipt, &checked, None).unwrap();
             s.advance_workflow_runs(32).unwrap();
             let report = json!({"commit_sha":if case=="stale" {"bad"} else {&sha},
             "verdict":if reject {"request_changes"} else {"approve"},
