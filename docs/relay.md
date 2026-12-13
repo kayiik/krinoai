@@ -45,3 +45,12 @@ the model to see a unique mission value via the state tool and report it
 back through MCP. Both checks wait for clean worker exits. The TLS relay
 processes run on the same host. Repeat the pairing and collaboration
 scenario across independent machines before claiming a multi-host result.
+
+To test direct dispatch separately, run
+`python3 tests/opencode_pair.py --opencode /absolute/path/to/opencode`.
+The check starts two authenticated OpenCode servers with separate temporary
+Git repositories and scripted providers. It restarts the desk, sends two
+overlapping assignments and inspects each resulting file without executing
+it. Both providers claim success. Exactly one file must be correct. The
+check also stops one server and verifies that the surviving one still works.
+It exercises the server protocol and file tools without live model inference.
