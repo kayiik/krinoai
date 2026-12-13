@@ -170,8 +170,8 @@ impl Store {
     }
 
     /// Starts a new standing conversation for the assistant and keeps the old one as history.
-    /// Returns the current conversation and whether a new one was made; a conversation that has
-    /// not been used yet is already fresh, so asking again changes nothing.
+    /// Reuse an unused conversation only when it is idle and still matches the current
+    /// assistant runtime and resolved model. Preserve past sessions as history.
     pub(crate) fn start_fresh_assistant_session(&self, expected: &str, occupied: impl Fn(&str) -> bool) -> Result<(SessionRow, bool)> {
         let name = self.settings()?.names().quoted_assistant();
         self.tx(|c| {
@@ -188,11 +188,14 @@ impl Store {
                 return Err(conflict("ASSISTANT_CONVERSATION_BUSY", format!("{name} {blocker}")));
             }
             let used: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM runs WHERE session_id=?1)", [&current.id], |r| r.get(0))?;
-            if !used {
+            let agent_id: String = c.query_row("SELECT id FROM agents WHERE builtin='assistant'", [], |r| r.get(0))?;
+            let agent = Self::agent_in(c, &agent_id)?;
+            if !used && current.state == "idle" && current.tool == agent.tool
+                && current.model == resolve_model(None, Some(&agent), &Self::settings_in(c)?)?
+            {
                 return Ok((current, false));
             }
-            let agent: String = c.query_row("SELECT id FROM agents WHERE builtin='assistant'", [], |r| r.get(0))?;
-            let fresh = Self::create_assistant_session_in(c, Self::agent_in(c, &agent)?)?;
+            let fresh = Self::create_assistant_session_in(c, agent)?;
             Self::audit_in(c, "operator", "assistant.fresh_conversation", &fresh.id, &current.id)?;
             Ok((fresh, true))
         })
@@ -343,6 +346,39 @@ mod tests {
         assert_eq!(history.as_array().unwrap().len(), 1);
         assert_eq!(history[0]["session_id"], first.id.as_str());
         assert_eq!(s.start_fresh_assistant_session(&fresh.id,idle).map(|(s, created)| (s.id, created)).unwrap(), (fresh.id, false));
+    }
+
+    #[test]
+    fn fresh_assistant_replaces_unused_stopped_or_stale_sessions() {
+        for (stop, switch_tool, switch_model) in [
+            (true, false, false), (false, true, false),
+            (false, false, true), (true, true, true),
+        ] {
+            let (s, _d) = fixture();
+            let first = s.tx(Store::ensure_assistant_session_in).unwrap().unwrap();
+            let new_tool = if !switch_tool { first.tool.as_str() }
+                else if first.tool == "agency" { "copilot" } else { "agency" };
+            let new_model = if switch_model { Some("fixture-model") } else { first.model.as_deref() };
+            if stop {
+                s.db().execute("UPDATE sessions SET state='stopped' WHERE id=?1", [&first.id]).unwrap();
+            }
+            s.db().execute("UPDATE agents SET tool=?1, model=?2 WHERE builtin='assistant'",
+                params![new_tool, new_model]).unwrap();
+            let idle = |_: &str| false;
+            assert_eq!(s.run_count(&first.id).unwrap(), 0);
+            let (fresh, created) = s.start_fresh_assistant_session(&first.id, idle).unwrap();
+            assert!(created && fresh.id != first.id, "stop={stop} tool={switch_tool} model={switch_model}");
+            assert_eq!(fresh.tool, new_tool);
+            assert_eq!(fresh.model.as_deref(), new_model);
+            assert_eq!(fresh.state, "idle");
+            let original = s.session(&first.id).unwrap();
+            assert_eq!(original.tool, first.tool);
+            assert_eq!(original.model, first.model);
+            if stop { assert_eq!(original.state, "stopped"); }
+            assert_eq!(s.start_fresh_assistant_session(&first.id, idle).unwrap_err().code, "CONVERSATION_CHANGED");
+            let (same, created) = s.start_fresh_assistant_session(&fresh.id, idle).unwrap();
+            assert!(!created && same.id == fresh.id);
+        }
     }
 
     #[test]
