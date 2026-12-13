@@ -67,10 +67,12 @@ cargo build --locked --bin krino --bin krino-relay --example fake_agent 2>&1 | t
 chmod +x gate/gate_cli.sh gate/gate_api.py
 
 # ---- disposable state ----
-# Remove ONLY the servers' state dirs, never prior gate evidence:
+# Remove ONLY disposable state, never prior gate evidence. Git creates
+# repo-smoke.worktrees next to the repository. Leaving those checkouts
+# behind consumes both worktree names on successive S14 runs.
 # full-cargo-test.log / deterministic.log / coverage output live under
 # gate/.state/ too and must survive a heavy run (gate run 1 wiped them).
-for d in main relay home-main home-relay ws-main ws-relay logs ipv6 tls home-tls repo-smoke fake-home; do
+for d in main relay home-main home-relay ws-main ws-relay logs ipv6 tls home-tls repo-smoke repo-smoke.worktrees fake-home; do
   rm -rf "$ROOT/$d"
 done
 mkdir -p "$ROOT/main" "$ROOT/relay" "$ROOT/home-main" "$ROOT/home-relay" \

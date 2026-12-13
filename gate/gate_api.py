@@ -411,6 +411,9 @@ def smoke():
         rec("S15", "smoke", "pass" if ok else "fail",
             f"sid={sid} state={sess.get('state')} files_created={found}")
     # S16 IPv6 single-socket bind (own temp server)
+    # Both observations must be about the local socket. Some environments
+    # exclude ::1 from proxies but omit the bracketed URL host [::1].
+    loopback = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     import tempfile
     v6state = os.path.join(ARGS.gate_root, "ipv6")
     os.makedirs(v6state, exist_ok=True)
@@ -423,14 +426,16 @@ def smoke():
         ok_v6 = ok_v4 = False
         for _ in range(30):
             try:
-                with urllib.request.urlopen("http://[::1]:7893/api/health", timeout=2) as r:
+                with loopback.open("http://[::1]:7893/api/health", timeout=2) as r:
                     ok_v6 = r.status == 200; break
             except Exception:
                 time.sleep(1)
         try:
-            with urllib.request.urlopen("http://127.0.0.1:7893/api/health", timeout=2) as r:
+            with loopback.open("http://127.0.0.1:7893/api/health", timeout=2) as r:
                 ok_v4 = r.status == 200
-        except Exception:
+        except urllib.error.URLError as exc:
+            if not isinstance(exc.reason, ConnectionRefusedError):
+                raise
             ok_v4 = False
         rec("S16", "smoke", "pass" if ok_v6 and not ok_v4 else "fail",
             f"IPv6 [::1]:7893 health={ok_v6}; 127.0.0.1:7893 answers={ok_v4} (expected refused: single-socket bind)")
