@@ -60,12 +60,14 @@ pub(crate) fn handle_relay_worker(
         let db = app.store.db();
         Store::check_native_run_in(&db, session, run)?;
         let me = Store::session_in(&db, session)?;
+        let runtime = Store::runtime_in(&db, &me.tool)?;
         let task = Store::call_task_in(&db, &me, Some(run), None)?;
         let active: bool = db.query_row(
             "SELECT activated_at IS NOT NULL AND task_id IS ?2 FROM runs WHERE id=?1",
             rusqlite::params![run, me.task_id], |r| r.get(0),
         )?;
-        if !active || me.state == "stopped" || Store::is_assistant_session_in(&db, &me)?
+        if !active || runtime.driver != "relay" || !runtime.worker_tools()
+            || me.state == "stopped" || Store::is_assistant_session_in(&db, &me)?
             || task.as_ref().map_or(me.workspace_id, |t| t.workspace_id) != project
             || task.as_ref().is_some_and(|t| t.owner_session.as_deref() != Some(session)) {
             return Err(conflict("RUN_CHANGED", "Worker authorization no longer matches this run"));

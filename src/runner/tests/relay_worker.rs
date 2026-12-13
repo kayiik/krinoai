@@ -190,6 +190,19 @@ print("Waiting for the child")
         "Evidence attached"
     );
     assert!(r.store.mission_mail(other.id, 20).unwrap().is_empty());
+    let denied = r.store.send_mail(
+        Some(other.workspace_id), Some(&other_session.id), Some(&sid),
+        "Incoming from another project", "Not for this worker",
+    ).unwrap_err();
+    assert_eq!(denied.code, "NOT_ALLOWED");
+    // A previously stored message must not leak through the other direction.
+    r.store.db().execute(
+        "INSERT INTO mail(workspace_id,from_session,to_session,subject,body,created_at)
+         VALUES(?1,?2,?3,'Private mail','foreign-body',0)",
+        rusqlite::params![other.workspace_id, other_session.id, sid],
+    ).unwrap();
+    let inbox = r.store.unread_mail(&r.store.session(&sid).unwrap(), false).unwrap();
+    assert!(!json!(inbox).to_string().contains("foreign-body"));
     assert!(
         crate::mcp::handle_relay_worker(
             &app,

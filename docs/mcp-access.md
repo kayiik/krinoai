@@ -170,6 +170,11 @@ call `publish_questions` and end the turn. A plain text reply never completes
 a collaborative mission. Call `report` explicitly. Operator API access, session
 registration and host management are unavailable on this route.
 
+The standing desk assistant retains its team overview. Workers see only their
+own project's conversations. An explicit conversation ID can address another
+local project only between local sessions that do not require worker tools.
+Relay workers cannot send or read those cross-project messages.
+
 The desk initiates all network requests. Each worker speaks JSON-RPC to a
 separate loopback endpoint on its relay. Requests are collected with the desk's
 authenticated event poll. Replies return to the same run and request number.

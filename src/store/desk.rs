@@ -740,15 +740,24 @@ impl Store {
         let operator = names.quoted_operator();
         let product = names.quoted_product();
         let me = s.agent_id.as_deref().and_then(|a| self.agent(a).ok());
+        // Only the operator's standing assistant has the desk-wide team view.
+        // A matching name, agent ID on an old session or workspace is insufficient.
+        let desk_assistant = me.as_ref().is_some_and(AgentRow::is_assistant)
+            && self.assistant_session()?.as_deref() == Some(s.id.as_str());
         let all_sessions: Vec<_> = self.sessions()?.into_iter()
-            .filter(|o| self.session_project(o).is_ok_and(|(id, _)| id == project_id)).collect();
+            .filter(|o| desk_assistant || self.session_project(o).is_ok_and(|(id, _)| id == project_id)).collect();
         let team: Vec<Value> = self
             .agents(false)?
             .into_iter()
-            .filter(|a| a.builtin.is_none() && a.workspace_id.is_none_or(|id| id == project_id))
+            .filter(|a| a.builtin.is_none() && (desk_assistant || a.workspace_id.is_none_or(|id| id == project_id)))
             .map(|a| {
-                let working = all_sessions.iter().filter(|o| o.agent_id.as_ref() == Some(&a.id) && o.state == "running").count();
-                let open = project_tasks.iter().filter(|t| t.agent_id.as_ref() == Some(&a.id) && matches!(t.status.as_str(), "open" | "active" | "blocked")).count();
+                let (working, open) = if desk_assistant {
+                    self.agent_counts(&a.id).unwrap_or((0, 0))
+                } else {
+                    let working = all_sessions.iter().filter(|o| o.agent_id.as_ref() == Some(&a.id) && o.state == "running").count();
+                    let open = project_tasks.iter().filter(|t| t.agent_id.as_ref() == Some(&a.id) && matches!(t.status.as_str(), "open" | "active" | "blocked")).count();
+                    (working as i64, open as i64)
+                };
                 // Where to reach the agent with krino-message: its conversations that aren't stopped.
                 let conversations: Vec<Value> = all_sessions
                     .iter()
