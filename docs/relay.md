@@ -26,3 +26,22 @@ The service uses the default installation directory and a dedicated state direct
 5. To cut access on the worker, use `~/.local/bin/krino-relay key --state "$HOME/.local/share/krino-relay" --revoke desk`. Verify the old credential fails, then remove the machine from the desk after retiring its runtimes. To retire the service, run `systemctl --user disable --now krino-relay`. This leaves state in place.
 
 The default service binds only to loopback. A relay key authorizes native CLI launches on the worker. Keep it separate from operator credentials and give agents only their own session tools.
+
+## Local acceptance checks
+
+Build both binaries and the fake CLI with `cargo build --locked --bins --examples`.
+Run the following from the repository root on Linux. Use an OpenCode 2.x
+executable that supports `run --standalone`.
+
+```sh
+python3 tests/relay_package.py target/debug/krino-relay
+python3 tests/relay_collaboration.py
+python3 tests/relay_opencode.py --opencode /absolute/path/to/opencode
+```
+
+The last check repeats the two-worker delegation test and launches the
+actual OpenCode executable against a local scripted provider. It requires
+the model to see a unique mission value via the state tool and report it
+back through MCP. Both checks wait for clean worker exits. The TLS relay
+processes run on the same host. Repeat the pairing and collaboration
+scenario across independent machines before claiming a multi-host result.
