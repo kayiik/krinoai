@@ -704,6 +704,14 @@ async fn get_settings(State(app): State<Shared>, h: HeaderMap) -> ApiResult {
         // one). Never a secret value, only which backend holds the
         // key.
         v["secret_encryption"] = json!(a.store.secret_encryption_status());
+        // Describe the grant policy only. A settings read must never enumerate
+        // workflow grants, connections, or operator identities from other scopes.
+        v["trust"] = json!({
+            "grant_scope": ["workflow_id", "definition_revision", "workspace_id", "operator_scope"],
+            "auto_send_requires_grant": true,
+            "supported_auto_send_kinds": AUTO_SEND_ACTION_KINDS,
+            "irreversible_auto_send_kinds": IRREVERSIBLE_AUTO_SEND_ACTION_KINDS,
+        });
         v["runtimes"] = Value::Array(a.store.runtimes_json()?);
         v["runtime_drivers"] = crate::store::runtime_driver_specs();
         Ok(Json(v))
@@ -3935,6 +3943,34 @@ mod admission_tests {
             json!({"text":"hello","tools":["shell"]})).await.0,400);
         assert!(operator_call(&app,"POST","/api/harnesses/server/test",None).is_err());
         assert!(operator_call(&app,"POST","/api/settings",Some(&json!({"generic_harness":null}))).is_err());
+    }
+
+    #[tokio::test]
+    async fn settings_trust_describes_policy_without_exposing_grants() {
+        let (app, dir) = app();
+        let def = app.store.create_workflow(&json!({"name":"Trust policy", "definition":{"steps":[
+            {"key":"g","kind":"gate","prompt":"Go?","send_back_targets":[]}
+        ]}}), 0).unwrap();
+        let ws = app.store.workspace_id(dir.path().to_str().unwrap()).unwrap();
+        let grant = app.store.create_trust_grant_scoped(
+            &def.id, def.revision, ws, &[], false, &["message".into()], None,
+            "private-grantor", Some("private-scope"),
+        ).unwrap();
+        // Settings cannot override an actual grant or its policy.
+        let change = json!({"trust":{"auto_send_requires_grant":false}});
+        assert_eq!(m3_api_request(&app, "POST", "/api/settings", change).await.0, 200);
+        let (status, settings) = m3_api_request(&app, "GET", "/api/settings", Value::Null).await;
+        assert_eq!(status, 200);
+        assert_eq!(settings["trust"], json!({
+            "grant_scope":["workflow_id","definition_revision","workspace_id","operator_scope"],
+            "auto_send_requires_grant":true,
+            "supported_auto_send_kinds":AUTO_SEND_ACTION_KINDS,
+            "irreversible_auto_send_kinds":IRREVERSIBLE_AUTO_SEND_ACTION_KINDS,
+        }));
+        let body = settings.to_string();
+        for private in [grant.id.as_str(), "private-grantor", "private-scope"] {
+            assert!(!body.contains(private));
+        }
     }
 
     #[tokio::test]

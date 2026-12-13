@@ -4,3 +4,7 @@
 dist
 target
 node_modules
+gate/.state
+gate/gate_results*.json
+gate/deterministic_results.json
+**/__pycache__

@@ -10,7 +10,7 @@
 #
 # Modes:
 #   gate/run_gate.sh --deterministic       fast inner loop only
-#   gate/run_gate.sh --full-deterministic  full cargo test + m4 journey (pre-heavy checkpoint)
+#   gate/run_gate.sh --full-deterministic  full cargo test + m4 and m5 journeys
 #   gate/run_gate.sh --heavy               ONE heavy run: build, disposable
 #                                          main+relay, API smoke+battle+stress
 #   gate/run_gate.sh --full                full-deterministic, then --heavy
@@ -21,7 +21,9 @@
 # No real LLM calls (fake_agent CLI + gate/gate_cli.sh). Never touches
 # ~/workspace/krino-live-test state or any live desk.
 set -u
-cd "$(dirname "$0")/.."
+set -o pipefail
+cd "$(dirname "$0")/.." || exit 1
+umask 077
 export PATH="$HOME/.cargo/bin:$PATH"
 MODE="${1:---heavy}"
 ROOT="$(pwd)/gate/.state"
@@ -32,15 +34,29 @@ case "$MODE" in
   --deterministic) exec gate/run_deterministic.sh ;;
   --container)     exec gate/docker-run.sh ;;
   --full-deterministic)
+    mkdir -p "$ROOT" || exit 1
     echo "== full deterministic: cargo test --locked =="
     cargo test --locked > gate/.state/full-cargo-test.log 2>&1
-    echo "cargo test exit=$? (log gate/.state/full-cargo-test.log)"
+    status=$?
+    echo "cargo test exit=$status (log gate/.state/full-cargo-test.log)"
     grep -E "test result:" gate/.state/full-cargo-test.log | tail -5
-    echo "== m4 journey =="
-    python3 tests/journeys.py --krino "$KRINO" --fake "$FAKE" m4_approval_dir_and_expiry 2>&1 | tail -5
-    exit 0 ;;
+    [ "$status" -eq 0 ] || exit "$status"
+    echo "== m4 and m5 journeys =="
+    cargo build --locked --bin krino --example fake_agent || exit $?
+    exec python3 tests/journeys.py --krino "$KRINO" --fake "$FAKE" \
+      --only m4_approval_dir_and_expiry,m5_script_lifecycle ;;
 esac
 [ "$MODE" = "--heavy" ] || [ "$MODE" = "--full" ] || { echo "unknown mode $MODE"; exit 2; }
+
+# An aborted build or preflight must not leave an old green report at the
+# path consumed by callers. Keep the earlier evidence under the state dir.
+set -e
+mkdir -p "$ROOT"
+if [ -f gate/gate_results.json ]; then
+  previous=$(mktemp "$ROOT/previous-results.XXXXXXXX")
+  mv gate/gate_results.json "$previous"
+  echo "Previous results preserved at $previous"
+fi
 
 if [ "$MODE" = "--full" ]; then
   "$0" --full-deterministic || { echo "FULL DETERMINISTIC NOT GREEN — heavy checkpoint refused."; exit 1; }
@@ -54,26 +70,30 @@ chmod +x gate/gate_cli.sh gate/gate_api.py
 # Remove ONLY the servers' state dirs, never prior gate evidence:
 # full-cargo-test.log / deterministic.log / coverage output live under
 # gate/.state/ too and must survive a heavy run (gate run 1 wiped them).
-for d in main relay home-main home-relay ws-main ws-relay logs ipv6 tls home-tls; do
+for d in main relay home-main home-relay ws-main ws-relay logs ipv6 tls home-tls repo-smoke fake-home; do
   rm -rf "$ROOT/$d"
 done
 mkdir -p "$ROOT/main" "$ROOT/relay" "$ROOT/home-main" "$ROOT/home-relay" \
          "$ROOT/ws-main" "$ROOT/ws-relay" "$ROOT/logs"
 echo ok > "$ROOT/gate-cli-mode"
 export GATE_CLI_MODE_FILE="$ROOT/gate-cli-mode"
+export KRINO_FAKE_HOME="$ROOT/fake-home"
 
 cleanup() {
   echo "== stopping gate servers =="
-  kill "$MAIN_PID" "$RELAY_PID" $TLS_PID 2>/dev/null
-  wait "$MAIN_PID" "$RELAY_PID" $TLS_PID 2>/dev/null
+  # Only touch servers started by this invocation, including on setup failure.
+  for pid in "$MAIN_PID" "$RELAY_PID" "$TLS_PID"; do
+    [ -n "$pid" ] || continue
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  done
   curl -s --max-time 2 "http://127.0.0.1:$MAIN_PORT/api/health" >/dev/null 2>&1 \
     && echo "WARN: main still answering on $MAIN_PORT" || echo "main down"
   curl -s --max-time 2 "http://127.0.0.1:$RELAY_PORT/relay/v1/health" >/dev/null 2>&1 \
     && echo "WARN: relay still answering on $RELAY_PORT" || echo "relay down"
-  pkill -f "gate_cli.sh" 2>/dev/null; true
 }
+MAIN_PID=""; RELAY_PID=""; TLS_PID=""; TLS_BASE=""
 trap cleanup EXIT
-TLS_PID=""; TLS_BASE=""
 
 # ---- relay first (main needs its key) ----
 HOME="$ROOT/home-relay" "$RELAY" serve --state "$ROOT/relay" --port "$RELAY_PORT" \
@@ -84,8 +104,8 @@ for i in $(seq 1 30); do
   sleep 1
 done
 RELAY_KEY=$(HOME="$ROOT/home-relay" "$RELAY" key --label gate-main --state "$ROOT/relay" 2>/dev/null \
-  | grep -oE 'krino_relay_[A-Za-z0-9_]+' | head -1)
-[ -n "$RELAY_KEY" ] || { echo "FATAL: could not mint relay key"; cat "$ROOT/logs/relay.log"; exit 1; }
+  | grep -E '^krino_relay_[A-Za-z0-9_-]+$')
+[ -n "$RELAY_KEY" ] || { echo "FATAL: could not mint relay key"; exit 1; }
 echo "$RELAY_KEY" > "$ROOT/relay-key.txt"
 echo "relay up pid=$RELAY_PID key minted"
 
@@ -100,12 +120,10 @@ for i in $(seq 1 30); do
   sleep 1
 done
 TOKEN=$(cat "$ROOT/main/operator.token")
-[ -n "$TOKEN" ] || { echo "FATAL: no operator token"; cat "$ROOT/logs/main.log"; exit 1; }
+[ -n "$TOKEN" ] || { echo "FATAL: no operator token"; exit 1; }
 echo "main up pid=$MAIN_PID"
 
-# ---- TLS positive probe server (S17b): only if this binary offers --tls ----
-# Detected from `serve --help`, not hard-coded to any branch. On clean HEAD
-# there is no --tls flag, so no server is started and S17b records SKIP.
+# ---- TLS positive probe server (S17b) ----
 if "$KRINO" serve --help 2>&1 | grep -q -- "--tls"; then
   echo "== binary offers --tls: starting TLS probe server on 7894 =="
   mkdir -p "$ROOT/tls" "$ROOT/home-tls"
@@ -125,14 +143,14 @@ if "$KRINO" serve --help 2>&1 | grep -q -- "--tls"; then
     TLS_BASE="https://127.0.0.1:7894"
   fi
 else
-  echo "== binary has no --tls flag (A1 not landed in this tree): S17b will SKIP =="
+  echo "FATAL: the TLS checkpoint requires a binary with --tls"
+  exit 1
 fi
 
 api() { # method path [json]
-  curl -s -w "\n%{http_code}" -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  curl -fsS -w "\n%{http_code}" -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
     -X "$1" "http://127.0.0.1:$MAIN_PORT$2" ${3:+--data "$3"} --max-time 60
 }
-code_of() { tail -1; }
 echo "== onboarding (fake CLIs as Copilot/Agency) =="
 api POST /api/runtimes '{"name":"Agency","driver":"agency","config":{"executable":"'"$PWD/$FAKE"'"}}' | tail -1
 api POST /api/onboarding/apply '{"primary_runtime":{"template":"copilot","name":"Copilot","executable":"'"$PWD/$FAKE"'"},"starters":[{"template":"coder","runtime":"agency","addons":["engineering"]},{"template":"writer"},{"template":"analyst"}]}' | tail -1

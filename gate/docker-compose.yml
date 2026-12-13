@@ -1,24 +1,23 @@
-# Krino final gate — minimal deployment (main + relay), disposable volumes only.
+# Disposable gate only. Keep both listeners on loopback. The smoke client
+# runs inside krino and the relay shares its network namespace. No host ports.
 services:
   krino:
-    build:
+    build: &build
       context: ..
       dockerfile: gate/Dockerfile
-    ports:
-      - "7891:7891"
     volumes:
-      - krino-state:/app/state
-      - krino-ws:/app/ws
+      - smoke:/app/gate/.state
   relay:
-    build:
-      context: ..
-      dockerfile: gate/Dockerfile
-    command: ["krino-relay", "serve", "--state", "/app/state-relay", "--port", "7892"]
-    ports:
-      - "7892:7892"
+    build: *build
+    network_mode: service:krino
+    command: ["krino-relay", "serve", "--state", "/app/gate/.state/relay", "--port", "7892"]
     volumes:
-      - relay-state:/app/state-relay
+      - smoke:/app/gate/.state
+    healthcheck:
+      # A running relay refuses a health probe without a relay key.
+      test: ["CMD-SHELL", "test \"$$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:7892/relay/v1/health)\" = 401"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
 volumes:
-  krino-state:
-  relay-state:
-  krino-ws:
+  smoke:

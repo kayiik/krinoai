@@ -16,8 +16,7 @@ Specs:
   new_mission_ui           New mission dialog -> mission runs -> completes
   workflow_start_ui        Start a workflow run from the Workflows view
   gate_decide_ui           Accept a workflow gate from the Inbox card
-  human_task_ui            find (or fail to find) a UI control to complete
-                           a human task
+  human_task_ui            complete a human task from the Inbox
   rendering_eyeball        no horizontal overflow; screenshots for the
                            qualitative checklist
 
@@ -380,7 +379,7 @@ def gate_decide_ui(p):
 
 
 def human_task_ui(p):
-    """Complete a human task — from the UI if it offers a control."""
+    """Save a human result in the Inbox and verify it completes the run."""
     from playwright.sync_api import expect
     j = p.j
     steps = [
@@ -396,39 +395,24 @@ def human_task_ui(p):
     rid = j.post(f"/api/workflows/{wf['id']}/runs",
                  {"workspace": j.workspace, "inputs": {},
                   "request_id": "play-human-1"})["run"]["id"]
-    p.wait_run(rid, lambda r: r["status"] == "awaiting_human",
-               "the run to await the person")
-    task_id = m4_step(p.j.get(f"/api/workflow-runs/{rid}")["run"], "merge")["task_id"]
+    run = p.wait_run(rid, lambda r: r["status"] == "awaiting_human",
+                     "the run to await the person")
+    task_id = m4_step(run, "merge")["task_id"]
     p.open("#/inbox")
-    p.page.wait_for_timeout(1500)
+    card = p.page.locator("article.need-human-task").filter(has_text="Merge the PR")
+    expect(card).to_be_visible(timeout=15000)
+    result = "Merged PR #42"
+    card.get_by_role("textbox").fill(result)
     p.shot("09-human-task-inbox")
-    body = p.page.locator("body").inner_text()
-    # Look for any control that could complete the human task: an inbox
-    # card for it, or a button on the task detail.
-    p.open("#/missions")
-    p.page.wait_for_timeout(1500)
-    mission = p.page.locator(f"text=T-{task_id}").first
-    control_found = False
-    if mission.count():
-        mission.click()
-        p.page.wait_for_timeout(1500)
-        p.shot("10-human-task-detail")
-        detail = p.page.locator("body")
-        for label in ("Complete", "Mark complete", "Save", "Done"):
-            if detail.get_by_role("button", name=label, exact=True).count():
-                control_found = True
-                p.note(f"task detail offers a {label!r} button")
-                break
-    if not control_found:
-        # No UI path: complete through the API so the run still finishes,
-        # and fail the spec on the missing control.
-        p.j.post(f"/api/tasks/{task_id}/complete-human",
-                 {"result": "Merged PR #42"})
-        p.wait_run(rid, lambda r: r["status"] == "completed",
-                   "the human-task run to complete after the API completion")
-        raise Failure("no UI control completes a human task: the Inbox "
-                      "shows no human-task card and the task detail offers "
-                      "no Complete/Save button (only the API completes it)")
+    with p.page.expect_response(f"**/api/tasks/{task_id}/complete-human") as response:
+        card.get_by_role("button", name="Save & complete", exact=True).click()
+    p.check(response.value.status == 200, f"Save failed: {response.value.status}")
+    run = p.wait_run(rid, lambda r: r["status"] == "completed",
+                     "the human-task run to complete after saving")
+    merge = m4_step(run, "merge")
+    p.check(merge["status"] == "done" and merge["output_summary"] == result,
+            f"human step did not retain the submitted result: {merge}")
+    p.shot("10-human-task-completed")
     p.wait_no_errors()
 
 

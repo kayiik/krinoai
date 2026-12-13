@@ -1369,6 +1369,42 @@ mod tests {
         std::fs::write("survived", b"unexpected").unwrap();
     }
 
+    fn inspection_settled(detail: &Value) -> bool {
+        // The run is cancelled before its script finishes tearing down. Read the
+        // step and receipt from this snapshot: a second query for active attempts
+        // could see cleanup finish and accept an earlier, receipt-less snapshot.
+        detail["status"] != "running" && detail["steps"].as_array().unwrap().iter().any(|step| {
+            step["step_key"] == "inspect"
+                && matches!(step["status"].as_str(), Some("done" | "failed" | "cancelled"))
+                && !step["script_receipt"].is_null()
+        })
+    }
+
+    #[test]
+    fn m5_script_lifecycle_waits_for_cancellation_receipt() {
+        let mut snapshot = json!({"status":"cancelled","steps":[
+            {"step_key":"inspect","status":"cancelling","script_receipt":null}
+        ]});
+        assert!(!inspection_settled(&snapshot));
+        snapshot["steps"][0]["status"] = json!("cancelled");
+        assert!(!inspection_settled(&snapshot));
+        snapshot["steps"][0]["script_receipt"] = json!({"timed_out":false});
+        assert!(inspection_settled(&snapshot));
+    }
+
+    async fn wait_for_inspection(app: &Shared, run: &str) -> Value {
+        for _ in 0..200 {
+            app.runner.tick().unwrap();
+            let detail = app.store.workflow_run(run).unwrap();
+            if inspection_settled(&detail) {
+                assert!(app.store.script_attempts(false).unwrap().is_empty());
+                return detail;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        panic!("script did not settle for run {run}");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn m5_script_lifecycle() {
         let (app, dir) = fixture();
@@ -1413,13 +1449,7 @@ mod tests {
                 ok(&app,"POST",&format!("/api/workflow-runs/{run}/gates/control"),
                     json!({"decision_id":gate["decision_id"],"action":"stop"})).await;
             }
-            let mut detail = Value::Null;
-            for _ in 0..200 {
-                app.runner.tick().unwrap();
-                detail = app.store.workflow_run(&run).unwrap();
-                if detail["status"] != "running" && app.store.script_attempts(false).unwrap().is_empty() { break; }
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-            }
+            let detail = wait_for_inspection(&app, &run).await;
 
             let inspect = &detail["steps"].as_array().unwrap().iter().find(|s| s["step_key"]=="inspect").unwrap();
             let receipt = &inspect["script_receipt"];
@@ -1498,13 +1528,7 @@ mod tests {
         ok(&app,"POST",&format!("/api/workflow-runs/{run_id}/gates/g"),
             json!({"decision_id":gate["decision_id"],"action":"approve","route":"go",
                 "note":"Use the compact script."})).await;
-        let mut detail = Value::Null;
-        for _ in 0..200 {
-            app.runner.tick().unwrap();
-            detail = app.store.workflow_run(run_id).unwrap();
-            if detail["status"] != "running" && app.store.script_attempts(false).unwrap().is_empty() { break; }
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        }
+        let detail = wait_for_inspection(&app, run_id).await;
         assert_eq!(detail["status"], "gate", "{detail}");
         let inspect = detail["steps"].as_array().unwrap().iter()
             .find(|step| step["step_key"] == "inspect").unwrap();
