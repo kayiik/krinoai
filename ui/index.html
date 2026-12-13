@@ -617,6 +617,14 @@
       <span>Done when</span>
       <input id="nw-done" name="done_when" maxlength="500" autocomplete="off" placeholder="How you’ll know it’s done, e.g. the tests pass, or the doc has a recommendation">
     </label>
+    <div class="stack" role="group" aria-label="Acceptance criteria">
+      <div class="inline-form">
+        <span>Acceptance criteria</span>
+        <button id="nw-add-criterion" type="button" class="btn btn-sm">Add criterion</button>
+      </div>
+      <div class="stack" id="nw-criteria"></div>
+      <p class="hint">Optional. Every criterion needs evidence before you can accept this mission.</p>
+    </div>
     <div class="field-row field-row-mission">
       <label class="field">
         <span>Project folder</span>

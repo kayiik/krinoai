@@ -288,9 +288,12 @@ for scripts.
   (`achieved` | `not_achieved`) — with a `BEFORE UPDATE` trigger.
   The latest verdict governs. `per_criterion` must cover every
   declared criterion exactly once; `achieved` needs every criterion
-  achieved with at least one evidence pin each (evidence pins are
-  opaque nonempty strings until the artifact registry in 3.9);
-  `not_achieved` needs at least one criterion not achieved.
+  achieved with at least one evidence pin each. Each pin identifies
+  a current, nonempty content artifact of the mission or a linked
+  workflow step in its project. The store checks the version and
+  SHA-256 digest before writing the verdict. A `not_achieved`
+  verdict needs at least one criterion marked `not_achieved`.
+  Each positive result still requires evidence.
   Criteria-less missions allow an empty `per_criterion`.
 - The agent that did the work never evaluates its own mission: an
   `assistant` verdict is rejected when the Assistant executed any
@@ -306,10 +309,9 @@ for scripts.
   tree), while a done mission stands, judged not achieved. A
   partial routine task counts as finished when accepted (legacy) or
   when it has an achieved verdict.
-- `task_action` "accept" is a deprecated alias: it records the
-  verdict the old accept implied (all declared criteria achieved,
-  no evidence) with an audit warning (`task.accept_deprecated`),
-  then keeps its old behaviour (reviewed, workflow acceptance,
-  occurrence settled `operator_accepted`). The alias is removed in
-  the next slice. The endpoint is `POST /api/missions/{id}/verdict`;
-  the task JSON carries `criteria` and the latest verdict.
+- The legacy `accept` action remains available for missions without
+  explicit criteria and for engine-managed workflow steps. An
+  operator-defined contract requires `POST /api/missions/{id}/verdict`.
+  A parent review cannot accept an unjudged child contract.
+  The task JSON carries `criteria` and `latest_verdict`. See the
+  [operator workflow](automation.md#mission-criteria-and-evidence).

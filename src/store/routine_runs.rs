@@ -769,13 +769,15 @@ mod tests {
                 params![r#"[{"id":"done_when","text":"All reviewed"}]"#, occurrence.task_id],
             )
             .unwrap();
+        let evidence = s.save_artifact(s.task(occurrence.task_id).unwrap().workspace_id, Some(occurrence.task_id),
+            None, "review.txt", "report", "text/plain", b"Reviewed", "Ada").unwrap();
         let (verdict, _) = s
             .record_mission_verdict(
                 occurrence.task_id,
                 "Ada",
                 "operator",
                 &json!([{"criterion_id":"done_when","result":"achieved",
-                    "evidence":[{"artifact_id":"step:review","version":"v1"}]}]),
+                    "evidence":[{"artifact_id":evidence.id,"version":"1"}]}]),
                 "achieved",
                 400,
             )

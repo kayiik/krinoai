@@ -1052,8 +1052,7 @@ async fn create_task(State(app): State<Shared>, h: HeaderMap, Json(b): Json<Valu
             on_overdue: None,
             // Multi-user: no named assignee on an agent task.
             assigned_to: None,
-            // Slice 3.8: no declared completion criteria.
-            criteria: None,
+            criteria: b.get("criteria").cloned(),
         };
         let id = a.store.tx(|c| {
             let id = Store::create_tasks_in(c, &[task])?[0];
@@ -1072,7 +1071,12 @@ async fn get_task(State(app): State<Shared>, h: HeaderMap, Path(id): Path<i64>) 
     blocking(move || {
         let t = a.store.task(id)?;
         let subs = a.store.subtasks(id)?.iter().map(|s| a.store.task_json(s)).collect::<Result<Vec<_>>>()?;
-        Ok(Json(json!({"task": a.store.task_json(&t)?, "subtasks": subs, "messages": a.store.mission_mail(id, 300)?})))
+        let evidence = if t.requires_evidence() {
+            Store::mission_evidence_in(&a.store.db(), &t)?
+        } else {
+            vec![]
+        };
+        Ok(Json(json!({"task": a.store.task_json(&t)?, "subtasks": subs, "messages": a.store.mission_mail(id, 300)?, "evidence":evidence})))
     })
     .await
 }
@@ -1160,6 +1164,9 @@ async fn complete_human_task(State(app): State<Shared>, h: HeaderMap, Path(id): 
 /// operator cannot file a verdict in another person's name.
 async fn record_mission_verdict(State(app): State<Shared>, h: HeaderMap, Path(id): Path<i64>, Json(b): Json<Value>) -> ApiResult {
     let actor = operator(&app, &h)?;
+    if MUTATION_AUTHORITY.try_with(|_| ()).is_ok() {
+        return Err(bad("Only the operator can decide a mission verdict"));
+    }
     let a = app.clone();
     blocking(move || {
         let evaluator = actor;
@@ -2028,6 +2035,10 @@ pub fn operator_call_for_run(app: &Shared, method: &str, path: &str, body: Optio
     // gate decision.
     if method != "GET" && decoded.starts_with("/api/workflow-runs/") && decoded.contains("/gates/") {
         return Err(bad("Only the operator can decide gates"));
+    }
+    if method != "GET" && matches!(decoded.trim_matches('/').split('/').collect::<Vec<_>>().as_slice(),
+        ["api","missions" | "tasks",_,"verdict"]) {
+        return Err(bad("Only the operator can decide a mission verdict"));
     }
     // The assistant doesn't change itself: its own profile, add-ons and conversation are the operator's.
     if method != "GET" {
@@ -3262,19 +3273,27 @@ mod admission_tests {
     #[tokio::test]
     async fn mission_verdict_endpoint_records_the_completion_contract() {
         let (app, dir, _) = m3_api_fixture();
-        let task = app.store.create_tasks(vec![NewTask {
-            workspace: dir.path().to_string_lossy().into(),
-            title: "Ship".into(),
-            brief: "Ship it".into(),
-            priority: "p2".into(),
-            criteria: Some(json!([{"id":"done_when","text":"Verified"}])),
-            ..Default::default()
-        }]).unwrap().remove(0);
+        let criteria = json!([{"id":"done_when","text":"Verified"}]);
+        let (status, body) = m3_api_request(&app, "POST", "/api/missions",
+            json!({"workspace":dir.path(), "title":"Ship", "brief":"Ship it", "auto":false,
+                "criteria":[{"id":"draft","text":"Initial criterion"}]})).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["task"]["criteria"][0]["id"], "draft");
+        let task = app.store.task(body["task"]["id"].as_i64().unwrap()).unwrap();
+        let path = format!("/api/missions/{}", task.id);
+        let (status, body) = m3_api_request(&app, "POST", &path, json!({"criteria":criteria})).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["task"]["criteria"], criteria);
+        let (status, _) = m3_api_request(&app, "POST", &path, json!({"criteria":[criteria[0],criteria[0]]})).await;
+        assert_eq!(status, 400);
+        assert_eq!(app.store.task(task.id).unwrap().criteria, Some(criteria));
         app.store.complete_task(task.id, None, "Done").unwrap();
+        let proof = app.store.save_artifact(task.workspace_id, Some(task.id), None, "proof.txt",
+            "report", "text/plain", b"Passing", "tester").unwrap();
         let (status, body) = m3_api_request(&app, "POST", &format!("/api/missions/{}/verdict", task.id),
             json!({"evaluator":"Ada","evaluator_kind":"operator","verdict":"achieved",
                 "per_criterion":[{"criterion_id":"done_when","result":"achieved",
-                    "evidence":[{"artifact_id":"step:spec","version":"abc"}]}]})).await;
+                    "evidence":[{"artifact_id":proof.id,"version":"1"}]}]})).await;
         assert_eq!(status, 200, "{body}");
         assert_eq!(body["verdict"]["verdict"], "achieved");
         assert_eq!(body["task"]["latest_verdict"]["verdict"], "achieved");

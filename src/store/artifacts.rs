@@ -728,21 +728,19 @@ impl Store {
     }
 
     pub fn get_artifact(&self, id: &str) -> Result<(ArtifactRow, Vec<u8>)> {
-        let db = self.db();
-        let (row, storage) = db
-            .query_row(
-                &format!("SELECT {ARTIFACT_COLS} FROM artifacts WHERE id=?1"),
-                [id],
-                artifact_row,
-            )
-            .optional()?
-            .ok_or_else(|| not_found(format!("No artifact {id}")))?;
+        Self::verified_artifact_in(&self.db(), &self.root, id)
+    }
+
+    /// Read inside an existing transaction so a verdict or handoff checks the
+    /// same immutable version it records. No second Store lock is acquired.
+    pub(crate) fn verified_artifact_in(c: &Connection, root: &Path, id: &str) -> Result<(ArtifactRow, Vec<u8>)> {
+        let (row, storage) = Self::artifact_row_in(c, id)?;
         // Slice 3.9: an external reference has no bytes and no storage
         // path — the reference JSON is the artifact.
         if row.kind2 == "external_reference" {
             return Ok((row, Vec::new()));
         }
-        let base = std::fs::canonicalize(self.root.join("artifacts"))?;
+        let base = std::fs::canonicalize(root.join("artifacts"))?;
         let path = std::fs::canonicalize(&storage)
             .map_err(|_| not_found(format!("Artifact {id} bytes are missing")))?;
         if !path.starts_with(&base) {
@@ -755,10 +753,33 @@ impl Store {
         Ok((row, bytes))
     }
 
+    /// The desk and verdict validator use exactly the same candidate set.
+    /// A file belongs either to this task or to a current settled step in a
+    /// workflow explicitly started for this mission. A name alone is ambiguous.
+    pub(crate) fn mission_evidence_in(c: &Connection, task: &TaskRow) -> Result<Vec<ArtifactRow>> {
+        let mut st = c.prepare(&format!(
+            "SELECT {ARTIFACT_COLS} FROM artifacts a
+             WHERE a.workspace_id=?1 AND a.kind2='content' AND a.size_bytes>0
+               AND NOT EXISTS(SELECT 1 FROM artifacts next WHERE next.supersedes_id=a.id)
+               AND ((a.task_id=?2 AND a.run_id IS NULL) OR EXISTS(
+                 SELECT 1 FROM workflow_step_runs step JOIN workflow_runs run ON run.id=step.run_id
+                 WHERE run.workspace_id=?1 AND (run.mission_id=?2 OR step.task_id=?2)
+                   AND step.status='done' AND step.run_id=a.run_id AND step.step_key=a.step_key
+                   AND step.artifact_id=a.id AND step.artifact_version=CAST(a.version_no AS TEXT)
+                   AND NOT EXISTS(SELECT 1 FROM workflow_step_runs newer
+                     WHERE newer.run_id=step.run_id AND newer.step_key=step.step_key AND newer.id>step.id)))
+             ORDER BY a.created_at DESC, a.rowid DESC"
+        ))?;
+        let rows = st.query_map(params![task.workspace_id, task.id], artifact_row)?
+            .map(|row| row.map(|(artifact, _)| artifact))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     /// Collect upstream dependency artifacts for a task (used to stage files locally or inline
     /// compact summaries for remote server agents).
     pub fn upstream_artifacts(&self, task_id: i64) -> Result<Vec<(ArtifactRow, Vec<u8>)>> {
-        let dep_ids: Vec<i64> = {
+        let (dep_ids, handoff) = {
             let db = self.db();
             let mut st = db.prepare("SELECT depends_on FROM task_deps WHERE task_id=?1 ORDER BY depends_on")?;
             let mut ids = st
@@ -773,9 +794,20 @@ impl Store {
                     ids.push(parent);
                 }
             }
-            ids
+            let handoff: Option<String> = db.query_row(
+                "SELECT json_extract(run.handoff, '$.artifact_id') FROM tasks task
+                 JOIN workflow_step_runs step ON step.id=task.workflow_step_run_id
+                 JOIN workflow_runs run ON run.id=step.run_id AND run.workspace_id=task.workspace_id
+                 WHERE task.id=?1 AND run.handoff IS NOT NULL",
+                [task_id], |r| r.get(0),
+            ).optional()?;
+            (ids, handoff)
         };
         let mut out = Vec::new();
+        if let Some(id) = handoff {
+            // Stage just the selected version, never all of the parent's files.
+            out.push(self.get_artifact(&id)?);
+        }
         for dep in dep_ids {
             for art in self.list_artifacts(None, Some(dep))? {
                 if let Ok(pair) = self.get_artifact(&art.id) {

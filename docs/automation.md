@@ -69,6 +69,74 @@ Missions report `outcome` as `completed`, `blocked`, or `partial` (plus optional
   until explicitly resolved by the operator.
 - Workflow edits require `revision`; workflow starts use an idempotent `request_id`.
 
+### Mission criteria and evidence
+
+In **New mission**, choose **Add criterion** for each measurable outcome. Use **Add to
+board** to leave the mission editable. After work begins the criteria are fixed.
+When starting a workflow in the same project, use **Link evidence to mission** to
+make its settled step outputs available for review.
+
+In the Inbox, select **Review criteria**. Attach a file or choose an existing mission
+file or linked workflow output. Download the evidence to check what it proves.
+Mark each criterion **Achieved** or **Not achieved**. Acceptance requires a file for
+every achieved criterion. A negative verdict leaves the finished mission available
+for correction. The task keeps the evaluator, timestamp, results and exact file versions.
+
+The operator API accepts a `criteria` array on `POST /api/missions` and
+`POST /api/missions/{id}`. Each entry takes a unique `id` and a nonempty `text`.
+For example, `[{"id":"C1","text":"All 17 parser tests pass"}]` declares one criterion.
+Use `[]` while editing to clear the list. Pass `mission_id` to
+`POST /api/workflows/{workflow_id}/runs` to link a run. Read
+`GET /api/missions/{id}` for the `evidence` list and `task.latest_verdict`.
+Use the file's `id` and its `version_no` as a string in
+`POST /api/missions/{id}/verdict`.
+
+```json
+{
+  "verdict": "achieved",
+  "per_criterion": [{
+    "criterion_id": "C1",
+    "result": "achieved",
+    "evidence": [{"artifact_id": "art_example", "version": "1"}]
+  }]
+}
+```
+
+Each criterion must appear exactly once. For a failed criterion, use `not_achieved`
+for that result and the overall verdict. The desk verifies the file's project,
+mission or linked step, exact version and SHA-256 digest. The evaluator judges
+whether the file actually demonstrates the outcome.
+
+### Manual workflow handoff
+
+Open a completed run and choose **Hand off to another workflow**. Select a settled
+step and a destination workflow. **Review handoff** opens the normal run form,
+including any script and connection approvals. The child inherits the parent's
+project and mission. Its tasks receive only the selected parent output.
+
+For an API handoff, include the following fields in the normal
+`POST /api/workflows/{destination_id}/runs` body. Copy `step_key`, `artifact_id`
+and `artifact_version` from the parent step in `GET /api/workflow-runs/{parent_id}`.
+
+```json
+{
+  "workspace": "/path/to/project",
+  "request_id": "ticket-7-fix",
+  "inputs": {},
+  "handoff": {
+    "parent_run_id": "parent-run-id",
+    "step_key": "investigate",
+    "artifact_id": "art_example",
+    "version": "1"
+  }
+}
+```
+
+A retry for the same output and destination returns the original child, including
+after a restart. Conflicting inputs are rejected. The child records `trigger` as
+`manual`, alongside `parent_run_id` and `handoff`. Automated completion triggers keep
+their separate `workflow_completion` origin and explicit cross-project grants.
+
 ## Approvals
 
 When a `guarded` agent needs access outside its assigned workspace, it calls

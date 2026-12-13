@@ -98,16 +98,54 @@ export function m4Dialog(id, title) {
   return dialog;
 }
 
-export function workflowStartForm(w) {
+// A completed run may transfer exactly one settled output. Reuse the
+// regular start form so scripts, connection choices and retries stay visible.
+function handoffForm(run) {
+  if (run.status !== 'completed') return null;
+  const outputs = [...new Map(run.steps.map((step) => [step.step_key, step])).values()]
+    .filter((step) => step.status === 'done' && step.task_id && step.artifact_id?.startsWith('art_'));
+  const targets = (desk().workflows || []).filter((w) => !w.archived);
+  if (!outputs.length || !targets.length) return null;
+  const source = h('select', { 'aria-label': 'Source step' },
+    outputs.map((s) => h('option', { value: s.step_key }, s.step_key + ' · v' + s.artifact_version + ' · ' + s.artifact_id)));
+  const target = h('select', { 'aria-label': 'Destination workflow' },
+    h('option', { value: '' }, 'Choose a workflow'), targets.map((w) => h('option', { value: w.id }, w.name)));
+  const next = h('button', { class: 'btn btn-sm', type: 'button', disabled: true, onclick: () => {
+    const step = outputs.find((s) => s.step_key === source.value);
+    const child = targets.find((w) => w.id === target.value);
+    if (!child || !step) return;
+    workflowStartForm(child, { workspace: run.workspace, handoff: { parent_run_id: run.id,
+      step_key: step.step_key, artifact_id: step.artifact_id, version: step.artifact_version } });
+  } }, 'Review handoff');
+  target.addEventListener('change', () => { next.disabled = !target.value; });
+  return h('details', { class: 'stack' }, h('summary', null, 'Hand off to another workflow'),
+    h('div', { class: 'field-row' }, h('label', { class: 'field' }, h('span', null, 'Source step'), source),
+      h('label', { class: 'field' }, h('span', null, 'Destination workflow'), target)), next);
+}
+
+export function workflowStartForm(w, source = null) {
   const dialog = m4Dialog('workflow-start', 'Start workflow run');
   if (!dialog) return;
   const connection = auth.generation;
-  const pending = workflowStarts.get(w.id);
-  const workspace = h('input', { name: 'workspace', required: true, list: 'ws-options', value: pending?.workspace || ls.get(K.workspace, '') });
+  const startKey = source ? w.id + '/' + source.handoff.artifact_id : w.id;
+  const pending = workflowStarts.get(startKey);
+  const handoff = pending?.handoff || source?.handoff;
+  const workspace = h('input', { name: 'workspace', required: true, list: 'ws-options', value: pending?.workspace || source?.workspace || ls.get(K.workspace, '') });
   const inputs = h('textarea', { name: 'inputs', rows: 4, value: JSON.stringify(pending?.inputs || {}, null, 2), required: true });
   // Only a confirmed script approval is bound to its displayed payload; an ordinary draft stays editable
   // while a retry still resubmits exactly the original request.
-  workspace.readOnly = inputs.readOnly = Boolean(pending?.script_trust);
+  workspace.readOnly = Boolean(handoff || pending?.script_trust);
+  inputs.readOnly = Boolean(pending?.script_trust);
+  const mission = h('select', { name: 'mission_id', disabled: !!pending });
+  const listMissions = () => {
+    const current = pending?.mission_id || mission.value;
+    mission.replaceChildren(h('option', { value: '' }, 'No linked mission'),
+      ...(desk().tasks || []).filter((t) => !t.workflow_step_run_id && t.status !== 'cancelled'
+        && normPath(wsPath(t.workspace)) === normPath(workspace.value.trim()))
+        .map((t) => h('option', { value: t.id, selected: String(t.id) === String(current) }, t.code + ' · ' + t.title)));
+  };
+  listMissions();
+  workspace.addEventListener('change', listMissions);
   const status = h('p', { class: 'hint', role: 'status' }, pending ? (pending.script_trust ? 'Pending request: retry recovers the original workspace and inputs.'
     : 'Pending request: retry resubmits the original request; later edits to this form are not sent.') : '');
   const scripts = (steps) => steps.flatMap((s) => s.kind === 'script' ? [s] : scripts(s.steps || []));
@@ -157,6 +195,8 @@ export function workflowStartForm(w) {
   });
   const form = h('form', { class: 'form-grid' }, h('h2', null, 'Start ', w.name),
     h('label', { class: 'field' }, h('span', null, 'Workspace'), workspace),
+    handoff ? h('p', { class: 'hint' }, 'From run ' + handoff.parent_run_id + ' · ' + handoff.step_key + ' · ' + handoff.artifact_id + ' v' + handoff.version)
+      : h('label', { class: 'field' }, h('span', null, 'Link evidence to mission'), mission),
     operations.length ? h('div', null, h('p', null, `Revision ${review.revision}: approve these exact local operations for this run. They run as your OS user; the workspace is not a sandbox.`),
       h('pre', null, JSON.stringify(operations, null, 2))) : null,
     ghBox, trustLine, grantBtn,
@@ -167,17 +207,19 @@ export function workflowStartForm(w) {
     e.preventDefault();
     if (connection !== auth.generation || !form.isConnected || !dialog.open) return;
     automationAction(start, `workflow-start:${connection}:${w.id}`, async () => {
-      if (!workflowStarts.has(w.id)) {
+      if (!workflowStarts.has(startKey)) {
         let value;
         try { value = JSON.parse(inputs.value); } catch { throw new ApiError(400, 'BAD_INPUTS', 'Inputs must be a JSON object.'); }
         if (!value || Array.isArray(value) || typeof value !== 'object') throw new ApiError(400, 'BAD_INPUTS', 'Inputs must be a JSON object.');
         const folder = workspace.value.trim();
         const bindings = ghPickers.map((p) => ({ role: p.role, connection_id: p.field.value() })).filter((b) => b.connection_id);
-        workflowStarts.set(w.id, { workspace: folder, inputs: value, request_id: crypto.randomUUID(),
+        workflowStarts.set(startKey, { workspace: folder, inputs: value, request_id: crypto.randomUUID(),
+          ...(handoff ? { handoff } : mission.value ? { mission_id: Number(mission.value) } : {}),
           ...(operations.length ? { script_trust: { workspace: folder, revision: review.revision, definition: review.definition } } : {}),
           ...(bindings.length ? { bindings, connection_ids: [...new Set(bindings.map((b) => b.connection_id))] } : {}) });
       }
-      const body = workflowStarts.get(w.id);
+      const body = workflowStarts.get(startKey);
+      mission.disabled = true;
       if (body.script_trust) workspace.readOnly = inputs.readOnly = true;
       status.textContent = body.script_trust ? `Request ${body.request_id}: retries keep the approved workspace, inputs and scripts.`
         : `Request ${body.request_id}: a retry resubmits the original workspace and inputs, not later edits.`;
@@ -186,12 +228,12 @@ export function workflowStartForm(w) {
         const result = await api('POST', `/api/workflows/${enc(w.id)}/runs`, body);
         if (connection !== auth.generation) return;
         if (!result.run || typeof result.run.id !== 'string' || !result.run.id) throw new ApiError(0, 'unreachable', 'Missing run details. Retry the original request.');
-        workflowStarts.delete(w.id);
+        workflowStarts.delete(startKey);
         dialog.close();
         location.hash = `#/workflow-run/${enc(result.run.id)}`;
         return result;
       } catch (err) {
-        if (connection === auth.generation && [400, 404, 409].includes(err.status) && !TRUST_CODES.includes(err.code)) { workflowStarts.delete(w.id); workspace.readOnly = inputs.readOnly = false; status.textContent = 'Request rejected. Review inputs before submitting again.'; }
+        if (connection === auth.generation && [400, 404, 409].includes(err.status) && !TRUST_CODES.includes(err.code)) { workflowStarts.delete(startKey); workspace.readOnly = Boolean(handoff); inputs.readOnly = mission.disabled = false; status.textContent = 'Request rejected. Review inputs before submitting again.'; }
         if (connection === auth.generation && TRUST_CODES.includes(err.code)) {
           // Keep the pending request: the operator grants trust for
           // this revision, then the same request retries unchanged.
@@ -271,7 +313,9 @@ export function renderWorkflowRun() {
   if (state.id !== route.id || state.project !== activeProject()) { loadWorkflowRun(route.id); box.replaceChildren(loadingEl()); return; }
   const r = state.run;
   const key = selectedStep(state.id);
-  const sig = sigOf(r, state.error?.message, desk().needs_you, [...ui.done], [...ui.formOpen], inspectorVersion(), key);
+  // A run can arrive ahead of the desk poll that lists its destinations.
+  const targets = r?.status === 'completed' ? (desk().workflows || []).map((w) => [w.id, w.name, w.revision, w.archived]) : [];
+  const sig = sigOf(r, targets, state.error?.message, desk().needs_you, [...ui.done], [...ui.formOpen], inspectorVersion(), key);
   // Even a text selection or a focused gate form must not defer removal of a superseded local copy;
   // only the obsolete slots are detached then, and the rest of the detail catches up when the operator is done.
   const step = latestAttempt(r, key);
@@ -295,6 +339,10 @@ export function renderWorkflowRun() {
       r ? h('article', { class: 'card panel' },
         h('h1', null, runName(r), runNumber(r) != null ? ` · Run ${runNumber(r)} ` : ' · Workflow run ', h('span', { class: 'badge' }, statusLabel(r.status))),
         h('p', null, 'Started ', timeEl(r.created_at), r.workspace ? ` in ${wsName(r.workspace)}` : ''),
+        r.mission_id ? h('button', { type: 'button', class: 'linkish', onclick: () => openTask(r.mission_id) }, 'Mission ' + taskCode(r.mission_id)) : null,
+        r.parent_run_id ? h('p', null, h('a', { href: '#/workflow-run/' + enc(r.parent_run_id) }, 'Parent run'),
+          r.handoff ? ' · ' + r.handoff.step_key + ' · ' + r.handoff.artifact_id + ' v' + r.handoff.version : ' · Workflow completion') : null,
+        handoffForm(r),
         technicalDetails('Technical details', [h('p', { class: 'mono' }, `Run ${r.id} · workflow ${r.workflow_id}`),
           h('p', null, `Executed revision ${r.definition_revision}`, latestRevision(r) != null ? ` (the latest is ${latestRevision(r)})` : ''),
           r.workspace ? h('p', { class: 'mono' }, r.workspace) : null,
@@ -482,7 +530,7 @@ export async function workflowEditor(workflow = null) {
         };
       } else if (s.kind === 'gate') {
         const prompt = field('Prompt', s.prompt || '', true);
-        const targets = keyPicker('Send back to', s.send_back_targets || [], keyInput);
+        const targets = keyPicker('Send back to', s.gate_policy?.route_back_to ?? s.send_back_targets ?? [], keyInput);
         const evaluator = h('label', { class: 'field' }, h('span', null, 'Gate evaluator'),
           h('select', null, ['operator', 'independent_reviewer', 'runtime'].map((e) =>
             h('option', { value: e, selected: e === (typeof s.gate_policy?.evaluator === 'string' ? s.gate_policy.evaluator : 'operator') }, e.replace(/_/g, ' ')))));
@@ -492,8 +540,11 @@ export async function workflowEditor(workflow = null) {
           // A role-named evaluator ({role: ...}) has no select option
           // here; keep it rather than silently replacing it.
           const existing = s.gate_policy?.evaluator;
-          return { ...base(), prompt: val(prompt), send_back_targets: targets.value,
-            gate_policy: { evaluator: typeof existing === 'object' ? existing : val(evaluator), route_back_to: targets.value },
+          // Preserve the artifact pin, conditions and verification rules that
+          // have no corresponding form fields when editing another step.
+          const { failure_policy: _fp, ...rest } = s;
+          return { ...rest, ...base(), prompt: val(prompt), send_back_targets: targets.value,
+            gate_policy: { ...s.gate_policy, evaluator: typeof existing === 'object' ? existing : val(evaluator), route_back_to: targets.value },
             ...readFailurePolicy(policy) };
         };
       } else if (s.kind === 'task') {

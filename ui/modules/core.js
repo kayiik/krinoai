@@ -504,7 +504,7 @@ export function readToken() {
   try { return readStorage(sessionStorage, TOKEN_KEY) || ''; } catch { return ''; }
 }
 
-export async function api(method, path, body, { keepalive = false } = {}) {
+export async function api(method, path, body, { keepalive = false, binary = false } = {}) {
   if (MOCK) return mockApi(method, path, body);
   const generation = auth.generation;
   const headers = { Accept: 'application/json' };
@@ -516,6 +516,11 @@ export async function api(method, path, body, { keepalive = false } = {}) {
   } catch {
     throw new ApiError(0, 'unreachable', `${names().product} is not reachable. Is krino serve still running?`);
 
+  }
+  if (binary && res.ok) {
+    const data = await res.blob();
+    if (generation !== auth.generation) throw new ApiError(0, 'connection_changed', 'The connection changed during the download.');
+    return data;
   }
   let text;
   try { text = await res.text(); }

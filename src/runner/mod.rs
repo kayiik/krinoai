@@ -1721,6 +1721,9 @@ impl Runner {
                 if let Some(dw) = task.done_when.as_deref().filter(|d| !d.trim().is_empty()) {
                     parts.push(format!("Done when: {}", dw.trim()));
                 }
+                if task.requires_evidence() {
+                    parts.push(task.criteria_prompt());
+                }
                 parts.push("Work directly in your local workspace with your own tools, then reply with your final result and evidence.".into());
                 parts.join("\n\n")
             } else {
@@ -1937,6 +1940,9 @@ impl Runner {
                 }
                 if let Some(dw) = task.done_when.as_deref().filter(|d| !d.trim().is_empty()) {
                     parts.push(format!("Done when: {}", dw.trim()));
+                }
+                if task.requires_evidence() {
+                    parts.push(task.criteria_prompt());
                 }
                 parts.push("Work directly in the working directory above with your own tools, then reply with your final result and evidence.".into());
                 parts.join("\n\n")

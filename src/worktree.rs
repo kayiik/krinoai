@@ -20,6 +20,11 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
     }
 }
 
+/// Approval always pins an immutable Git commit, never a user-supplied ref.
+pub(crate) fn head_sha(dir: &Path) -> Result<String> {
+    git(dir, &["--no-replace-objects", "rev-parse", "--verify", "HEAD^{commit}"])
+}
+
 /// A branch-safe slug: lowercase letters, digits and dashes.
 pub fn slug(text: &str) -> String {
     let mut out = String::new();

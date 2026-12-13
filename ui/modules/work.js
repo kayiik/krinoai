@@ -6,6 +6,8 @@ import { connectionSummary, loadConnections } from './connections.js';
 import { canPreviewRef, latestAttempt, refPreviewControls } from './workflows.js';
 import { clearComposer, composeText, composerError, enhanceMessageInput, renderNewWorkRuntime, sendWithUndo, syncNewWorkComposer } from './composer.js';
 
+import { criterionPanel, editCriteria, readCriteria } from './criteria.js';
+
 export function renderWatches() {
   const watches = (desk().watches || []).filter((w) => w.status === 'active');
   reconcile($('#watches-list'), watches.length ? watches.map((w) => ({
@@ -1141,6 +1143,7 @@ export function saveCompose() {
   const f = composeForm();
   ls.set(K.compose, {
     brief: f.elements.namedItem('brief').value,
+    criteria: readCriteria(false),
     done_when: f.elements.namedItem('done_when').value,
     workspace: f.elements.namedItem('workspace').value,
     agent: f.elements.namedItem('agent').value,
@@ -1245,6 +1248,7 @@ export function openNewWork(workspace = '') {
   const d = ls.get(K.compose, null) || {};
   f.elements.namedItem('title').value = '';
   f.elements.namedItem('brief').value = d.brief || '';
+  editCriteria(d.criteria, false, saveCompose);
   f.elements.namedItem('done_when').value = d.done_when || '';
   f.elements.namedItem('workspace').value = workspace || (route.view === 'project' ? projectPage.detail?.project?.path : '')
     || (d.workspace ?? (activeProject() || ls.get(K.workspace, '') || projectList()[0]?.path || ''));
@@ -1272,6 +1276,7 @@ export function openEditMission(id) {
   setComposeMode(t);
   f.elements.namedItem('title').value = t.title || '';
   f.elements.namedItem('brief').value = t.brief || '';
+  editCriteria(t.criteria, !!t.workflow_step_run_id, saveCompose);
   f.elements.namedItem('done_when').value = t.done_when || '';
   // Read-only while editing, so the project's name reads better than a long path (the path is in its tooltip).
   f.elements.namedItem('workspace').value = wsName(t.workspace) || wsPath(t.workspace);
@@ -1310,6 +1315,8 @@ export async function saveEdit(btn) {
   const body = {};
   if (title !== String(t.title || '').trim()) body.title = title;
   if (brief !== String(t.brief || '').trim()) body.brief = brief;
+  const criteria = readCriteria();
+  if (!t.workflow_step_run_id && sigOf(criteria) !== sigOf(t.criteria || [])) body.criteria = criteria;
   if (doneWhen !== String(t.done_when || '').trim()) body.done_when = doneWhen || null;
   if (agent !== (t.agent_id || '')) body.agent = agent || null;
   if (priority !== (t.priority || 'p2')) body.priority = priority;
@@ -1353,6 +1360,8 @@ export async function submitNew(mode, btn) {
       (err) => composerError(f.elements.namedItem('brief'), err));
   } else {
     const task = { brief, workspace, auto: mode === 'start', ...extra };
+    const criteria = readCriteria();
+    if (criteria.length) task.criteria = criteria;
     if (doneWhen) task.done_when = doneWhen;
     const priority = f.elements.namedItem('priority').value;
     if (PRIORITIES.includes(priority) && priority !== 'p2') task.priority = priority;
@@ -1578,7 +1587,7 @@ export function renderTaskDialog() {
   const rk = `dlg:${t.id}`;
   const reOpen = ui.reassignOpen.has(rk);
   const sig = sigOf(t, branches, bound && [bound.run.id, bound.step.id, bound.step.attempt, bound.step.status, bound.step.refs, bound.step.ref_preview,
-    latestAttempt(bound.run, bound.step.step_key)?.id], taskView.detail?.messages, !!taskView.detail, taskView.error?.message, (t.waiting_on || []).map((id) => taskById(id)?.status), taskById(t.parent_id)?.title, sessionName(t.owner_session),
+    latestAttempt(bound.run, bound.step.step_key)?.id], taskView.detail?.evidence, taskView.detail?.messages, !!taskView.detail, taskView.error?.message, (t.waiting_on || []).map((id) => taskById(id)?.status), taskById(t.parent_id)?.title, sessionName(t.owner_session),
     reOpen, reOpen ? missionAgents().map((a) => [a.id, a.name, a.role]) : null);
   if (body.dataset.sig === sig || busy(body)) return;
   body.dataset.sig = sig;
@@ -1604,6 +1613,19 @@ export function renderTaskDialog() {
   if (Array.isArray(t.waiting_on) && t.waiting_on.length) kids.push(taskSection('Waits on', h('div', { class: 'task-links' }, t.waiting_on.map(taskRef))));
   if (t.brief) kids.push(taskSection('Brief', expandable(md(t.brief), `tbrief:${t.id}`, isLong(t.brief, 14, 1400))));
   if (t.done_when) kids.push(taskSection('Done when', h('div', { class: 'md' }, h('p', null, inline(String(t.done_when))))));
+  if (t.criteria?.length && !t.workflow_step_run_id) {
+    const receipt = sigOf(auth.generation, t.id, t.completed_at, t.latest_verdict?.id);
+    if (taskView.criterionReceipt !== receipt) {
+      taskView.criterionReceipt = receipt;
+      taskView.criterionChoices = new Map();
+    }
+    kids.push(taskSection('Acceptance criteria', criterionPanel(t, taskView.detail, taskView.criterionChoices, () => {
+      if (ui.taskOpen !== String(t.id)) return;
+      document.activeElement?.blur();
+      body.dataset.sig = '';
+      loadTaskDetail();
+    })));
+  }
   if (humanTaskOpen(t)) kids.push(taskSection('Your task', humanTaskForm(t, () => {
     taskView.detail = null; taskView.lastLoad = 0; body.dataset.sig = ''; loadTaskDetail(); renderTaskDialog();
   })));

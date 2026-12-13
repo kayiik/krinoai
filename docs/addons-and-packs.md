@@ -169,3 +169,38 @@ when resuming an existing conversation. To keep agents functional across resumes
 1. Supplies the plugin's skill folders via `COPILOT_SKILLS_DIRS` on resumed runs.
 2. Supplies any MCP servers declared in `krino-addon.json` or standalone `mcp` add-ons on both
    initial start and every resume.
+
+## Verified delivery pilot
+
+Copy the PR-Driven Delivery blueprint and bind the implementation and review
+roles to different agents. The default review role is Analyst. The reviewer
+must be read-only. Leave the final operator gate in place. Older workflow
+revisions retain their original policy.
+
+The implementation result must be a JSON object with a full Git `commit_sha`
+and evidence. The approved run workspace must point at that commit before the
+local test starts. The verifier must be a trusted, fixed executable configured
+on the copied workflow. Its only standard output is one JSON object.
+
+```json
+{"commit_sha":"0123456789abcdef0123456789abcdef01234567","passed":4,"failed":0}
+```
+
+For a first mission that changes **Krino's engineering blueprint**, use
+the absolute path to a trusted Python 3 interpreter as the command. Replace
+the setup arguments with `["-I","/trusted/verify-pr-blueprint.py","/usr/bin/git"]`,
+adjusted for your host. Copy `scripts/verify-pr-blueprint.py` from the reviewed
+revision to a directory outside the worker checkout. This pilot reads the
+Git object and checks the four blueprint properties. For other changes supply
+a verifier for that repository's actual tests. Pin the trusted verifier and
+the executable independently of the candidate. Krino checks the receipt
+format and consistency. A receipt alone cannot prove test quality.
+
+The reviewer reports JSON with `commit_sha`, `verdict` (`approve` or
+`request_changes`) and a nonempty `evidence` string. The final gate
+checks both saved reports, their content hashes, the trusted script receipt
+and the current workspace HEAD at decision time. Refusal preserves the open
+decision. Sending work back invalidates downstream results. After two
+correction rounds the operator must inspect the remaining evidence and stop
+or accept a verified result. Approval records the exact commit in the audit
+log. Opening a pull request or publishing is a separate action.
