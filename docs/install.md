@@ -150,3 +150,5 @@ database, access code, MCP keys and workspaces.
   executable path directly.
 - **MCP clients cannot connect:** see [`mcp-access.md`](mcp-access.md). Keys are
   per client and can be revoked one at a time.
+
+For Linux workers running native CLIs, see [relay installation and pairing](relay.md).
