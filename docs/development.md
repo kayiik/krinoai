@@ -109,6 +109,11 @@ Require an authenticated GitHub Copilot CLI (and optionally Agency):
   version tag matching Cargo.toml publishes archives and SHA256SUMS.txt. The
   multi-architecture Docker push waits for the release. Prereleases leave
   the stable Docker tag unchanged.
+- **Platform test matrix:** [`platform-test-matrix.md`](platform-test-matrix.md)
+  maps Windows x64, Linux x64, macOS arm64/x64 and Docker amd64/arm64 to
+  runners or explicit gaps, with offline installer fixtures, clean-state
+  onboarding and populated-snapshot procedures. Verify offline with
+  `python3 tests/platform_matrix.py`.
 
 ### Release checklist
 
