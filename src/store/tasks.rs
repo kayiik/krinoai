@@ -1531,6 +1531,9 @@ impl Store {
         Self::check_finished_children_in(c, t.id)?;
         Self::retire_mission_grants_in(c,t.id,now)?;
         let team = Self::task_tree_ids_in(c, t.id)?;
+        // Check the whole tree before mutating any reviewed flag, so a
+        // caller that records this as a blocked step (workflow settle)
+        // does not persist a partial acceptance.
         for child in &team {
             // A parent review and a follow-up must not silently accept another
             // mission's criteria. Reopened missions need a fresh verdict.
@@ -1538,6 +1541,8 @@ impl Store {
             if !(with_verdict && *child == t.id) && !row.reviewed && row.status != "cancelled" && row.requires_evidence() {
                 return Err(conflict("EVIDENCE_REQUIRED", format!("Record a verdict with evidence for {} first", row.code())));
             }
+        }
+        for child in &team {
             c.execute("UPDATE tasks SET reviewed=1, updated_at=?2 WHERE id=?1", params![child, now])?;
         }
         Self::invalidate_task_pending_in(c, &team, true)?;
@@ -1691,9 +1696,15 @@ impl Store {
     /// {"id","text"} with unique nonempty ids — and return the
     /// normalized form.
     fn validate_criteria(criteria: &Value) -> Result<Value> {
+        if criteria.is_null() {
+            return Ok(Value::Array(vec![]));
+        }
         let list = criteria
             .as_array()
             .ok_or_else(|| bad("criteria must be an array of {\"id\",\"text\"} objects"))?;
+        if list.len() > 50 {
+            return Err(bad("criteria must contain at most 50 entries"));
+        }
         let mut ids = std::collections::BTreeSet::new();
         let mut out = vec![];
         for entry in list {

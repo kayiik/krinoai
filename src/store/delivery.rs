@@ -134,7 +134,20 @@ pub(super) fn verify(
         [run.workspace_id],
         |r| r.get(0),
     )?;
-    if crate::worktree::head_sha(Path::new(&folder))? != sha {
+    // The verifier ran in the workspace, or in its explicit cwd_subdir
+    // (which may be a nested repository). Pin that directory, not the
+    // workspace root, and require a clean tree: approval records the
+    // commit, so dirty/untracked content must not be what was tested
+    // or reviewed.
+    let cwd_subdir = super::workflows::find_step(&run.definition.steps, "local-test")
+        .and_then(|step| match &step.kind {
+            StepKind::Script { cwd_subdir, .. } => cwd_subdir.clone(),
+            _ => None,
+        });
+    let verify_dir = Path::new(&folder).join(cwd_subdir.as_deref().unwrap_or(""));
+    if crate::worktree::head_sha(&verify_dir)? != sha
+        || !crate::worktree::is_clean(&verify_dir)?
+    {
         return Err(reject(
             "The verification workspace changed since review. Verify and review again",
         ));

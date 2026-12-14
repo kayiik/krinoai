@@ -2999,7 +2999,18 @@ fn advance_run_in(
             if row.status == "awaiting_human" {
                 let task_row = Store::task_in(c, task)?;
                 if task_row.status == "done" {
-                    Store::accept_task_in(c, &task_row, now)?;
+                    if let Err(error) = Store::accept_task_in(c, &task_row, now) {
+                        if error.code != "EVIDENCE_REQUIRED" {
+                            return Err(error);
+                        }
+                        if row.status != "blocked" {
+                            c.execute("UPDATE workflow_step_runs SET status='blocked',updated_at=?2 WHERE id=?1",
+                                params![row.id, now])?;
+                            changed = true;
+                        }
+                        blocker = Some(("blocked", error.message.clone()));
+                        continue;
+                    }
                     // Slice 3.9: a saved human output is a typed
                     // artifact too, like any step output.
                     let output: Value = task_row
@@ -3192,7 +3203,18 @@ fn advance_run_in(
                             }
                         }
                     }
-                    Store::accept_task_in(c, &task, now)?;
+                    if let Err(error) = Store::accept_task_in(c, &task, now) {
+                        if error.code != "EVIDENCE_REQUIRED" {
+                            return Err(error);
+                        }
+                        if row.status != "blocked" {
+                            c.execute("UPDATE workflow_step_runs SET status='blocked',updated_at=?2 WHERE id=?1",
+                                params![row.id, now])?;
+                            changed = true;
+                        }
+                        blocker = Some(("blocked", error.message.clone()));
+                        continue;
+                    }
                     for session in Store::task_current_sessions_in(c, task.id)? {
                         Store::settle_session_in(c, &session, false, now)?;
                     }
@@ -6379,6 +6401,23 @@ fn enter_gate_in(
     rows: &BTreeMap<String, WorkflowStepRunRow>,
     now: i64,
 ) -> Result<GateEntry> {
+    // Defense in depth for legacy/imported/pinned definitions created
+    // before check_gate_policy rejected them: a verified-delivery gate
+    // must never be skipped or auto-approved by a conditional, runtime,
+    // trust, rule or reviewer path. Only an unconditional operator
+    // gate may open, where decide_workflow_gate runs delivery::verify.
+    if super::delivery::is_delivery(policy)
+        && (policy.when != GateWhen::Always
+            || !matches!(
+                policy.evaluator,
+                GateEvaluator::Builtin(BuiltinEvaluator::Operator)
+            ))
+    {
+        return Ok(GateEntry::Blocked(format!(
+            "Gate {} uses verified delivery without an unconditional operator gate",
+            row.step_key
+        )));
+    }
     let artifact = |c: &Connection| -> Result<Option<(String, String)>> {
         match &step.kind {
             StepKind::Gate { artifact_input, .. } => {

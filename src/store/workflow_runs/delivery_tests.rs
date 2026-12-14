@@ -25,8 +25,17 @@ fn delivery_gate_checks_actual_commit_independence_and_positive_test_count() {
     let path = dir.path().join("repo");
     std::fs::create_dir(&path).unwrap();
     git(&path, &["init", "-q"]);
-    git(&path, &["commit", "-qm", "reviewed", "--allow-empty"]);
+    std::fs::write(path.join(".gitignore"), "sub/\n").unwrap();
+    git(&path, &["add", ".gitignore"]);
+    git(&path, &["commit", "-qm", "reviewed"]);
     let sha = crate::worktree::head_sha(&path).unwrap();
+    // Nested repository used by the cwd_subdir case: the verifier pins
+    // this directory, not the workspace root (which contains it as
+    // untracked content).
+    let sub = path.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    git(&sub, &["init", "-q"]);
+    git(&sub, &["commit", "-qm", "nested", "--allow-empty"]);
     let workspace = path.to_str().unwrap();
     for case in [
         "missing",
@@ -51,6 +60,8 @@ fn delivery_gate_checks_actual_commit_independence_and_positive_test_count() {
         "self",
         "tamper",
         "moved",
+        "dirty",
+        "subdir",
         "ok",
     ] {
         let mut reviewer = task("independent-review", &["local-test"]);
@@ -62,6 +73,9 @@ fn delivery_gate_checks_actual_commit_independence_and_positive_test_count() {
             "prompt":"Approve delivery?","artifact_input":"steps.independent-review",
             "gate_policy":{"evaluator":"operator","route_back_to":["implement"],"rule":{"kind":"verified_delivery"}}}
         ]));
+        if case == "subdir" {
+            spec["steps"][1]["cwd_subdir"] = json!("sub");
+        }
         spec["max_attempts"] = json!(3);
         let def = routed(&s, spec);
         let run = s.start_workflow_run_checked(&def.id,workspace,&json!({"topic":"review"}),case,10,|_,w|
@@ -77,7 +91,11 @@ fn delivery_gate_checks_actual_commit_independence_and_positive_test_count() {
             if case == "repair" && iteration == 2 {
                 git(&path, &["commit", "-qm", "corrected", "--allow-empty"]);
             }
-            let sha = crate::worktree::head_sha(&path).unwrap();
+            let sha = if case == "subdir" {
+                crate::worktree::head_sha(&sub).unwrap()
+            } else {
+                crate::worktree::head_sha(&path).unwrap()
+            };
             settle(
                 &s,
                 &run.id,
@@ -132,13 +150,19 @@ fn delivery_gate_checks_actual_commit_independence_and_positive_test_count() {
             if case == "moved" {
                 git(&path, &["commit", "-qm", "different", "--allow-empty"]);
             }
+            if case == "dirty" {
+                std::fs::write(path.join("untracked.txt"), b"not in the commit").unwrap();
+            }
             let act =
                 |action| s.decide_workflow_gate(&run.id, "delivery-gate", decision, action, 49);
             let out = act(GateAction::Approve {
                 note: None,
                 route: None,
             });
-            if case == "ok" || (case == "repair" && iteration == 2) {
+            if case == "dirty" {
+                std::fs::remove_file(path.join("untracked.txt")).unwrap();
+            }
+            if case == "ok" || case == "subdir" || (case == "repair" && iteration == 2) {
                 assert_eq!(out.unwrap().status, "completed");
             } else {
                 assert_eq!(
