@@ -103,18 +103,24 @@ Require an authenticated GitHub Copilot CLI (and optionally Agency):
 - **Docker image:** `Dockerfile` builds a multi-stage `debian:bookworm-slim` image (compiling `src/`,
   `ui/`, `assets/`, and `packs/`) with `/data` as its volume and
   `krino serve --state /data --port 7878` as its default command.
-- **GitHub Actions (`.github/workflows/release.yml`):** pushing a `v*` tag (or running
-  `workflow_dispatch`) builds Windows (`x86_64`), macOS (`arm64` and `x86_64`), and Linux (`x86_64`)
-  release archives plus `SHA256SUMS.txt`, publishes them to GitHub Releases, and pushes multi-arch
-  (`linux/amd64`, `linux/arm64`) Docker images to `ghcr.io/${{ github.repository }}`.
+- **GitHub Actions (`.github/workflows/release.yml`)** builds Windows (x86_64), macOS
+  (arm64 and x86_64) and Linux (x86_64) archives. Manual dispatch is a read-only
+  rehearsal. Download the candidate archives from the run artifacts. Only a pushed
+  version tag matching Cargo.toml publishes archives and SHA256SUMS.txt. The
+  multi-architecture Docker push waits for the release. Prereleases leave
+  the stable Docker tag unchanged.
+- **Platform test matrix:** [`platform-test-matrix.md`](platform-test-matrix.md)
+  maps Windows x64, Linux x64, macOS arm64/x64 and Docker amd64/arm64 to
+  runners or explicit gaps, with offline installer fixtures, clean-state
+  onboarding and populated-snapshot procedures. Verify offline with
+  `python3 tests/platform_matrix.py`.
 
 ### Release checklist
 
-1. Run the suites in the table above on the release commit.
-2. Bump `version` in `Cargo.toml` and `Cargo.lock`, and update the `workflow_dispatch` default tag
-   in `.github/workflows/release.yml`.
-3. Commit, tag `v<version>` and push the tag; the workflow builds both platform archives and the
-   Docker image.
+1. Run the suites above on the candidate commit.
+2. Set the version in `Cargo.toml` and `Cargo.lock`. Rehearse with manual dispatch
+   and test the downloaded artifacts before creating any tag.
+3. Once approved, tag the verified commit `v<version>` and push the tag.
 4. Verify `SHA256SUMS.txt` and install the archive on a clean machine (the one-line installer
    exercises the same path users take).
 5. Authenticode-sign the Windows binary when a certificate is available. Until then, the unsigned

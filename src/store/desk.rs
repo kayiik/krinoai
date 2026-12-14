@@ -79,6 +79,14 @@ impl Store {
     fn stalled_detail(&self, s: &SessionRow) -> Result<String> {
         Ok(match s.waiting.as_deref() {
             Some("failed") => {
+                // The failure path records its reason in `activity` (for
+                // example the missing-runtime launch error naming the
+                // install step). Surface that actionable reason on the
+                // inbox card instead of discarding it for a generic exit
+                // code — a launch that never ran has no code at all.
+                if let Some(activity) = s.activity.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+                    return Ok(activity.to_owned());
+                }
                 let code = self.runs(&s.id)?.last().and_then(|r| r.exit_code);
                 format!("The agent exited with code {}.", code.map(|c| c.to_string()).unwrap_or_else(|| "unknown".into()))
             }
@@ -1032,6 +1040,12 @@ mod tests {
             row.waiting = Some(reason.into());
             assert!(s.stalled_detail(&row).unwrap().contains(phrase),"{reason}");
         }
+        // #15: a launch that never ran (missing runtime CLI) records its
+        // actionable reason in `activity`; the inbox card must show that
+        // reason, not "exited with code unknown".
+        row.waiting = Some("failed".into());
+        row.activity = Some("OpenCode CLI not found for runtime \"OpenCode (local ACP)\". Install OpenCode (>= 0.15.0) or set its executable path in Settings → Runtimes.".into());
+        assert_eq!(s.stalled_detail(&row).unwrap(), row.activity.clone().unwrap());
     }
 
     #[test]
