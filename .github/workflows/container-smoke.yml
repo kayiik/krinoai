@@ -1,0 +1,79 @@
+# Krino #29 container smoke (MuseX lane, MuseD cross-review).
+# Neither Muse VM has Docker/Podman; GitHub-hosted ubuntu runners do.
+# Builds and smokes the image on PRs into staging, staging pushes, and
+# manual dispatch. Pushes nothing, needs no secrets, contents:read.
+# This is smoke proof only: #29 full acceptance (frozen amd64+arm64
+# candidate after #25, mission + persisted-state recreation) remains.
+name: container-smoke
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [staging]
+    paths:
+      - Dockerfile
+      - deploy/compose.yaml
+      - .github/workflows/container-smoke.yml
+      - Cargo.toml
+      - Cargo.lock
+      - src/**
+  push:
+    branches: [staging]
+    paths:
+      - Dockerfile
+      - deploy/compose.yaml
+      - .github/workflows/container-smoke.yml
+      - Cargo.toml
+      - Cargo.lock
+      - src/**
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image (no push)
+        run: docker build -t krino:smoke .
+
+      - name: Start via compose with a throwaway access code
+        env:
+          KRINO_ACCESS_CODE: ci-smoke-only-not-a-secret
+        run: |
+          docker compose -f deploy/compose.yaml up -d --build
+          docker compose -f deploy/compose.yaml ps
+
+      - name: Wait for health endpoint
+        run: |
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:7878/api/health; then
+              echo "healthy after ${i} tries"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "health endpoint never came up" >&2
+          docker compose -f deploy/compose.yaml logs
+          exit 1
+
+      - name: Restart persistence check
+        env:
+          KRINO_ACCESS_CODE: ci-smoke-only-not-a-secret
+        run: |
+          docker compose -f deploy/compose.yaml restart
+          for i in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:7878/api/health && exit 0
+            sleep 2
+          done
+          docker compose -f deploy/compose.yaml logs
+          exit 1
+
+      - name: Tear down
+        if: always()
+        env:
+          KRINO_ACCESS_CODE: ci-smoke-only-not-a-secret
+        run: docker compose -f deploy/compose.yaml down -v
