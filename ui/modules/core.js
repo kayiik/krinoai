@@ -1024,7 +1024,8 @@ export const DRIVER_LABEL = {
   copilot: 'GitHub Copilot CLI',
   agency: 'Agency CLI',
   'opencode-acp': 'OpenCode (Local ACP)',
-  'opencode-server': 'OpenCode Server',
+  'opencode-server': 'OpenCode Server (dispatch-only)',
+  relay: 'Krino Relay',
   'custom-acp': 'Custom ACP CLI',
 };
 
@@ -1199,7 +1200,8 @@ export const TOOL_LABEL = {
   copilot: 'Copilot',
   agency: 'Agency',
   'opencode-acp': 'OpenCode (ACP)',
-  'opencode-server': 'OpenCode (Server)',
+  'opencode-server': 'OpenCode Server (dispatch-only)',
+  relay: 'Krino Relay',
   other: 'Other',
 };
 export const PERM_LABEL = { guarded: 'Guarded', autopilot: 'Autopilot', 'read-only': 'Read-only', 'guarded+publish': 'Guarded + publish' };

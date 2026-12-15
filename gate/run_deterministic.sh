@@ -39,6 +39,7 @@ run_filter() {
 : > "$OUT.tmp"
 run_filter U-N6  runner::process::tests::suspended_child_stays_stopped_until_resume_and_can_be_discarded
 run_filter U-B4  relay::leases
+run_filter U-RelayWorker runner::tests::relay_worker
 run_filter U-A1  relay::protocol relay::client
 run_filter U-A2  secrets_are_encrypted_at_rest_and_legacy_rows_migrate_on_read
 run_filter U-C1  rule_and_trust_gates_require_a_rule_with_a_kind v2_task_role_gate_policy_and_constraints gate_routes_must_target_immediate_successors conditional_gate rule_gate_relaxes_after_n_consecutive_approvals

@@ -1242,7 +1242,8 @@ export function leaveSettings() {
 }
 
 const DRIVER_HINTS = {
-  'opencode-server': 'Connects outbound to your running OpenCode server (v1 or v2, auto-detected; local container, LAN, or HTTPS). Enter the server root URL — a trailing /api is accepted. Fetches its live model list on save/test.',
+  'opencode-server': 'Dispatch-only. Send prompts and collect results from OpenCode Server v1 or v2. Enter the server root URL to fetch its models. Choose Krino Relay for live worker tools.',
+  relay: 'Pair a machine first with krino machine. Set a provider/model on the agent for OpenCode. It runs in its own process with Krino worker tools and no shell access. Custom CLIs must support relay input and permission flags.',
   'opencode-acp': 'Runs a local OpenCode CLI process over ACP stdio with isolated configuration under Krino’s state directory.',
   'custom-acp': 'Runs any ACP-compatible local CLI command over stdio. Provide the command, arguments, and optional environment variables.',
   copilot: 'Runs GitHub Copilot CLI locally. Leave executable blank to detect automatically from PATH.',
@@ -1260,6 +1261,10 @@ function runtimeSummary(rt) {
     else if (cfg.secret_env) bits.push(`auth: ${ak} ($${cfg.secret_env})`);
     else if (cfg.has_secret) bits.push(`auth: ${ak} (saved)`);
     else bits.push(`auth: ${ak} (missing credential)`);
+  } else if (rt.driver === 'relay') {
+    bits.push(cfg.machine_id || cfg.url, cfg.cli || 'No CLI configured');
+    bits.push(cfg.worker_tools ? 'Worker tools enabled' : 'Dispatch-only');
+    if (cfg.default_workdir) bits.push(cfg.default_workdir);
   } else if (rt.driver === 'custom-acp') {
     const args = Array.isArray(cfg.args) ? cfg.args.join(' ') : '';
     bits.push([cfg.executable || '(command)', args].filter(Boolean).join(' '));
@@ -1545,6 +1550,20 @@ function renderRuntimeFields(driver, cfg = {}, isEdit = false) {
         h('input', { name: 'default_workdir', value: cfg.default_workdir || '', autocomplete: 'off', spellcheck: 'false', placeholder: '/workspace' })),
       h('label', { class: 'field' }, h('span', null, 'Authentication'), authSel),
       authBox);
+  } else if (driver === 'relay') {
+    const mode = cfg.adapter === 'opencode' || !isEdit ? 'opencode' : cfg.worker_tools ? 'worker' : 'dispatch';
+    mount.replaceChildren(
+      h('label', { class: 'field' }, h('span', null, 'Paired machine ID'),
+        h('input', { name: 'machine_id', value: cfg.machine_id || '', required: true, placeholder: 'worker-a' })),
+      h('label', { class: 'field' }, h('span', null, 'Worker mode'),
+        h('select', { name: 'relay_mode' },
+          h('option', { value: 'opencode', selected: mode === 'opencode' }, 'OpenCode · restricted worker tools'),
+          h('option', { value: 'worker', selected: mode === 'worker' }, 'Custom CLI · worker tools'),
+          h('option', { value: 'dispatch', selected: mode === 'dispatch' }, 'Custom CLI · dispatch-only'))),
+      h('label', { class: 'field' }, h('span', null, 'Remote executable'),
+        h('input', { name: 'cli', value: cfg.cli || 'opencode', required: true, spellcheck: 'false' })),
+      h('label', { class: 'field' }, h('span', null, 'Default remote folder'),
+        h('input', { name: 'default_workdir', value: cfg.default_workdir || '', placeholder: '/srv/project', spellcheck: 'false' })));
   } else if (driver === 'custom-acp') {
     const argsStr = Array.isArray(cfg.args) ? cfg.args.join('\n') : '';
     const envStr = cfg.env && typeof cfg.env === 'object' ? Object.entries(cfg.env).map(([k, v]) => `${k}=${v}`).join('\n') : '';
@@ -1615,6 +1634,14 @@ function collectRuntimeForm(form) {
         config.secret_env = '';
       }
     }
+  } else if (driver === 'relay') {
+    config.machine_id = form.elements.namedItem('machine_id').value.trim();
+    config.cli = form.elements.namedItem('cli').value.trim();
+    if (!config.machine_id || !config.cli) return { error: 'Enter a paired machine ID and remote executable.' };
+    const mode = form.elements.namedItem('relay_mode').value;
+    config.worker_tools = mode !== 'dispatch';
+    if (mode === 'opencode') config.adapter = 'opencode';
+    config.default_workdir = form.elements.namedItem('default_workdir').value.trim();
   } else if (driver === 'custom-acp') {
     const exe = String(form.elements.namedItem('executable')?.value || '').trim();
     if (!exe) return { error: 'Enter the executable command or path.' };
@@ -2210,13 +2237,13 @@ export function agentForm(base, isNew) {
   }
   const ghSection = ghField ? ghField.root
     : h('p', { class: 'hint' }, 'GitHub connections are granted per project. Give this agent a home project above, save, then grant its GitHub connections here.');
-  const remoteCapNote = h('p', { class: 'hint', hidden: true },
-    'Remote OpenCode servers run with their own tools and remote folders. Set per-project remote folders on each Project page; deliverables transfer through Krino automatically.');
+  const remoteCapNote = h('p', { class: 'hint', hidden: true });
   const syncRuntimeUi = () => {
     const rtId = toolSel.value || s.default_tool || 'copilot';
     const caps = runtimeCaps(rtId);
     f.modelPicker.refresh({ runtimeId: rtId });
-    const autonomous = Boolean(caps.autonomous_cli);
+    const relay = runtimeById(rtId)?.driver === 'relay';
+    const autonomous = Boolean(caps.autonomous_cli) && !relay;
     const remote = Boolean(caps.remote_capable);
     permsField.hidden = autonomous;
     autoNote.hidden = !autonomous;
@@ -2224,9 +2251,12 @@ export function agentForm(base, isNew) {
       ? 'This remote server runs autonomously in its remote working folder using outbound HTTP/SSE.'
       : 'This local ACP CLI runs autonomously in the project workspace with full tool access.';
     dirsWrap.hidden = remote;
-    addonsField.hidden = caps.supports_skills === false && caps.supports_mcp === false;
-    mcpOffField.hidden = caps.supports_mcp === false;
+    addonsField.hidden = relay || (caps.supports_skills === false && caps.supports_mcp === false);
+    mcpOffField.hidden = relay || caps.supports_mcp === false;
     remoteCapNote.hidden = !remote;
+    remoteCapNote.textContent = caps.worker_tools
+      ? 'Krino worker tools are enabled for each run. Set the remote folder on the Project page.'
+      : 'Dispatch only. This runtime can return results but cannot use Krino worker tools. Set the remote folder on the Project page.';
   };
   toolSel.addEventListener('change', syncRuntimeUi);
   f.append(

@@ -1152,6 +1152,7 @@ export function saveCompose() {
     model: composePicker().value,
     specificModel: composePicker().incomplete,
     permissions: f.elements.namedItem('permissions').value,
+    requires_worker_tools: $('#nw-worker-tools').checked,
     worktree: f.elements.namedItem('worktree').checked,
   });
 }
@@ -1216,6 +1217,10 @@ export function updateCompose() {
   const addons = (a?.addons || []).map((id) => addonById(id)?.name || id);
   const tool = f.elements.namedItem('tool');
   const effectiveTool = tool.value || a?.tool || s.default_tool || 'copilot';
+  const selectedRuntime = runtimeList().find((rt) => rt.id === effectiveTool);
+  const dispatchOnly = selectedRuntime?.capabilities?.dispatch_only || selectedRuntime?.driver === 'opencode-server';
+  $('#nw-worker-tools-hint').textContent = dispatchOnly
+    ? 'Dispatch-only. Choose a local worker or enable worker tools on a paired relay to collaborate.' : '';
   $('#nw-agent-hint').replaceChildren(...(a ? [
     icon('bot', 'ico-sm'),
     h('span', null, [byDefault ? `${a.name} for now` : null, toolText(a.tool), modelText(a.model, a.tool), permLabel(a.permissions || s.default_permissions || 'guarded')].filter(Boolean).join(' · ')),
@@ -1224,8 +1229,8 @@ export function updateCompose() {
   ].filter(Boolean) : []));
   const model = composePicker();
   model.refresh({ agentModel: a?.model || '', runtimeId: effectiveTool });
-  $('#nw-start').disabled = !compose.task && !model.ok;
-  $('#nw-start').title = $('#nw-start').disabled ? model.querySelector('.model-status').textContent : '';
+  $('#nw-start').disabled = (!compose.task && !model.ok) || Boolean(dispatchOnly && $('#nw-worker-tools').checked);
+  $('#nw-start').title = $('#nw-start').disabled ? ($('#nw-worker-tools-hint').textContent || model.querySelector('.model-status').textContent) : '';
   const perm = f.elements.namedItem('permissions');
   perm.options[0].textContent = a ? `The agent’s: ${permLabel(a.permissions || s.default_permissions || 'guarded')}` : 'The agent’s permissions';
   const effective = perm.value || a?.permissions || s.default_permissions || 'guarded';
@@ -1259,7 +1264,8 @@ export function openNewWork(workspace = '') {
   if (d.specificModel && !d.model) composePicker().refresh({ custom: true });
   f.elements.namedItem('permissions').value = d.permissions || '';
   f.elements.namedItem('worktree').checked = !!d.worktree;
-  $('#nw-more').open = !!(d.tool || d.permissions);
+  $('#nw-worker-tools').checked = !!d.requires_worker_tools;
+  $('#nw-more').open = !!(d.tool || d.permissions || d.requires_worker_tools);
   updateCompose();
   const dlg = $('#dlg-new');
   if (!dlg.open) dlg.showModal();
@@ -1286,7 +1292,8 @@ export function openEditMission(id) {
   composePicker().value = t.model || '';
   f.elements.namedItem('permissions').value = t.permissions || '';
   f.elements.namedItem('worktree').checked = false;
-  $('#nw-more').open = !!(t.tool || t.permissions);
+  $('#nw-worker-tools').checked = !!t.requires_worker_tools;
+  $('#nw-more').open = !!(t.tool || t.permissions || t.requires_worker_tools);
   updateCompose();
   const dlg = $('#dlg-new');
   if (!dlg.open) dlg.showModal();
@@ -1321,6 +1328,7 @@ export async function saveEdit(btn) {
   if (agent !== (t.agent_id || '')) body.agent = agent || null;
   if (priority !== (t.priority || 'p2')) body.priority = priority;
   if (tool !== (t.tool || '')) body.tool = tool || null;
+  if ($('#nw-worker-tools').checked !== !!t.requires_worker_tools) body.requires_worker_tools = $('#nw-worker-tools').checked;
   if (model !== String(t.model || '').trim()) body.model = model || null;
   if (permissions !== (t.permissions || '')) body.permissions = permissions || null;
   if (!Object.keys(body).length) { dlg.close(); toast('Nothing changed.', 'info'); return; }
@@ -1347,6 +1355,7 @@ export async function submitNew(mode, btn) {
   if (agentId) extra.agent = agentId;
   const tool = f.elements.namedItem('tool').value;
   if (tool) extra.tool = tool;
+  if ($('#nw-worker-tools').checked) extra.requires_worker_tools = true;
   const picker = composePicker();
   if (picker.incomplete) { picker.querySelector('input')?.focus(); toast('Enter a model ID, or pick another model.', 'error'); return; }
   if (mode === 'start' && !picker.ok) { picker.querySelector('select').focus(); toast('Choose a model that is set up, or pick another.', 'error'); return; }

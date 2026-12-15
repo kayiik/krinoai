@@ -654,6 +654,7 @@ fn detected(settings: &Settings) -> Value {
             "opencode-acp": crate::runner::runtime::driver_capabilities("opencode-acp"),
             "opencode-server": crate::runner::runtime::driver_capabilities("opencode-server"),
             "custom-acp": crate::runner::runtime::driver_capabilities("custom-acp"),
+            "relay": crate::runner::runtime::driver_capabilities("relay"),
         }
     })
 }
@@ -1045,6 +1046,9 @@ async fn create_task(State(app): State<Shared>, h: HeaderMap, Json(b): Json<Valu
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
+            requires_worker_tools: b.get("requires_worker_tools")
+                .map(|v| v.as_bool().ok_or_else(|| bad("requires_worker_tools must be a boolean")))
+                .transpose()?.unwrap_or(false),
             // Slice 3.7: a task created here is owned by an agent, with
             // no human-task due date.
             owner_kind: Some("agent".into()),
@@ -1203,6 +1207,11 @@ async fn create_session(State(app): State<Shared>, h: HeaderMap, Json(b): Json<V
             &str_arg(&b, "permissions").map(str::to_owned),
         )?;
         check_tool(&tool)?;
+        if let Some(required) = b.get("requires_worker_tools") {
+            if required.as_bool().ok_or_else(|| bad("requires_worker_tools must be a boolean"))? {
+                a.store.launch_runtime(&tool)?.require_worker_tools()?;
+            }
+        }
         let s = a.store.create_session(NewSession {
             name: str_arg(&b, "name").map(str::to_owned).unwrap_or_else(|| first_line(&prompt, 60)),
             workspace: work_folder(&a.store, &b, agent.as_ref())?,

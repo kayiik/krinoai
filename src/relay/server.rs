@@ -19,6 +19,7 @@
 //! (`RelayRunInner::github_token`), is injected into the child env,
 //! and is dropped when the run ends. It is never written to a file,
 //! the instructions file, logs, or artifacts.
+mod worker;
 use super::protocol::*;
 use crate::{auth, store::Db, util::*, worktree};
 use axum::{
@@ -39,6 +40,7 @@ use std::{
 };
 
 pub struct RelayRunInner {
+    worker: Option<worker::Bridge>,
     pub status: String,
     pub events: Vec<Value>,
     pub final_text: String,
@@ -52,6 +54,7 @@ pub struct RelayRunInner {
 
 pub struct RelayRunState {
     pub id: String,
+    key_id: String,
     pub run_id: i64,
     pub session_id: String,
     pub cwd: PathBuf,
@@ -114,7 +117,7 @@ fn run_dir(state: &RelayState, relay_run_id: &str) -> PathBuf {
 
 async fn health(State(state): State<Arc<RelayState>>, headers: HeaderMap) -> ApiResult {
     require_relay_key(&state, &headers)?;
-    Ok(Json(json!({"ok": true, "version": RELAY_VERSION, "relay_id": state.relay_id})).into_response())
+    Ok(Json(json!({"ok": true, "version": RELAY_VERSION, "relay_id": state.relay_id, "worker_tools": true})).into_response())
 }
 
 async fn create_worktree(
@@ -134,7 +137,7 @@ async fn create_run(
     headers: HeaderMap,
     Json(req): Json<RelayRunRequest>,
 ) -> ApiResult {
-    require_relay_key(&state, &headers)?;
+    let owner = require_relay_key(&state, &headers)?;
     req.validate().map_err(|e| err(StatusCode::BAD_REQUEST, e.message))?;
     let relay_run_id = format!("rr-{}", new_uuid());
     let dir = run_dir(&state, &relay_run_id);
@@ -164,10 +167,12 @@ async fn create_run(
 
     let run_state = Arc::new(RelayRunState {
         id: relay_run_id.clone(),
+        key_id: owner.id,
         run_id: req.run_id,
         session_id: req.session_id.clone(),
         cwd: PathBuf::from(&req.cwd),
         inner: Mutex::new(RelayRunInner {
+            worker: None,
             status: "running".into(),
             events: vec![],
             final_text: String::new(),
@@ -179,12 +184,19 @@ async fn create_run(
             pid: None,
         }),
     });
-    state.runs.lock().unwrap().insert(relay_run_id.clone(), run_state.clone());
 
     // Spawn the child exactly as leased: argv, env, flags, cwd.
     let mut cmd = Command::new(&req.argv[0]);
     if req.argv.len() > 1 {
         cmd.args(&req.argv[1..]);
+    }
+    // The relay service may itself be launched with credentials in
+    // its environment. Those are never child credentials.
+    for (key, _) in std::env::vars_os() {
+        let name = key.to_string_lossy().to_ascii_uppercase();
+        if name.starts_with("KRINO_") || matches!(name.as_str(), "GH_TOKEN" | "GITHUB_TOKEN") {
+            cmd.env_remove(key);
+        }
     }
     cmd.current_dir(&req.cwd)
         .env("KRINO_RELAY_FILES", &files_dir)
@@ -197,6 +209,24 @@ async fn create_run(
     if let Some(lease) = &req.lease {
         cmd.env("GH_TOKEN", &lease.github_token).env("GITHUB_TOKEN", &lease.github_token);
     }
+    let standalone = req.worker.as_ref().is_some_and(|g| g.opencode_read_only.is_some());
+    if standalone {
+        let model = req.model.as_deref().unwrap_or_default();
+        if req.argv[1..] != ["run", "--standalone", "--model", model] || !model.contains('/')
+            || !std::path::Path::new(&req.cwd).is_absolute() || req.lease.is_some() {
+            return Err(err(StatusCode::BAD_REQUEST, "Invalid standalone OpenCode run"));
+        }
+    }
+    let mut redact = Vec::new();
+    if let Some(grant) = req.worker.clone() {
+        let (bridge, bearer) = worker::Bridge::start(&state, &run_state, grant, &mut cmd, &req).await?;
+        run_state.inner.lock().unwrap().worker = Some(bridge);
+        redact.push(bearer);
+    }
+    if let Some(lease) = &req.lease {
+        redact.push(lease.github_token.clone());
+    }
+    state.runs.lock().unwrap().insert(relay_run_id.clone(), run_state.clone());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -206,6 +236,7 @@ async fn create_run(
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
+        #[cfg(target_os = "linux")]
         unsafe {
             cmd.pre_exec(|| {
                 if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
@@ -231,7 +262,15 @@ async fn create_run(
     // RelayRunRequest::prompt — steer appends further lines). stdin
     // stays open for steering until the child exits or is aborted.
     let mut stdin = child.stdin.take();
-    if let Some(stdin) = stdin.as_mut() {
+    if standalone {
+        // OpenCode reads its entire prompt to EOF. Never wait for that
+        // read before returning the run id needed for MCP polls.
+        if let Some(mut pipe) = stdin.take() {
+            std::thread::spawn(move || {
+                let _ = pipe.write_all(req.prompt.as_bytes());
+            });
+        }
+    } else if let Some(stdin) = stdin.as_mut() {
         let _ = stdin.write_all(req.prompt.as_bytes());
         let _ = stdin.write_all(b"\n");
         let _ = stdin.flush();
@@ -244,9 +283,13 @@ async fn create_run(
         inner.pid = Some(pid);
     }
 
-    let state_for_thread = state.clone();
     let run_for_thread = run_state.clone();
-    let relay_run_id_thread = relay_run_id.clone();
+    let scrub = move |mut text: String| {
+        for secret in &redact {
+            text = text.replace(secret, "[redacted]");
+        }
+        text
+    };
     std::thread::spawn(move || {
         // Drain stderr in its own thread; keep only the tail.
         let stderr_handle = std::thread::spawn(move || {
@@ -264,13 +307,13 @@ async fn create_run(
                 if inner.status != "running" {
                     break;
                 }
-                let delta = format!("{line}\n");
+                let delta = scrub(format!("{line}\n"));
                 inner.final_text.push_str(&delta);
                 inner.events.push(json!({"type": "text", "delta": delta}));
             }
         }
         let status = child.wait();
-        let stderr_tail = stderr_handle.join().unwrap_or_default();
+        let stderr_tail = scrub(stderr_handle.join().unwrap_or_default());
         let (code, failed) = match &status {
             Ok(s) => (s.code().map(i64::from), !s.success()),
             Err(_) => (None, true),
@@ -281,6 +324,7 @@ async fn create_run(
         // The GitHub token dies with the run: drop it from memory
         // here, before anything else can read this row.
         inner.github_token = None;
+        inner.worker = None;
         inner.stderr_tail = stderr_tail.clone();
         inner.exit_code = code;
         if inner.status == "running" {
@@ -299,32 +343,32 @@ async fn create_run(
                 inner.events.push(json!({"type": "run.finished", "final_text": final_text, "exit_code": code}));
             }
         }
-        drop(inner);
-        let _ = state_for_thread;
-        let _ = relay_run_id_thread;
+
     });
 
     Ok(Json(json!({
         "relay_run_id": relay_run_id,
         "file_hashes": file_hashes,
+        "worker_tools": req.worker.is_some(),
         "status": "running",
     }))
     .into_response())
 }
 
-fn get_run_state(state: &RelayState, id: &str) -> std::result::Result<Arc<RelayRunState>, (StatusCode, Json<Value>)> {
+fn get_run_state(state: &RelayState, headers: &HeaderMap, id: &str) -> std::result::Result<Arc<RelayRunState>, (StatusCode, Json<Value>)> {
+    let owner = require_relay_key(state, headers)?;
     state
         .runs
         .lock()
         .unwrap()
         .get(id)
+        .filter(|run| run.key_id == owner.id)
         .cloned()
         .ok_or_else(|| err(StatusCode::NOT_FOUND, format!("No relay run {id}")))
 }
 
 async fn get_run(State(state): State<Arc<RelayState>>, headers: HeaderMap, Path(id): Path<String>) -> ApiResult {
-    require_relay_key(&state, &headers)?;
-    let run = get_run_state(&state, &id)?;
+    let run = get_run_state(&state, &headers, &id)?;
     let inner = run.inner.lock().unwrap();
     Ok(Json(json!({
         "relay_run_id": run.id,
@@ -339,14 +383,16 @@ async fn get_run(State(state): State<Arc<RelayState>>, headers: HeaderMap, Path(
 }
 
 async fn get_events(State(state): State<Arc<RelayState>>, headers: HeaderMap, Path(id): Path<String>) -> ApiResult {
-    require_relay_key(&state, &headers)?;
-    let run = get_run_state(&state, &id)?;
+    let run = get_run_state(&state, &headers, &id)?;
     let inner = run.inner.lock().unwrap();
     let mut sse = String::new();
     for ev in &inner.events {
         sse.push_str("data: ");
         sse.push_str(&ev.to_string());
         sse.push_str("\n\n");
+    }
+    if let Some(bridge) = &inner.worker {
+        bridge.append_pending(&mut sse);
     }
     Ok((
         StatusCode::OK,
@@ -362,8 +408,7 @@ async fn steer_run(
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> ApiResult {
-    require_relay_key(&state, &headers)?;
-    let run = get_run_state(&state, &id)?;
+    let run = get_run_state(&state, &headers, &id)?;
     let text = body["text"].as_str().unwrap_or("").to_owned();
     if text.is_empty() || text.len() > 100_000 {
         return Err(err(StatusCode::BAD_REQUEST, "Steer text must be 1..=100000 characters"));
@@ -384,23 +429,28 @@ async fn steer_run(
 }
 
 async fn abort_run(State(state): State<Arc<RelayState>>, headers: HeaderMap, Path(id): Path<String>) -> ApiResult {
-    require_relay_key(&state, &headers)?;
-    let run = get_run_state(&state, &id)?;
+    let run = get_run_state(&state, &headers, &id)?;
+    abort_child(&run);
+    let status = run.inner.lock().unwrap().status.clone();
+    Ok(Json(json!({"ok": true, "status": status})).into_response())
+}
+
+fn abort_child(run: &RelayRunState) {
     let pid = {
         let mut inner = run.inner.lock().unwrap();
         if inner.status != "running" {
-            return Ok(Json(json!({"ok": true, "status": inner.status})).into_response());
+            return;
         }
         inner.status = "aborted".into();
         inner.stdin = None;
         inner.github_token = None;
+        inner.worker = None;
         inner.events.push(json!({"type": "run.error", "message": "aborted"}));
         inner.pid
     };
     if let Some(pid) = pid {
         kill_process_group(pid);
     }
-    Ok(Json(json!({"ok": true, "status": "aborted"})).into_response())
 }
 
 fn kill_process_group(pid: u32) {
@@ -433,8 +483,7 @@ async fn run_file_exists(
     Path(id): Path<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult {
-    require_relay_key(&state, &headers)?;
-    let run = get_run_state(&state, &id)?;
+    let run = get_run_state(&state, &headers, &id)?;
     let raw = q.get("path").map(String::as_str).unwrap_or("").trim();
     if raw.is_empty() || raw.len() > 1024 || raw.contains('\0') {
         return Err(err(StatusCode::BAD_REQUEST, "File path must be a non-empty relative path"));
@@ -448,8 +497,7 @@ async fn run_file_exists(
 }
 
 async fn get_diff(State(state): State<Arc<RelayState>>, headers: HeaderMap, Path(id): Path<String>) -> ApiResult {
-    require_relay_key(&state, &headers)?;
-    let run = get_run_state(&state, &id)?;
+    let run = get_run_state(&state, &headers, &id)?;
     let cwd = run.cwd.clone();
     let out = helper_command("git")
         .arg("-C")
@@ -523,6 +571,7 @@ pub fn router(state: Arc<RelayState>) -> Router {
         .route("/relay/v1/runs", post(create_run))
         .route("/relay/v1/runs/{id}", get(get_run))
         .route("/relay/v1/runs/{id}/events", get(get_events))
+        .route("/relay/v1/runs/{id}/worker-reply", post(worker::reply))
         .route("/relay/v1/runs/{id}/steer", post(steer_run))
         .route("/relay/v1/runs/{id}/abort", post(abort_run))
         .route("/relay/v1/runs/{id}/diff", get(get_diff))

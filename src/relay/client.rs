@@ -2,9 +2,9 @@
 //! `runner::opencode_server` (same `(on_handle, on_external_id,
 //! sink)` callback shape as `run_server_turn`).
 //!
-//! Zero-MCP first cut: system prompt + mission in, final text +
-//! diff out, no `krino-state`/`krino-report` during the turn. The
-//! relay MCP proxy is explicitly the follow-up slice.
+//! For an opted-in worker run, the event poll also carries pending
+//! MCP calls. Replies return via authenticated POST. No inbound desk
+//! listener or transferable desk credential is required.
 //!
 //! Events: the relay's `GET /relay/v1/runs/{id}/events` returns
 //! the run's buffered events as SSE text immediately; this client
@@ -27,7 +27,7 @@ use std::{
     time::Duration,
 };
 
-#[derive(Clone, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RelayEndpoint {
     pub url: String,
     pub auth_header: Option<String>,
@@ -90,6 +90,9 @@ impl RelayEndpoint {
                 )));
             }
         };
+        if !secret.starts_with("krino_relay_") {
+            return Err(bad("Only a krino_relay_ key can authenticate a relay"));
+        }
         if !validate_relay_url(&url) {
             return Err(bad(format!(
                 "Relay runtime \"{}\" has no valid relay URL (loopback http or remote https only)",
@@ -112,6 +115,9 @@ impl RelayEndpoint {
     /// Test/local endpoint from explicit parts (no machine row).
     pub fn from_parts(url: &str, secret: &str) -> Result<Self> {
         let url = url.trim_end_matches('/').to_owned();
+        if !secret.starts_with("krino_relay_") {
+            return Err(bad("Only a krino_relay_ key can authenticate a relay"));
+        }
         if !validate_relay_url(&url) {
             return Err(bad("Relay URL must be loopback http or remote https"));
         }
@@ -257,6 +263,7 @@ pub fn probe_relay(endpoint: &RelayEndpoint) -> Result<Value> {
         "ok": ok,
         "connected": true,
         "ready": ok,
+        "worker_tools": health["worker_tools"] == true,
         "version": version,
         "relay_id": relay_id,
         "note": if ok { format!("Connected to relay {relay_id} ({version}).") } else { "Relay answered but reported unhealthy.".into() },
@@ -269,7 +276,7 @@ pub fn probe_relay(endpoint: &RelayEndpoint) -> Result<Value> {
 pub fn probe_machine(store: &Store, machine_id: &str) -> Result<Value> {
     let m = store.machine(machine_id)?;
     let secret = super::machines::resolve_machine_secret(&m)?;
-    let endpoint = RelayEndpoint::from_parts(&m.base_url, &secret)?;
+    let endpoint = RelayEndpoint::from_parts(&m.base_url, &secret)?.with_tls_root_pem(m.tls_cert_pem);
     let probe = probe_relay(&endpoint)?;
     let fingerprint = sha256_hex(&format!(
         "{}|{}|{}",
@@ -295,9 +302,13 @@ pub fn dispatch_run(endpoint: &RelayEndpoint, req: &RelayRunRequest) -> Result<R
     let v = post_json(endpoint, "/runs", &body)?;
     let relay_run_id = v["relay_run_id"]
         .as_str()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| bad("Relay POST /runs returned no relay_run_id"))?
+        .filter(|s| !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+        .ok_or_else(|| bad("Relay POST /runs returned no valid relay_run_id"))?
         .to_owned();
+    if req.worker.is_some() && v["worker_tools"] != true {
+        let _ = abort_run(endpoint, &relay_run_id);
+        return Err(bad("Relay did not activate worker tools. Update krino-relay before retrying."));
+    }
     let file_hashes = serde_json::from_value::<Vec<RelayFileHash>>(v["file_hashes"].clone())
         .unwrap_or_default();
     Ok(RelayRunResponse {
@@ -387,7 +398,13 @@ impl LiveControl for RelayControl {
     }
 }
 
+pub struct WorkerTurn<'a> {
+    pub grant: &'a WorkerGrant,
+    pub invoke: &'a dyn Fn(Value) -> Result<Value>,
+}
+
 pub struct RelayTurnRequest<'a> {
+    pub worker: Option<WorkerTurn<'a>>,
     pub endpoint: &'a RelayEndpoint,
     pub krino_session: &'a str,
     pub run_id: i64,
@@ -470,8 +487,13 @@ pub fn run_relay_turn(
     let mut run_error: Option<String> = None;
     let mut exit_code: Option<i64> = None;
     let mut finished = false;
+    let mut last_call = 0;
+    let mut seen_events = 0;
 
     while !finished {
+        if req.worker.as_ref().is_some_and(|w| now_ms() >= w.grant.expires_at) {
+            return Err(bad("The relay worker lease expired. Resume the mission to request a new lease."));
+        }
         if aborted.load(Ordering::Acquire) {
             break;
         }
@@ -488,7 +510,30 @@ pub fn run_relay_turn(
                 }
             }
         };
+        // Worker calls are transient. Text and terminal events are the
+        // full buffered history, so skip only previously seen history.
+        let mut history = 0;
         for ev in parse_sse_events(&sse) {
+            if finished || aborted.load(Ordering::Acquire) { break; }
+            if ev["type"] == "worker.call" {
+                let worker = req.worker.as_ref().ok_or_else(|| bad("No worker bridge was authorized for this run"))?;
+                let grant: WorkerGrant = serde_json::from_value(ev["grant"].clone())?;
+                if &grant != worker.grant || grant.run_id != req.run_id || grant.session_id != req.krino_session
+                    || grant.expires_at <= now_ms() {
+                    return Err(bad("Mismatched or expired relay worker lease"));
+                }
+                let seq = ev["seq"].as_u64().filter(|s| *s > 0).ok_or_else(|| bad("Invalid worker request number"))?;
+                if seq <= last_call { continue; }
+                last_call = seq;
+                // Never replay a mutation after an uncertain reply.
+                let response = (worker.invoke)(ev["request"].clone())?;
+                post_json(req.endpoint, &format!("/runs/{relay_run_id}/worker-reply"),
+                    &json!({"grant": grant, "seq":seq, "response": response}))?;
+                continue;
+            }
+            history += 1;
+            if history <= seen_events { continue; }
+            seen_events = history;
             match ev["type"].as_str().unwrap_or("") {
                 "text" => {
                     let delta = ev["delta"].as_str().unwrap_or("");
@@ -655,9 +700,7 @@ mod tests {
         };
         assert!(RelayEndpoint::from_runtime(&rt, None).is_err());
         let rt2 = RuntimeRow { config: json!({"url": "http://127.0.0.1:7879", "secret": "krino_mcp_x"}), ..rt.clone() };
-        // The endpoint itself does not police the key prefix (the
-        // relay does); the store-side config validation does.
-        assert!(RelayEndpoint::from_runtime(&rt2, None).is_ok());
+        assert!(RelayEndpoint::from_runtime(&rt2, None).is_err());
     }
 
     #[test]
@@ -681,6 +724,7 @@ mod tests {
             flags: vec![],
             allowed_dirs: vec![],
             lease: None,
+            worker: None,
         };
         let dispatched = dispatch_run(&ep, &req).unwrap();
         assert_eq!(dispatched.relay_run_id, "rr-1");
@@ -689,6 +733,7 @@ mod tests {
         let mut events = Vec::new();
         let outcome = run_relay_turn(
             RelayTurnRequest {
+                worker: None,
                 endpoint: &ep,
                 krino_session: "s-relay",
                 run_id: 9,
