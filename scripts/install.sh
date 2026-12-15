@@ -64,19 +64,28 @@ download_file() {
 
 sha256_of() {
     file="$1"
+    # Capture the tool output first so a failing tool is not masked by a
+    # downstream pipeline stage succeeding on empty input.
     if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum "$file" | awk '{print $1}'
+        output="$(sha256sum "$file")" || return 1
     elif command -v shasum >/dev/null 2>&1; then
-        shasum -a 256 "$file" | awk '{print $1}'
+        output="$(shasum -a 256 "$file")" || return 1
     else
         return 1
     fi
+    printf '%s' "${output%% *}"
 }
 
 verify_checksum() {
     file="$1"
     sums_file="$2"
     asset_name="$3"
+    # A checksum file is available, so verification is not optional: fail
+    # closed rather than installing an unverified archive.
+    if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
+        echo "A checksum is available for ${asset_name}, but neither sha256sum nor shasum is installed, so it cannot be verified. Install sha256sum (coreutils) or shasum and re-run; refusing to install an unverified archive." >&2
+        exit 1
+    fi
     expected="$(awk -v name="$asset_name" '{
         f=$2; sub(/^\*/, "", f);
         n=split(f, parts, "/");
@@ -86,7 +95,21 @@ verify_checksum() {
         echo "Checksum file did not contain an entry for ${asset_name}." >&2
         exit 1
     fi
-    actual="$(sha256_of "$file" | tr '[:upper:]' '[:lower:]')"
+    case "$expected" in
+        *[!0-9a-f]*)
+            echo "Checksum entry for ${asset_name} is malformed (expected a 64-character hex SHA-256 digest, got '${expected}')." >&2
+            exit 1
+            ;;
+    esac
+    if [ "${#expected}" -ne 64 ]; then
+        echo "Checksum entry for ${asset_name} is malformed (expected a 64-character hex SHA-256 digest, got '${expected}')." >&2
+        exit 1
+    fi
+    if ! actual="$(sha256_of "$file")"; then
+        echo "SHA-256 tool failed while verifying ${asset_name}; refusing to install an unverified archive." >&2
+        exit 1
+    fi
+    actual="$(printf '%s' "$actual" | tr '[:upper:]' '[:lower:]')"
     if [ "$actual" != "$expected" ]; then
         echo "SHA-256 mismatch for ${asset_name} (expected ${expected}, got ${actual})." >&2
         exit 1
@@ -114,7 +137,7 @@ if [ -n "$ARCHIVE" ]; then
         echo "Supply the matching ${ARCHIVE}.sha256 from the release checksums." >&2
         exit 1
     fi
-    if [ -f "${ARCHIVE}.sha256" ] && sha256_of "$TAR_PATH" >/dev/null 2>&1; then
+    if [ -f "${ARCHIVE}.sha256" ]; then
         verify_checksum "$TAR_PATH" "${ARCHIVE}.sha256" "$ASSET_NAME"
     fi
 else
@@ -130,9 +153,7 @@ else
 
     SUMS_PATH="${TMP_DIR}/SHA256SUMS.txt"
     if download_file "${BASE_URL}/SHA256SUMS.txt" "$SUMS_PATH" 2>/dev/null; then
-        if sha256_of "$TAR_PATH" >/dev/null 2>&1; then
-            verify_checksum "$TAR_PATH" "$SUMS_PATH" "$ASSET_NAME"
-        fi
+        verify_checksum "$TAR_PATH" "$SUMS_PATH" "$ASSET_NAME"
     else
         if [ "$COMPONENT" = krino-relay ]; then
             echo "Relay installation requires SHA256SUMS.txt." >&2
