@@ -52,6 +52,10 @@ jobs:
       - name: Build Krino
         run: cargo build --release --locked --target ${{ matrix.target }} --bin krino
 
+      - name: Build relay for Linux
+        if: runner.os == 'Linux'
+        run: cargo build --release --locked --target ${{ matrix.target }} --bin krino-relay
+
       - name: Package Windows archive
         if: runner.os == 'Windows'
         shell: pwsh
@@ -68,6 +72,9 @@ jobs:
         run: |
           mkdir -p package
           cp "target/${{ matrix.target }}/release/krino" package/
+          if [ "$RUNNER_OS" = Linux ]; then
+            cp "target/${{ matrix.target }}/release/krino-relay" deploy/krino-relay.service package/
+          fi
           cp README.md package/
           tar -C package -czf "${{ matrix.artifact }}" .
 

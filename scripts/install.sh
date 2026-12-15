@@ -2,6 +2,7 @@
 # Install Krino for macOS or Linux from a GitHub Release archive (or a local .tar.gz file).
 #
 # Environment overrides:
+#   KRINO_COMPONENT    krino (default) or krino-relay (Linux x86_64)
 #   KRINO_VERSION      Release tag (e.g. "v0.7.0") or "latest" (default: latest)
 #   KRINO_REPO         GitHub repo "owner/repo" (default: kayiik/krinoai)
 #   KRINO_INSTALL_DIR  Destination folder for krino (default: $HOME/.local/bin)
@@ -12,6 +13,15 @@ REPO="${KRINO_REPO:-kayiik/krinoai}"
 VERSION="${KRINO_VERSION:-latest}"
 INSTALL_DIR="${KRINO_INSTALL_DIR:-${HOME}/.local/bin}"
 ARCHIVE="${KRINO_ARCHIVE:-}"
+
+COMPONENT="${KRINO_COMPONENT:-krino}"
+case "$COMPONENT" in
+    krino) ;;
+    krino-relay)
+        [ "$(uname -s)" = Linux ] || { echo "Relay packages require Linux." >&2; exit 1; }
+        ;;
+    *) echo "Unknown KRINO_COMPONENT. Choose krino or krino-relay." >&2; exit 1 ;;
+esac
 
 detect_asset() {
     os="$(uname -s)"
@@ -88,6 +98,11 @@ TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/krino-install.XXXXXX")"
 cleanup() { rm -rf "$TMP_DIR"; }
 trap cleanup EXIT INT TERM
 
+if [ "$COMPONENT" = krino-relay ] && ! command -v sha256sum >/dev/null && ! command -v shasum >/dev/null; then
+    echo "Relay installation requires sha256sum or shasum." >&2
+    exit 1
+fi
+
 if [ -n "$ARCHIVE" ]; then
     if [ ! -f "$ARCHIVE" ]; then
         echo "Archive not found: $ARCHIVE" >&2
@@ -95,6 +110,10 @@ if [ -n "$ARCHIVE" ]; then
     fi
     TAR_PATH="$ARCHIVE"
     ASSET_NAME="$(basename "$ARCHIVE")"
+    if [ "$COMPONENT" = krino-relay ] && [ ! -f "${ARCHIVE}.sha256" ]; then
+        echo "Supply the matching ${ARCHIVE}.sha256 from the release checksums." >&2
+        exit 1
+    fi
     if [ -f "${ARCHIVE}.sha256" ] && sha256_of "$TAR_PATH" >/dev/null 2>&1; then
         verify_checksum "$TAR_PATH" "${ARCHIVE}.sha256" "$ASSET_NAME"
     fi
@@ -115,6 +134,10 @@ else
             verify_checksum "$TAR_PATH" "$SUMS_PATH" "$ASSET_NAME"
         fi
     else
+        if [ "$COMPONENT" = krino-relay ]; then
+            echo "Relay installation requires SHA256SUMS.txt." >&2
+            exit 1
+        fi
         echo "Warning: SHA256SUMS.txt not available for this release; skipping checksum verification." >&2
     fi
 fi
@@ -123,19 +146,25 @@ EXTRACT_DIR="${TMP_DIR}/extract"
 mkdir -p "$EXTRACT_DIR"
 tar -xzf "$TAR_PATH" -C "$EXTRACT_DIR"
 
-BIN_SRC="$(find "$EXTRACT_DIR" -type f -name krino | head -n 1)"
+BIN_SRC="$(find "$EXTRACT_DIR" -type f -name "$COMPONENT" | head -n 1)"
 if [ -z "$BIN_SRC" ]; then
-    echo "Archive did not contain a 'krino' binary." >&2
+    echo "Archive did not contain a '$COMPONENT' binary." >&2
     exit 1
 fi
 
 mkdir -p "$INSTALL_DIR"
-install -m 755 "$BIN_SRC" "${INSTALL_DIR}/krino" 2>/dev/null || {
-    cp "$BIN_SRC" "${INSTALL_DIR}/krino"
-    chmod 755 "${INSTALL_DIR}/krino"
-}
-
-echo "Installed krino to ${INSTALL_DIR}/krino"
+# Replace the old inode only after copying a complete executable.
+NEW_BIN="$(mktemp "$INSTALL_DIR/.$COMPONENT.XXXXXX")"
+trap 'rm -rf "$TMP_DIR"; rm -f "$NEW_BIN"' EXIT
+cp "$BIN_SRC" "$NEW_BIN"
+chmod 755 "$NEW_BIN"
+"$NEW_BIN" --version >/dev/null
+mv -f "$NEW_BIN" "$INSTALL_DIR/$COMPONENT"
+echo "Installed $COMPONENT to $INSTALL_DIR/$COMPONENT"
+if [ "$COMPONENT" = krino-relay ]; then
+    echo "Set up the relay service and pair this worker using docs/relay.md."
+    exit 0
+fi
 case ":${PATH}:" in
     *":${INSTALL_DIR}:"*) ;;
     *)

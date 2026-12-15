@@ -121,11 +121,40 @@ impl Store {
         Ok(id)
     }
 
+    // Legacy direct conversation addresses may span local projects. Never
+    // grant this exception to relay, dispatch-only or unknown runtimes.
+    fn local_direct_mail_in(c: &Connection, s: &SessionRow) -> Result<bool> {
+        Ok(s.origin == "launched"
+            && Self::runtime_in(c, &s.tool).is_ok_and(|r|
+                matches!(r.driver.as_str(), "copilot" | "agency" | "opencode-acp" | "custom-acp"))
+            && !Self::current_task_in(c, s)?.is_some_and(|t| t.requires_worker_tools))
+    }
+
     fn send_mail_in(c: &Connection, workspace_id: Option<i64>, from: Option<&str>, to: Option<&str>, subject: &str, body: &str) -> Result<i64> {
         if subject.trim().is_empty() {
             return Err(bad("subject is required"));
         }
             let (session, task) = Self::mail_target_in(c, workspace_id, to)?;
+            if let (Some(project), Some(sender)) = (workspace_id, from) {
+                let destination = match (session.as_deref(), task) {
+                    (Some(id), _) => {
+                        let s = Self::session_in(c, id)?;
+                        Self::current_task_in(c, &s)?.map_or(s.workspace_id, |t| t.workspace_id)
+                    }
+                    (_, Some(id)) => Self::task_in(c, id)?.workspace_id,
+                    _ => project,
+                };
+                if project != destination {
+                    let local_pair = match session.as_deref() {
+                        Some(id) if Some(id) == to => Self::local_direct_mail_in(c, &Self::session_in(c, id)?)?
+                            && Self::local_direct_mail_in(c, &Self::session_in(c, sender)?)?,
+                        _ => false,
+                    };
+                    if !local_pair {
+                        return Err(Error::new(403, "NOT_ALLOWED", "Worker mail must stay in this project"));
+                    }
+                }
+            }
             if Self::approved_watch_mutation() {
                 let recipient=match (&session,task) {
                     (Some(id),_)=>Some(id.clone()),
@@ -170,6 +199,7 @@ impl Store {
               m.to_session=?1 OR EXISTS(SELECT 1 FROM tasks t WHERE t.id=m.to_task AND t.owner_session=?1)
               OR (?4=0 AND m.to_session IS NULL AND m.to_task IS NULL
                 AND (m.workspace_id=?2 OR m.workspace_id IS NULL) AND COALESCE(m.from_session,'')!=?1 AND m.created_at>=?3))
+             AND (m.workspace_id IS NULL OR m.workspace_id=?2 OR (?9 AND m.to_session=?1))
              AND (?4=0 OR m.from_session IS NULL OR m.from_session!=?1)
              AND (?5=0 OR m.from_session IS NULL)
              AND (?8 IS NULL OR (m.from_session IS NOT NULL AND m.from_session!=?1
@@ -185,7 +215,8 @@ impl Store {
         let mut hinted_tasks = std::collections::HashSet::new();
         let rows = st.query_map(
             params![session.id, project, session.created_at - 3_600_000, direct_only as i64,
-                Self::is_assistant_session_in(c, session)?, Self::mail_context_in(c, session)?, selected, scope], |r| {
+                Self::is_assistant_session_in(c, session)?, Self::mail_context_in(c, session)?, selected, scope,
+                Self::local_direct_mail_in(c, session)?], |r| {
                     let mut mail = mail_json(r)?;
                     if let Some(id) = mail["to_task"].as_i64()
                         .filter(|id| Some(*id) != current_task_id && hinted_tasks.insert(*id))

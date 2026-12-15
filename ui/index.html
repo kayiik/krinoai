@@ -665,6 +665,11 @@
           </label>
         </div>
         <p class="hint" id="nw-perm-hint"></p>
+        <label class="check">
+          <input type="checkbox" name="requires_worker_tools" id="nw-worker-tools">
+          <span>Require Krino tools for progress, delegation and messages</span>
+        </label>
+        <p class="hint" id="nw-worker-tools-hint"></p>
       </div>
     </details>
     <div class="dialog-foot">
@@ -689,7 +694,8 @@
       <label class="field">
         <span>Type</span>
         <select name="driver" id="rt-driver">
-          <option value="opencode-server">OpenCode Server (HTTP / HTTPS)</option>
+          <option value="opencode-server">OpenCode Server (dispatch-only)</option>
+          <option value="relay">Krino Relay</option>
           <option value="opencode-acp">OpenCode (Local ACP)</option>
           <option value="custom-acp">Custom ACP CLI</option>
           <option value="copilot">GitHub Copilot CLI</option>

@@ -322,6 +322,7 @@ async fn serve(
         stream_tickets: Default::default(),
         closing,
     });
+    runner.bind_app(&app);
     let _dispatcher = runner.spawn_dispatcher();
     let host_display = if bind.is_unspecified() { "127.0.0.1".to_owned() } else { bind.to_string() };
     let scheme = if tls { "https" } else { "http" };

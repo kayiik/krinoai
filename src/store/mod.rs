@@ -1041,6 +1041,7 @@ impl Store {
             ("tasks", "stance", "TEXT"),
             ("tasks", "extra_addons", "TEXT NOT NULL DEFAULT '[]'"),
             ("tasks", "inherited_fields", "INTEGER NOT NULL DEFAULT 0"),
+            ("tasks", "requires_worker_tools", "INTEGER NOT NULL DEFAULT 0"),
             ("runs", "resolved_model", "TEXT"),
             ("schedules", "blocked_reason", "TEXT"),
             // Slice 3.12: schedules gain a workflow target.

@@ -214,6 +214,8 @@ pub fn driver_capabilities(driver: &str) -> Value {
         "opencode-server" => json!({
             "runtime": "opencode-server",
             "transport": "http-sse",
+            "worker_tools": false,
+            "dispatch_only": true,
             "live_steering": true,
             "autonomous_cli": true,
             "remote_capable": true,
@@ -225,6 +227,7 @@ pub fn driver_capabilities(driver: &str) -> Value {
         "relay" => json!({
             "runtime": "relay",
             "transport": "relay-https-sse",
+            "worker_tools_opt_in": true,
             "live_steering": true,
             "autonomous_cli": true,
             "remote_capable": true,
@@ -322,6 +325,9 @@ pub fn probe_runtime_with_store(
         "relay" => {
             let ep = super::super::relay::client::RelayEndpoint::from_runtime(rt, store)?;
             let probe = super::super::relay::client::probe_relay(&ep)?;
+            if rt.worker_tools() && probe["worker_tools"] != true {
+                return Err(bad("Relay is dispatch-only. Update krino-relay to use worker tools."));
+            }
             Ok((probe, None))
         }
         "opencode-server" => {

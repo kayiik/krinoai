@@ -38,6 +38,7 @@ struct Proc {
 pub struct Runner {
     store: Db,
     tokens: Arc<Tokens>,
+    app: std::sync::OnceLock<std::sync::Weak<crate::app::App>>,
     port: u16,
     procs: Mutex<HashMap<String, Proc>>,
     #[cfg(all(windows, test))]
@@ -188,6 +189,7 @@ impl Runner {
         Arc::new(Self {
             store,
             tokens,
+            app: Default::default(),
             port,
             procs: Mutex::new(HashMap::new()),
             #[cfg(all(windows, test))]
@@ -206,6 +208,12 @@ impl Runner {
             #[cfg(test)]
             after_release: Mutex::new(None),
         })
+    }
+
+    /// A weak link avoids a cycle. Relay worker calls run through the
+    /// existing MCP handler without issuing a desk credential.
+    pub fn bind_app(&self, app: &crate::app::Shared) {
+        let _ = self.app.set(Arc::downgrade(app));
     }
 
     /// Background loop: wakes on writes or every 2 s.
@@ -672,7 +680,7 @@ impl Runner {
         preview["tool"] = json!(tool);
         preview["runtime_driver"] = json!(driver);
         preview["runtime_name"] = json!(rt.name);
-        preview["capabilities"] = runtime::driver_capabilities(driver);
+        preview["capabilities"] = rt.capabilities();
         Ok(preview)
     }
 
@@ -781,14 +789,23 @@ impl Runner {
         let Some(branch) = self.isolated_worktree_branch(s)? else {
             return Ok(s.clone());
         };
-        let repo = remote_dir.clone().unwrap_or_else(|| s.workspace.clone());
+        // A remote worktree path need not exist on the desk. Keep the
+        // local project identity and use the remote path only for launch.
+        let repo = if rt.worker_tools() {
+            self.store.workspace_remote_dir(s.workspace_id, &rt.id)?.or_else(|| endpoint.default_workdir.clone())
+                .unwrap_or_else(|| s.workspace.clone())
+        } else {
+            remote_dir.clone().unwrap_or_else(|| s.workspace.clone())
+        };
         let path = relay_client::create_worktree(&endpoint, &repo, &branch).map_err(|e| {
             bad(format!(
                 "Could not prepare the task's worktree on the relay ({branch}): {}",
                 e.message
             ))
         })?;
-        if path != s.workspace {
+        if rt.worker_tools() {
+            self.store.set_remote_workdir(&s.id, &path)?;
+        } else if path != s.workspace {
             self.store.set_session_workspace(&s.id, &path)?;
         }
         self.store.session(&s.id)
@@ -1136,6 +1153,22 @@ impl Runner {
         self.store.check_queue_activation(session)?;
         let session_row = self.store.session(session)?;
         let rt = self.store.launch_runtime(&session_row.tool)?;
+        if self.store.current_task(&session_row)?.is_some_and(|t| t.requires_worker_tools) {
+            rt.require_worker_tools()?;
+        }
+        if rt.driver == "relay" && rt.worker_tools() {
+            if self.app.get().and_then(std::sync::Weak::upgrade).is_none() {
+                return Err(bad("Relay worker tools require the running Krino desk"));
+            }
+            let endpoint = relay_client::RelayEndpoint::from_runtime(&rt, Some(&self.store))?;
+            let probe = match endpoint.machine_id.as_deref() {
+                Some(id) => relay_client::probe_machine(&self.store, id)?,
+                None => relay_client::probe_relay(&endpoint)?,
+            };
+            if probe["ok"] != true || probe["worker_tools"] != true {
+                return Err(bad("This relay is dispatch-only. Update krino-relay to use worker tools."));
+            }
+        }
         // B1: a relay run never prepares its worktree locally. The
         // relay prepares it on its own host — and it must happen
         // here, before native_launch_inputs, because the prepared
@@ -1897,8 +1930,7 @@ impl Runner {
     ///   is minted fresh per lease by `github_token_for_lease`
     ///   (never the shared cache, never OAuth in v1) and travels
     ///   only inside the lease delivery;
-    /// - zero-MCP first cut: no krino-state/krino-report during the
-    ///   turn (the relay MCP proxy is the follow-up slice).
+    /// - collaborative runs use worker-only MCP and require explicit reports.
     fn launch_relay(
         self: &Arc<Self>,
         s: &SessionRow,
@@ -1910,6 +1942,8 @@ impl Runner {
         attempt: &mut LaunchAttempt,
     ) -> Result<()> {
         let endpoint = relay_client::RelayEndpoint::from_runtime(rt, Some(&self.store))?;
+        let collaborative = rt.worker_tools();
+        let project_id = input.task.as_ref().map_or(s.workspace_id, |t| t.workspace_id);
         let remote_dir = s
             .remote_workdir
             .clone()
@@ -1918,12 +1952,20 @@ impl Runner {
         if let Some(dir) = &remote_dir {
             let _ = self.store.set_remote_workdir(&s.id, dir);
         }
-        // B1: the relay worktree was already prepared in
-        // launch_reserved (before the authority ceiling). For an
-        // isolated task the session workspace IS the relay worktree
-        // path, so it is the working directory here.
+        // A collaborative relay keeps the worktree in remote_workdir.
+        // The legacy dispatch path keeps it in the session workspace.
         let isolated = self.isolated_worktree_branch(s)?.is_some();
-        let workdir = if isolated { Some(&s.workspace) } else { remote_dir.as_ref() };
+        let workdir = if isolated && !collaborative { Some(&s.workspace) } else { remote_dir.as_ref() };
+        let opencode = rt.config["adapter"] == "opencode";
+        if opencode {
+            if !collaborative || workdir.is_none() || s.model.as_deref().is_none_or(|m| !m.contains('/')) {
+                return Err(bad("The OpenCode relay adapter needs worker tools, a remote folder and a provider/model selection"));
+            }
+            if !input.grants.allowed_dirs.is_empty() || !input.settings.extra_deny.is_empty()
+                || input.connection_id.is_some() || consumed.is_some_and(|p| p.publish) {
+                return Err(bad("The restricted OpenCode relay adapter cannot accept extra directories, custom CLI deny rules, GitHub connections or publication grants"));
+            }
+        }
         let first_run = input.first_run;
         let kind = consumed.map_or(kind, |p| if first_run { "start" } else { p.kind.as_str() });
         let mut prompt_text = if kind == "start" {
@@ -1948,7 +1990,8 @@ impl Runner {
         };
         // Include upstream deliverables inline for relay hosts that don't share local disks.
         if let Some(task) = &input.task {
-            if let Ok(items) = self.store.upstream_artifacts(task.id) {
+            if let Ok(mut items) = self.store.upstream_artifacts(task.id) {
+                items.retain(|(artifact, _)| artifact.workspace_id == project_id);
                 if !items.is_empty() {
                     let note = Self::format_deliverables_note(&[], &items);
                     prompt_text.push_str("\n\n");
@@ -1956,7 +1999,7 @@ impl Runner {
                 }
             }
         }
-        // Zero-MCP first cut: there is no separate system channel
+        // There is no separate system channel
         // on the relay, so the agent's system prompt is inlined in
         // the turn prompt (the profile files carry the same
         // instructions for CLIs that read them). N3: the brief goes
@@ -1973,6 +2016,12 @@ impl Runner {
             }
             prompt_text = format!("{prompt_text}\n\n{body}");
         }
+        if collaborative {
+            let prefix = if opencode { "krino_" } else { "" };
+            prompt_text.push_str(&format!(
+                "\n\nKrino worker tools are connected for this turn. Call {prefix}state first. Use {prefix}update for progress, {prefix}delegate and {prefix}message for teamwork. Call {prefix}report with your evidence to finish a mission, or {prefix}publish_questions if you need a decision. End your turn after reporting or asking."
+            ));
+        }
         let settings = &input.settings;
         let grants = &input.grants;
         let publish = consumed.map_or(false, |p| p.publish);
@@ -1981,8 +2030,7 @@ impl Runner {
         let grant_args = launch_grant_args(s, settings, grants, publish, engineering)?;
         // Profile files travel in the lease (content + sha256); the
         // relay writes them, hashes what it wrote, and returns the
-        // hashes for the prepared-run record. No MCP config is sent:
-        // zero-MCP first cut.
+        // hashes for the prepared-run record. MCP credentials stay on the relay.
         let mut profile_files = Vec::new();
         if let Some(launch) = &launch {
             for (i, path) in launch.files.iter().enumerate() {
@@ -2009,7 +2057,12 @@ impl Runner {
             .ok_or_else(|| bad(format!("Relay runtime \"{}\" needs a \"cli\" (the agent command on the relay host)", rt.name)))?
             .to_owned();
         let mut argv = vec![cli];
-        argv.extend(grant_args.iter().cloned());
+        if opencode {
+            let model = s.model.clone().ok_or_else(|| bad("Choose a provider/model for OpenCode"))?;
+            argv.extend(["run".into(), "--standalone".into(), "--model".into(), model]);
+        } else {
+            argv.extend(grant_args.iter().cloned());
+        }
         // Session env, operator-made or agent-allowed only — exactly
         // like the native path. GH_* can never come from spec.env.
         let mut run_env: Vec<(String, String)> = Vec::new();
@@ -2095,6 +2148,11 @@ impl Runner {
             flags: grant_args.clone(),
             allowed_dirs: grants.allowed_dirs.clone(),
             lease: lease_delivery,
+            worker: collaborative.then(|| {
+                let mut grant = crate::relay::protocol::WorkerGrant::new(&s.id, run_id, project_id);
+                grant.opencode_read_only = opencode.then_some(s.permissions == "read-only");
+                grant
+            }),
         };
         let dispatched = match relay_client::dispatch_run(&endpoint, &request) {
             Ok(d) => d,
@@ -2123,7 +2181,7 @@ impl Runner {
             let _ = relay_client::abort_run(&endpoint, &dispatched.relay_run_id);
         };
         let prepared = json!({"ceilings": input.ceilings, "runtime": rt.id, "driver": "relay", "relay": endpoint.url,
-            "relay_run_id": dispatched.relay_run_id, "permissions": recorded, "allow_publish": false, "interactive": false,
+            "worker_tools": collaborative, "relay_run_id": dispatched.relay_run_id, "permissions": recorded, "allow_publish": false, "interactive": false,
             "files": [],
             "relay_files": dispatched.file_hashes.iter().map(|f| json!({"path": f.path, "sha256": f.sha256})).collect::<Vec<_>>(),
             "lease_digest": lease_token.as_ref().map(|t| sha256_hex(t))});
@@ -2149,7 +2207,8 @@ impl Runner {
 
         let me = self.clone();
         let sid = s.id.clone();
-        let workspace_id = s.workspace_id;
+        let workspace_id = project_id;
+        let grant = request.worker;
         let task_id = s.task_id;
         let rt_id = rt.id.clone();
         let relay_run_id = dispatched.relay_run_id.clone();
@@ -2161,8 +2220,21 @@ impl Runner {
             if me.stopping.lock().unwrap().contains(&sid) {
                 let _ = relay_client::abort_run(&endpoint, &relay_run_id);
             }
+            let invoke = |rpc| {
+                let app = me.app.get().and_then(std::sync::Weak::upgrade).ok_or_else(|| bad("Krino desk closed"))?;
+                let rt = me.store.launch_runtime(&rt_id)?;
+                if rt.driver != "relay" || !rt.worker_tools()
+                    || relay_client::RelayEndpoint::from_runtime(&rt, Some(&me.store))? != endpoint
+                    || me.stopping.lock().unwrap().contains(&sid)
+                    || lease_token.as_ref().is_some_and(|t| !me.store.validate_relay_lease(t, run_id)
+                        .is_some_and(|l| l.workspace_id == project_id)) {
+                    return Err(bad("The relay pairing or run lease is no longer active"));
+                }
+                crate::mcp::handle_relay_worker(&app, &sid, run_id, project_id, rpc)
+            };
             let outcome = relay_client::run_relay_turn(
                 relay_client::RelayTurnRequest {
+                    worker: grant.as_ref().map(|grant| relay_client::WorkerTurn { grant, invoke: &invoke }),
                     endpoint: &endpoint,
                     krino_session: &sid,
                     run_id,
@@ -2206,7 +2278,7 @@ impl Runner {
                     // reported done while relay-hello2.txt did not
                     // exist). A brief naming no file verifies nothing.
                     let mut verify_error: Option<String> = None;
-                    if out.exit_code == Some(0) && !out.aborted {
+                    if !collaborative && out.exit_code == Some(0) && !out.aborted {
                         if let Some(tid) = task_id {
                             if let Ok(task) = me.store.task(tid) {
                                 if task.status == "active" {
@@ -2229,7 +2301,7 @@ impl Runner {
                     }
                     // Outbound-only zero-MCP completion: if the mission is still active and the turn
                     // completed with a substantive answer, record its report automatically.
-                    if out.exit_code == Some(0) && !out.aborted && verify_error.is_none() && !out.final_text.trim().is_empty() {
+                    if !collaborative && out.exit_code == Some(0) && !out.aborted && verify_error.is_none() && !out.final_text.trim().is_empty() {
                         if let Some(tid) = task_id {
                             if let Ok(task) = me.store.task(tid) {
                                 if task.status == "active" {
@@ -2791,6 +2863,8 @@ impl Runner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    mod relay_worker;
 
     fn names(operator: &str) -> Names {
         Names {
@@ -3349,6 +3423,7 @@ mod tests {
                 flags: vec![],
                 allowed_dirs: vec![],
                 lease: None,
+                worker: None,
             },
         )
         .unwrap();

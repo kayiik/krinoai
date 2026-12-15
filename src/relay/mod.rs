@@ -4,15 +4,9 @@
 //! host (zero inbound ports on main, the OpenCode-server posture).
 //! The relay verifies a Bearer `krino_relay_...` key on every
 //! request and spawns the leased child with exactly the argv/env/
-//! flags main computed. The relay MCP proxy is explicitly OUT of
-//! this slice (see `client.rs`): the first cut is zero-MCP, the
-//! opencode-server shape — system prompt + mission in, final text +
-//! diff out.
-//!
-//! Remaining by design, not by accident: a TLS listener (or an
-//! operator-provided tunnel) for remote relays, the relay MCP proxy,
-//! Marketplace distribution of the relay binary, and multi-user
-//! scoping. See `protocol.rs` for the honest TLS limit.
+//! flags main computed. Collaborative runs also get a short-lived,
+//! loopback-only MCP listener on the worker. The desk retrieves
+//! requests and returns results over this same outbound channel.
 pub mod client;
 pub mod leases;
 pub mod machines;

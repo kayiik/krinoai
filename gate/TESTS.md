@@ -58,6 +58,7 @@ and spot-checks these filters.
 |---|---|---|---|
 | U-N6 | N6 ACP suspension | `suspended_child_stays_stopped_until_resume_and_can_be_discarded` (`runner::process::tests`) | Held child stays in state T until resume; discard kills it. PASS on HEAD (native path). ACP-path mirror does NOT exist yet — see G-N6. |
 | U-N1 | Relay hold cause (1d918ce) | relay e2e test in `src/relay` (Writer launch; pre-fix repro `APPROVAL_CONTEXT_CHANGED "Prepared native configuration is unavailable"`) | Relay launch with an agent profile completes. PASS on HEAD. |
+| U-RelayWorker | Worker authorization | `runner::tests::relay_worker` (Unix) | A real relay child can use scoped tools. Cross-project calls, expired access and premature reports fail. |
 | U-B4 | Relay leases | `lease_mint_validate_revoke_scopes_to_one_run`, `expired_lease_is_rejected`, `token_for_lease_rejects_a_dead_lease_without_minting`, `brokering_denies_oauth_revoked_and_out_of_scope_before_any_mint` | Lease scoped to one run; expired/revoked rejected. |
 | U-A1 | Relay plaintext refusal | `relay_endpoint_rejects_plaintext_remote_and_operator_keys`, `relay_url_validation_refuses_plaintext_remote`, `profile_file_rejects_paths_and_oversize_content`, `run_request_validation_rejects_tokens_in_env_and_bad_hashes` | Plaintext remote + operator keys refused; tokens never in env. |
 | U-A2 | At-rest migration | `secrets_are_encrypted_at_rest_and_legacy_rows_migrate_on_read` | The test pins a temporary key file and checks decryption and migration. |

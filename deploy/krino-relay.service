@@ -1,0 +1,15 @@
+[Unit]
+Description=Krino worker relay
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/krino-relay serve --state %h/.local/share/krino-relay --tls --bind 127.0.0.1 --port 7879
+Restart=on-failure
+RestartSec=5s
+KillMode=control-group
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target
