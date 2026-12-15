@@ -93,11 +93,19 @@ try {
 
         $sumsUrl = "$baseUrl/SHA256SUMS.txt"
         $sumsPath = Join-Path $tempRoot 'SHA256SUMS.txt'
+        # Only a failed checksum *download* may skip verification. A
+        # downloaded checksum file that fails verification (mismatch or
+        # missing entry) must stop the install, so Verify-Checksum runs
+        # outside this try/catch and its throw propagates.
+        $sumsDownloaded = $false
         try {
             Invoke-WebRequest -Uri $sumsUrl -OutFile $sumsPath -UseBasicParsing
-            Verify-Checksum $zipPath (Get-Content -LiteralPath $sumsPath -Raw) $asset
+            $sumsDownloaded = $true
         } catch {
             Write-Warning "SHA256SUMS.txt not available for this release; skipping checksum verification."
+        }
+        if ($sumsDownloaded) {
+            Verify-Checksum $zipPath (Get-Content -LiteralPath $sumsPath -Raw) $asset
         }
     }
 
