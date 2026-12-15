@@ -13,6 +13,45 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+/// A transfer is explicit. Only the server can assign a completion trigger.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowHandoff {
+    pub parent_run_id: String,
+    pub step_key: String,
+    pub artifact_id: String,
+    pub version: String,
+}
+
+impl WorkflowHandoff {
+    fn validate_in(&self, c: &Connection, root: &Path, parent: &WorkflowRunRow) -> Result<()> {
+        if parent.status != "completed" {
+            return Err(bad("A handoff requires a completed parent workflow run"));
+        }
+        let rows = current_steps(c, &parent.id)?;
+        let step = rows.get(&self.step_key).ok_or_else(|| bad("No such step in the parent run"))?;
+        if step.status != "done" || step.artifact_id.as_deref() != Some(&self.artifact_id)
+            || step.artifact_version.as_deref() != Some(&self.version)
+        {
+            return Err(bad("A handoff must pin the current output of the named parent step"));
+        }
+        let (artifact, _) = Store::verified_artifact_in(c, root, &self.artifact_id)
+            .map_err(|_| bad("The handed-off artifact is missing or failed its integrity check"))?;
+        if artifact.workspace_id != parent.workspace_id || artifact.run_id.as_deref() != Some(&parent.id)
+            || artifact.step_key.as_deref() != Some(&self.step_key) || artifact.version_no.to_string() != self.version
+            || Store::latest_output_artifact_in(c, &parent.id, &self.step_key)? != Some((artifact.id, artifact.version_no))
+        {
+            return Err(bad("The handed-off artifact does not belong to this step or has been superseded"));
+        }
+        Ok(())
+    }
+
+    fn append_to(&self, brief: &mut String) {
+        brief.push_str(&format!("\n\nWorkflow handoff from run {}, step {}. Use the supplied artifact {} version {}.",
+            self.parent_run_id, self.step_key, self.artifact_id, self.version));
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct WorkflowRunRow {
     pub id: String,
@@ -32,6 +71,7 @@ pub struct WorkflowRunRow {
     pub trigger: String,
     /// Slice 3.10: the run that started this one, if any.
     pub parent_run_id: Option<String>,
+    pub handoff: Option<WorkflowHandoff>,
     /// Slice 3.10: the mission this run belongs to (a task id), if any.
     pub mission_id: Option<i64>,
 }
@@ -43,7 +83,8 @@ impl WorkflowRunRow {
             "workspace_id":self.workspace_id,"request_id":self.request_id,"inputs":self.inputs,
             "status":self.status,"error":self.error,"created_at":rfc3339(self.created_at),
             "updated_at":rfc3339(self.updated_at),"completed_at":opt_time(self.completed_at),
-            "trigger":self.trigger,"parent_run_id":self.parent_run_id,"mission_id":self.mission_id})
+            "trigger":self.trigger,"parent_run_id":self.parent_run_id,"mission_id":self.mission_id,
+            "handoff":self.handoff})
     }
 }
 
@@ -450,7 +491,7 @@ pub fn render_step_template(
     rendered
 }
 
-const RUN_COLS: &str = "id,workflow_id,definition_revision,definition,workspace_id,request_id,inputs,status,error,created_at,updated_at,completed_at,trigger,parent_run_id,mission_id";
+const RUN_COLS: &str = "id,workflow_id,definition_revision,definition,workspace_id,request_id,inputs,status,error,created_at,updated_at,completed_at,trigger,parent_run_id,mission_id,handoff";
 const STEP_COLS: &str = "id,run_id,step_key,kind,generation,attempt,status,task_id,decision_id,note,output_summary,created_at,updated_at,completed_at,refs,route,revises_task_id,iteration,branch_key,parent_step_key,input,artifact_id,artifact_version,review_task_id,review_proposal";
 
 fn json_column<T: serde::de::DeserializeOwned>(r: &rusqlite::Row, i: usize) -> rusqlite::Result<T> {
@@ -476,6 +517,8 @@ fn run_row(r: &rusqlite::Row) -> rusqlite::Result<WorkflowRunRow> {
         trigger: r.get(12)?,
         parent_run_id: r.get(13)?,
         mission_id: r.get(14)?,
+        handoff: r.get::<_, Option<String>>(15)?.map(|s| serde_json::from_str(&s).map_err(|e|
+            rusqlite::Error::FromSqlConversionFailure(15, rusqlite::types::Type::Text, Box::new(e)))).transpose()?,
     })
 }
 
@@ -1452,6 +1495,7 @@ fn materialise_task_step_in(
         _ => &run.inputs,
     };
     let mut brief = render_step_template(brief, inputs_ref, upstream);
+    if let Some(handoff) = &run.handoff { handoff.append_to(&mut brief); }
     brief.push_str(&route_brief(step));
     // Slice 3.6: a branch row's ancestors are its split's ancestors —
     // the synthetic branch key is not a definition step.
@@ -1648,6 +1692,7 @@ fn materialise_human_task_step_in(
         |r| r.get(0),
     )?;
     let mut brief = render_step_template(brief, &run.inputs, upstream);
+    if let Some(handoff) = &run.handoff { handoff.append_to(&mut brief); }
     let ancestors = ancestor_keys(definitions, key);
     brief.push_str(&refs_block(rows, &ancestors));
     brief.push_str(&operator_decisions_block(&rows, &ancestors));
@@ -2954,7 +2999,18 @@ fn advance_run_in(
             if row.status == "awaiting_human" {
                 let task_row = Store::task_in(c, task)?;
                 if task_row.status == "done" {
-                    Store::accept_task_in(c, &task_row, now)?;
+                    if let Err(error) = Store::accept_task_in(c, &task_row, now) {
+                        if error.code != "EVIDENCE_REQUIRED" {
+                            return Err(error);
+                        }
+                        if row.status != "blocked" {
+                            c.execute("UPDATE workflow_step_runs SET status='blocked',updated_at=?2 WHERE id=?1",
+                                params![row.id, now])?;
+                            changed = true;
+                        }
+                        blocker = Some(("blocked", error.message.clone()));
+                        continue;
+                    }
                     // Slice 3.9: a saved human output is a typed
                     // artifact too, like any step output.
                     let output: Value = task_row
@@ -3147,7 +3203,18 @@ fn advance_run_in(
                             }
                         }
                     }
-                    Store::accept_task_in(c, &task, now)?;
+                    if let Err(error) = Store::accept_task_in(c, &task, now) {
+                        if error.code != "EVIDENCE_REQUIRED" {
+                            return Err(error);
+                        }
+                        if row.status != "blocked" {
+                            c.execute("UPDATE workflow_step_runs SET status='blocked',updated_at=?2 WHERE id=?1",
+                                params![row.id, now])?;
+                            changed = true;
+                        }
+                        blocker = Some(("blocked", error.message.clone()));
+                        continue;
+                    }
                     for session in Store::task_current_sessions_in(c, task.id)? {
                         Store::settle_session_in(c, &session, false, now)?;
                     }
@@ -4434,6 +4501,7 @@ fn start_workflow_run_in(
     mission_id: Option<i64>,
     check: impl FnOnce(&Connection, &WorkflowRow) -> Result<Option<Value>>,
     requested: &RunConnectionRequest,
+    handoff: Option<&WorkflowHandoff>,
 ) -> Result<WorkflowRunRow> {
     if request_id.trim().is_empty() || request_id.chars().count() > 120 {
         return Err(bad("request_id must contain 1..=120 characters"));
@@ -4442,11 +4510,24 @@ fn start_workflow_run_in(
         "manual" | "schedule" | "event" | "workflow_completion" => trigger,
         other => return Err(bad(format!("Unknown run trigger \"{other}\""))),
     };
-    if let Some(parent) = parent_run_id {
-        run_in(c, parent)?;
-    }
+    let parent_run_id = handoff.map(|h| h.parent_run_id.as_str()).or(parent_run_id);
+    let parent = parent_run_id.map(|id| run_in(c, id)).transpose()?;
+    let mission_id = if let (Some(_), Some(parent)) = (handoff, &parent) {
+        if trigger != "manual" || (mission_id.is_some() && mission_id != parent.mission_id) {
+            return Err(bad("A manual handoff inherits the parent run's mission"));
+        }
+        if Store::workspace_id_in(c, workspace)? != parent.workspace_id {
+            return Err(bad("A manual handoff must stay in the parent run's project"));
+        }
+        parent.mission_id
+    } else {
+        mission_id
+    };
     if let Some(mission) = mission_id {
-        Store::task_in(c, mission)?;
+        let task = Store::task_in(c, mission)?;
+        if trigger == "manual" && task.workspace_id != Store::workspace_id_in(c, workspace)? {
+            return Err(bad("The workflow and mission must belong to the same project"));
+        }
     }
     if let Some(run) = c
         .query_row(
@@ -4458,7 +4539,25 @@ fn start_workflow_run_in(
         )
         .optional()?
     {
+        if run.handoff.as_ref() != handoff || (handoff.is_some() && run.inputs != *inputs) {
+            return Err(conflict("HANDOFF_CONFLICT", "This request id already identifies a different workflow start"));
+        }
         return Ok(run);
+    }
+    if let (Some(handoff), Some(parent)) = (handoff, &parent) {
+        // A retry with a fresh transport id still names the same transfer.
+        // Check before creating tasks or consuming script/connection trust.
+        if let Some(run) = c.query_row(
+            &format!("SELECT {RUN_COLS} FROM workflow_runs WHERE workflow_id=?1 AND parent_run_id=?2
+                AND handoff IS NOT NULL AND json_extract(handoff,'$.artifact_id')=?3"),
+            params![workflow_id, parent.id, handoff.artifact_id], run_row,
+        ).optional()? {
+            if run.handoff.as_ref() != Some(handoff) || run.inputs != *inputs {
+                return Err(conflict("HANDOFF_CONFLICT", "The artifact was already handed off with different inputs"));
+            }
+            return Ok(run);
+        }
+        handoff.validate_in(c, root, parent)?;
     }
     let workflow = Store::workflow_in(c, workflow_id)?;
     if workflow.archived {
@@ -4531,9 +4630,9 @@ fn start_workflow_run_in(
         )?;
     }
     c.execute(
-        "INSERT INTO workflow_runs(id,workflow_id,definition_revision,definition,workspace_id,request_id,inputs,status,created_at,updated_at,trigger,parent_run_id,mission_id)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,'pending',?8,?8,?9,?10,?11)",
-        params![id,workflow.id,workflow.revision,serde_json::to_string(&workflow.definition)?,workspace_id,request_id,inputs.to_string(),now_ms,trigger,parent_run_id,mission_id],
+        "INSERT INTO workflow_runs(id,workflow_id,definition_revision,definition,workspace_id,request_id,inputs,status,created_at,updated_at,trigger,parent_run_id,mission_id,handoff)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,'pending',?8,?8,?9,?10,?11,?12)",
+        params![id,workflow.id,workflow.revision,serde_json::to_string(&workflow.definition)?,workspace_id,request_id,inputs.to_string(),now_ms,trigger,parent_run_id,mission_id,handoff.map(serde_json::to_string).transpose()?],
     )?;
     let mut definitions = BTreeMap::new();
     definition_steps(&workflow.definition.steps, &mut definitions);
@@ -4646,7 +4745,7 @@ fn start_workflow_run_in(
         "operator",
         "workflow.start",
         &id,
-        &json!({"workflow_id":workflow_id,"request_id":request_id,"trigger":trigger,"parent_run_id":parent_run_id,"mission_id":mission_id}).to_string(),
+        &json!({"workflow_id":workflow_id,"request_id":request_id,"trigger":trigger,"parent_run_id":parent_run_id,"mission_id":mission_id,"handoff":handoff}).to_string(),
     )?;
     run_in(c, &id)
 }
@@ -4685,6 +4784,27 @@ impl Store {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_manual_workflow_run(
+        &self,
+        workflow_id: &str,
+        workspace: &str,
+        inputs: &Value,
+        request_id: &str,
+        now_ms: i64,
+        handoff: Option<&WorkflowHandoff>,
+        mission_id: Option<i64>,
+        check: impl FnOnce(&Connection, &WorkflowRow) -> Result<Option<Value>>,
+        requested: &RunConnectionRequest,
+    ) -> Result<WorkflowRunRow> {
+        let row = self.tx(|c| start_workflow_run_in(
+            c, &self.root, workflow_id, workspace, inputs, request_id, now_ms,
+            "manual", None, mission_id, check, requested, handoff,
+        ))?;
+        self.notify();
+        Ok(row)
+    }
+
     /// GitHub Connections slice: start a run with explicit per-role
     /// bindings and run-level connection ids (see
     /// [`RunConnectionRequest`]).
@@ -4715,6 +4835,7 @@ impl Store {
                 mission_id,
                 check,
                 requested,
+                None,
             )
         })?;
         self.notify();
@@ -6280,6 +6401,23 @@ fn enter_gate_in(
     rows: &BTreeMap<String, WorkflowStepRunRow>,
     now: i64,
 ) -> Result<GateEntry> {
+    // Defense in depth for legacy/imported/pinned definitions created
+    // before check_gate_policy rejected them: a verified-delivery gate
+    // must never be skipped or auto-approved by a conditional, runtime,
+    // trust, rule or reviewer path. Only an unconditional operator
+    // gate may open, where decide_workflow_gate runs delivery::verify.
+    if super::delivery::is_delivery(policy)
+        && (policy.when != GateWhen::Always
+            || !matches!(
+                policy.evaluator,
+                GateEvaluator::Builtin(BuiltinEvaluator::Operator)
+            ))
+    {
+        return Ok(GateEntry::Blocked(format!(
+            "Gate {} uses verified delivery without an unconditional operator gate",
+            row.step_key
+        )));
+    }
     let artifact = |c: &Connection| -> Result<Option<(String, String)>> {
         match &step.kind {
             StepKind::Gate { artifact_input, .. } => {
@@ -6634,6 +6772,19 @@ impl Store {
                     "GATE_ACTOR_FORBIDDEN",
                     format!("Gate {step_key} is evaluated by the operator, not by a reviewer agent"),
                 ));
+            }
+        }
+        if super::delivery::is_delivery(&policy) {
+            match &action {
+                GateAction::Approve { .. } => {
+                    let sha = super::delivery::verify(c, root, &run, &rows)?;
+                    Store::audit_in(c, "operator", "workflow.delivery_verified", run_id, &sha)?;
+                }
+                GateAction::SendBack { .. } if gate.generation >= 3 => {
+                    return Err(conflict("ATTEMPT_LIMIT_REACHED",
+                        "Two correction rounds exhausted. Inspect the attempt history and evidence before stopping or accepting a verified result."));
+                }
+                _ => {}
             }
         }
         let send_back_targets: &[String] =
@@ -10749,6 +10900,10 @@ mod tests {
         assert_eq!(step(&s, &run.id, "spec")["generation"], 2);
     }
 
+    mod delivery_tests {
+        include!("workflow_runs/delivery_tests.rs");
+    }
+
     // Slice 3.6 helpers: a version 2 definition, a run started with
     // explicit inputs and request id, and a full settle of one step.
     fn v2def(steps: Value) -> Value {
@@ -11437,6 +11592,62 @@ mod tests {
         let readable = s.list_artifacts_for_run(&run_b.id).unwrap();
         assert_eq!(readable.iter().filter(|a| a.id == saved.id).count(), 1);
         assert!(readable.iter().all(|a| a.id != v2.id));
+    }
+
+    #[test]
+    fn manual_handoff_validates_provenance_and_survives_restart_without_duplicate_work() {
+        let (s, dir) = test_store();
+        let ws = dir.path().to_str().unwrap();
+        s.ensure_builtins("copilot", &dir.path().join("assistant")).unwrap();
+        let parent_def = create_def(&s, v2def(json!([task("spec", &[]), task("close", &["spec"])])));
+        let child_def = create_def(&s, v2def(json!([task("fix", &[])])));
+        let mission = s.create_tasks(vec![NewTask {
+            workspace: ws.into(), title: "Ticket".into(), brief:"Fix ticket".into(),
+            priority:"p2".into(), ..Default::default()
+        }]).unwrap()[0].id;
+        let parent = s.start_workflow_run_with_trigger(&parent_def.id, ws, &json!({}), "parent",
+            10, "manual", None, Some(mission), |_, _| Ok(None)).unwrap();
+        settle(&s, &parent.id, "spec", "Reproduced");
+        let spec = step(&s, &parent.id, "spec");
+        let pin = WorkflowHandoff {
+            parent_run_id: parent.id.clone(), step_key:"spec".into(),
+            artifact_id: spec["artifact_id"].as_str().unwrap().into(),
+            version: spec["artifact_version"].as_str().unwrap().into(),
+        };
+        let start = |s: &Store, project: &str, req: &str, transfer: &WorkflowHandoff| {
+            s.start_manual_workflow_run(&child_def.id, project, &json!({}), req, 40, Some(transfer), None,
+                |_, _| Ok(None), &RunConnectionRequest::default())
+        };
+        assert!(start(&s, ws, "child", &pin).is_err(), "parent still running");
+        settle(&s, &parent.id, "close", "Closed");
+        let other = tempfile::tempdir().unwrap();
+        assert!(start(&s, other.path().to_str().unwrap(), "child", &pin).is_err());
+        let mut mismatch = pin.clone();
+        mismatch.step_key = "close".into();
+        assert!(start(&s, ws, "child", &mismatch).is_err());
+        let mut forged = pin.clone();
+        forged.version = "999".into();
+        assert!(start(&s, ws, "child", &forged).is_err());
+        assert!(s.workflow_runs(Some(&child_def.id), None, 10).unwrap().is_empty());
+        let child = start(&s, ws, "child", &pin).unwrap();
+        assert_eq!(child.mission_id, Some(mission));
+        assert_eq!(child.trigger, "manual");
+        assert_eq!(child.parent_run_id.as_deref(), Some(parent.id.as_str()));
+        assert!(task_brief(&s, &child.id, "fix").contains(&pin.artifact_id));
+        let task_id = step(&s, &child.id, "fix")["task_id"].as_i64().unwrap();
+        let items = s.upstream_artifacts(task_id).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].0.id, pin.artifact_id);
+        assert_eq!(items[0].1, br#""Reproduced""#);
+        drop(s);
+        let s = Store::open(&dir.path().join("state")).unwrap();
+        assert_eq!(s.workflow_run(&child.id).unwrap()["handoff"], json!(pin));
+        assert_eq!(start(&s, ws, "child", &pin).unwrap().id, child.id);
+        assert_eq!(start(&s, ws, "resend", &pin).unwrap().id, child.id);
+        assert_eq!(start(&s, ws, "child", &forged).unwrap_err().code, "HANDOFF_CONFLICT");
+        assert!(s.start_workflow_run(&child_def.id, ws, &json!({}), "child", 60).is_err());
+        assert_eq!(s.workflow_runs(Some(&child_def.id), None, 10).unwrap().len(), 1);
+        assert_eq!(step(&s, &child.id, "fix")["task_id"], task_id);
     }
 
     #[test]
@@ -12487,8 +12698,10 @@ mod tests {
         let task_id = human_task_id(&s, &run.id);
         s.complete_human_task_as(task_id, "{\"merged\": true}", "ada", 20)
             .unwrap();
+        let proof = s.save_artifact(run.workspace_id, Some(task_id), None,
+            "receipt.txt", "report", "text/plain", b"Merged", "ada").unwrap();
         let per_criterion = json!([{"criterion_id":"done_when","result":"achieved",
-            "evidence":[{"artifact_id":"a","version":"v1"}]}]);
+            "evidence":[{"artifact_id":proof.id,"version":"1"}]}]);
         // Ada did the work, so Ada cannot judge it — by identity,
         // case-insensitively.
         let err = s

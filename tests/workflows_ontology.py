@@ -339,20 +339,18 @@ def w02_ship_feature(j):
         T("release", "writer", "v0.2.0 tagged with notes", ["ship_gate"]),
     ]
     wf = create_workflow(j, "W02 ship a feature", steps)
+    criteria = [{"id": "qa", "text": "QA verifies A1, A2 and A3"}]
     mission = j.mission({"agent": "writer", "title": "Ship v0.2.0",
                          "brief": "Ship the feature end to end.",
-                         "done_when": "v0.2.0 released"})
-    # GAP (mission completion contract): POST /api/missions hardcodes
-    # criteria to None and edit ignores it, so the operator API cannot
-    # declare the mission's success criteria at creation — the verdict's
-    # per-criterion evidence is unreachable for operator-created missions.
-    # The verdict below therefore covers the (empty) declared set.
-    created = j.get(f"/api/missions/{mission['id']}")["task"]
-    j.check(not created.get("criteria"),
-            f"mission unexpectedly carries criteria: {created.get('criteria')}")
-    j.note("GAP: operator API cannot declare mission success criteria "
-           "(create_task hardcodes criteria None); verdict evidence "
-           "per-criterion is unreachable for operator-created missions")
+                         "done_when": "v0.2.0 released", "auto": False,
+                         "workspace": j.workspace, "criteria": criteria})
+    path = f"/api/missions/{mission['id']}"
+    j.check(j.get(path)["task"]["criteria"] == criteria, "creation lost criteria")
+    j.check(journeys.refused(j, "POST", path, {"criteria": criteria * 2}) == 400,
+            "an edit accepted duplicate criterion ids")
+    criteria.append({"id": "release", "text": "Tag v0.2.0 and save its release notes"})
+    j.post(path, {"criteria": criteria})
+    j.check(j.get(path)["task"]["criteria"] == criteria, "edit lost criteria")
     # The mission itself must be done (agent report) before any verdict:
     # a verdict judges a finished mission, it does not finish one.
     j.post(f"/api/missions/{mission['id']}/action", {"action": "start"})
@@ -370,13 +368,44 @@ def w02_ship_feature(j):
     decide_gate(j, rid, "ship_gate", "approve")
     run = wait_run(j, rid, lambda r: r["status"] == "completed", "W02 run to complete")
     j.check(m4_step(run, "release")["status"] == "done", "release step did not complete")
-    # Mission completion contract: only a verdict moves it to achieved.
-    verdict = j.post(f"/api/missions/{mission['id']}/verdict",
-                     {"evaluator": "operator", "evaluator_kind": "operator",
-                      "verdict": "achieved", "per_criterion": []})
-    j.check(verdict["verdict"]["verdict"] == "achieved"
-            and verdict["task"]["latest_verdict"]["verdict"] == "achieved",
-            f"mission verdict did not record achieved: {verdict}")
+    # Use the actual registry pins, read both files independently and check
+    # that the mission offers exactly these versions for the operator's review.
+    detail = j.get(path)
+    candidates = {a["id"]: a for a in detail["evidence"]}
+    entries = []
+    for key, output in [("qa", "QA: A1-A3 verified with evidence"),
+                        ("release", "v0.2.0 tagged with notes")]:
+        step = m4_step(run, key)
+        artifact = candidates[step["artifact_id"]]
+        j.check(artifact["run_id"] == rid and artifact["step_key"] == key
+                and str(artifact["version_no"]) == step["artifact_version"]
+                and j.get(f"/api/artifacts/{artifact['id']}") == output,
+                f"{key} evidence does not match its settled output")
+        entries.append({"criterion_id": key, "result": "achieved",
+                        "evidence": [{"artifact_id": artifact["id"],
+                                      "version": step["artifact_version"]}]})
+    j.check(journeys.refused(j, "POST", path, {"criteria": []}) == 409,
+            "a completed mission allowed its criteria to be removed")
+    j.check(journeys.refused(j, "POST", path + "/action", {"action": "accept"}) == 409,
+            "legacy accept bypassed the contract")
+    for invalid in [entries[:1], [entries[0], dict(entries[1], evidence=[])],
+                    [entries[0], dict(entries[1], evidence=[{"artifact_id": "invented", "version": "1"}])],
+                    [entries[0], dict(entries[1], evidence=[dict(entries[1]["evidence"][0], version="999")])]]:
+        j.check(journeys.refused(j, "POST", path + "/verdict",
+                                 {"verdict": "achieved", "per_criterion": invalid}) == 400,
+                f"invalid evidence accepted: {invalid}")
+    rejected = j.get(path)["task"]
+    j.check(not rejected["reviewed"] and not rejected.get("latest_verdict"),
+            "a rejected request left an acceptance or verdict behind")
+    j.post(path + "/verdict", {"verdict": "achieved", "per_criterion": entries})
+    judged = j.get(path)["task"]
+    latest = judged["latest_verdict"]
+    j.check(judged["reviewed"] and latest["verdict"] == "achieved"
+            and latest["per_criterion"] == [{"criterion_id": e["criterion_id"], "result": "achieved"}
+                                             for e in entries]
+            and latest["evidence_artifact_versions"] == [
+                dict(e["evidence"][0], criterion_id=e["criterion_id"]) for e in entries],
+            f"the recorded verdict lost evidence or criterion results: {latest}")
 
 
 # ---------------------------------------------------------------------------
@@ -801,20 +830,38 @@ def w13_support_ticket(j):
             f"wait step is {m4_step(run, 'wait_customer')['status']}, not done after timeout")
     j.check(m4_step(run, "close")["status"] == "done",
             "timeout did not route to the close step")
-    # Handoff: the bug becomes a W01 run. The operator API starts it as a
-    # manual run — it cannot record parent_run_id / trigger
-    # workflow_completion, so the link back to the ticket is not recorded.
+    # Send the investigation, not the closing note, to the bug workflow.
     child = create_workflow(j, "W13 child W01", [
         T("reproduce", "writer", "Bug reproduced from the ticket"),
-        T("fix", "coder", "Fix implemented"),
+        T("fix", "coder", "Fix implemented", ["reproduce"]),
     ])
-    child_rid = start_run(j, child, "w13-child-1")
+    path = f"/api/workflows/{child['id']}/runs"
+    source = m4_step(run, "investigate")
+    handoff = {"parent_run_id": rid, "step_key": source["step_key"],
+               "artifact_id": source["artifact_id"], "version": source["artifact_version"]}
+    body = {"workspace": j.workspace, "inputs": {}, "request_id": "w13-child-1", "handoff": handoff}
+    for invalid in [dict(handoff, step_key="close"), dict(handoff, version="999"),
+                    dict(handoff, artifact_id=m4_step(run, "close")["artifact_id"])]:
+        j.check(journeys.refused(j, "POST", path, dict(body, handoff=invalid)) == 400,
+                f"wrong source accepted for handoff: {invalid}")
+    children = f"/api/workflow-runs?workflow_id={child['id']}"
+    j.check(not j.get(children)["workflow_runs"], "invalid handoff queued a child")
+    child_rid = j.post(path, body)["run"]["id"]
+    for key in ["w13-child-1", "w13-retry"]:
+        j.check(j.post(path, dict(body, request_id=key))["run"]["id"] == child_rid,
+                "retry created a different child")
+    j.check(journeys.refused(j, "POST", path, dict(body, inputs={"changed": True})) == 409,
+            "request-id collision silently changed the transfer")
     child_run = wait_run(j, child_rid, lambda r: r["status"] == "completed",
                          "W13 child run to complete")
-    j.check(child_run.get("parent_run_id") in (None, ""),
-            f"child run unexpectedly records a parent: {child_run.get('parent_run_id')}")
-    j.note("GAP: no operator API records parent_run_id/trigger for a "
-           "workflow-to-workflow handoff (W13->W01); the child starts manual")
+    j.check(child_run["trigger"] == "manual" and child_run["parent_run_id"] == rid
+            and child_run["handoff"] == handoff and len(j.get(children)["workflow_runs"]) == 1,
+            f"manual transfer lost provenance or ran twice: {child_run}")
+    task_id = m4_step(child_run, "reproduce")["task_id"]
+    brief = j.get(f"/api/missions/{task_id}")["task"]["brief"]
+    j.check(rid in brief and source["artifact_id"] in brief
+            and j.get(f"/api/artifacts/{source['artifact_id']}") == "Reproduced on main; root cause in parser",
+            "child did not receive the investigation pin or its bytes were incorrect")
 
 
 # ---------------------------------------------------------------------------

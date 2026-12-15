@@ -1565,3 +1565,12 @@ svg.dag { display: block; }
 .onboarding-agent .form-grid { margin-top: 10px; }
 .onboarding-assistant { display: flex; align-items: center; gap: 12px; margin: 8px 0 18px; }
 .onboarding-assistant .grow { display: flex; flex-direction: column; gap: 2px; flex: 1; }
+
+/* Mission criteria and evidence */
+.criterion-row { display: grid; gap: 8px; grid-template-columns: 6em minmax(0, 1fr) auto; align-items: start; }
+.criterion-card { padding: 12px; background: var(--sunken); border-radius: 8px; overflow-wrap: anywhere; }
+.criterion-card .field-row { grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); }
+.criterion-card .linkish { text-align: left; overflow-wrap: anywhere; }
+@media (max-width: 560px) {
+  .criterion-row, .criterion-card .field-row { grid-template-columns: 1fr; }
+}

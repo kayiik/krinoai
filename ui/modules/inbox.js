@@ -99,7 +99,7 @@ function needItem(n, inSession) {
   const t = n.task_id != null ? taskById(n.task_id) : null;
   const uiSig = [ui.done.get(key), ui.done.get(`replied:${key}`), ui.formOpen.get(key), ui.followOpen.has(tk), ui.reassignOpen.has(tk), ui.noteOpen.has(n.session_id), assistantSessionId(),
     ui.formOpen.get(key) === 'reassign' ? missionAgents().map((a) => [a.id, a.name]) : null, blockers];
-  return { key, sig: sigOf(n, uiSig, sessionProject(s), s?.agent_id, s?.agent_name, s?.draining, s?.quarantine_reason, t && [t.agent_id, t.agent_name, t.done_when]), render: () => needCard(n, key, inSession) };
+  return { key, sig: sigOf(n, uiSig, sessionProject(s), s?.agent_id, s?.agent_name, s?.draining, s?.quarantine_reason, t && [t.agent_id, t.agent_name, t.done_when, t.criteria, t.latest_verdict]), render: () => needCard(n, key, inSession) };
 }
 
 function sortedNeeds(needs) {
@@ -653,7 +653,10 @@ export function reviewCard(n, key, inSession) {
       card.appendChild(h('div', { class: 'need-text' }, md(report.result || 'No written result.')));
     }
   }
-  const accept = h('button', { type: 'button', class: 'btn btn-primary btn-sm', title: 'Accept this mission and its finished sub-missions together' }, icon('check'), 'Accept');
+  const contract = task?.criteria?.length && !task.workflow_step_run_id;
+  const accept = contract
+    ? h('button', { type: 'button', class: 'btn btn-primary btn-sm' }, 'Review criteria')
+    : h('button', { type: 'button', class: 'btn btn-primary btn-sm', title: 'Accept this mission and its finished sub-missions together' }, icon('check'), 'Accept');
   const blockers = acceptBlockers(n, key);
   if (blockers.length) {
     accept.disabled = true;
@@ -663,6 +666,7 @@ export function reviewCard(n, key, inSession) {
         || 'other work in this mission is still open. Answer or finish it first.')));
   }
   accept.addEventListener('click', async () => {
+    if (contract) { openTask(taskId); return; }
     const body = { action: 'accept' };
     if (n.review_identity) body.review_identity = n.review_identity;
     const res = await act(accept, () => api('POST', `/api/tasks/${enc(taskId)}/action`, body), `${code} accepted`);

@@ -318,7 +318,7 @@ async fn start_workflow(
     bytes: Bytes,
 ) -> ApiResult {
     operator(&app, &h)?;
-    let input = body(&bytes, &["workspace", "inputs", "request_id", "script_trust", "mission_id", "bindings", "connection_ids"])?;
+    let input = body(&bytes, &["workspace", "inputs", "request_id", "script_trust", "mission_id", "bindings", "connection_ids", "handoff"])?;
     let assistant = MUTATION_AUTHORITY.try_with(|_| ()).is_ok() || authority.is_some();
     let workspace = req_str(&input, "workspace")?.to_owned();
     let request_id = input["request_id"]
@@ -326,7 +326,12 @@ async fn start_workflow(
         .ok_or_else(|| bad("request_id is required"))?
         .to_owned();
     // Slice 3.10: a run may be started for a mission (a task id).
-    let mission_id = input.get("mission_id").and_then(Value::as_i64);
+    let mission_id = input.get("mission_id").map(|v| v.as_i64().ok_or_else(|| bad("mission_id must be a task id"))).transpose()?;
+    let handoff = input.get("handoff").map(|v| serde_json::from_value::<WorkflowHandoff>(v.clone())
+        .map_err(|e| bad(format!("Invalid handoff: {e}")))).transpose()?;
+    if assistant && handoff.is_some() {
+        return Err(bad("Only the operator can start a manual workflow handoff"));
+    }
     // GitHub Connections slice: per-role bindings and run-level
     // connection ids. A non-manual run needs a live trust grant
     // covering them (see start_workflow_run_in); a manual start is
@@ -334,14 +339,13 @@ async fn start_workflow(
     let mut requested = parse_role_bindings(input.get("bindings"))?;
     requested.connection_ids = parse_connection_ids(input.get("connection_ids"))?;
     blocking(move || {
-        let run = app.store.start_workflow_run_with_trigger_and_connections(
+        let run = app.store.start_manual_workflow_run(
             &id,
             &workspace,
             &input["inputs"],
             &request_id,
             now_ms(),
-            "manual",
-            None,
+            handoff.as_ref(),
             mission_id,
             |c, row| {
                 if let Some(Extension(a)) = authority { a.check(c, &row.definition, row.revision)?; }

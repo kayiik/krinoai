@@ -14,6 +14,8 @@ Specs:
                            whether it wedges the renderer (issue J2)
   addons_activate_deactivate  Activate then Deactivate an add-on in Add-ons
   new_mission_ui           New mission dialog -> mission runs -> completes
+  mission_evidence_ui      Create, edit and judge a measurable mission
+  workflow_handoff_ui      Pass a settled output to a child run
   workflow_start_ui        Start a workflow run from the Workflows view
   gate_decide_ui           Accept a workflow gate from the Inbox card
   human_task_ui            complete a human task from the Inbox
@@ -54,7 +56,7 @@ class Skip(Exception):
 
 def find_chromium_shell():
     """The cached headless shell this VM already has (no download)."""
-    cache = pathlib.Path.home() / ".cache" / "ms-playwright"
+    cache = pathlib.Path(os.getenv("PLAYWRIGHT_BROWSERS_PATH", pathlib.Path.home() / ".cache" / "ms-playwright"))
     shells = sorted(cache.glob("chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell"))
     if shells:
         return str(shells[-1])
@@ -301,6 +303,126 @@ def new_mission_ui(p):
     p.wait_no_errors()
 
 
+def mission_evidence_ui(p):
+    """Create and edit criteria, then review an independently attached file."""
+    from playwright.sync_api import expect
+    page, j = p.page, p.j
+    p.open("#/missions")
+    expect(page.locator("#conn")).to_contain_text("Live", timeout=15000)
+    page.locator("#btn-new").click()
+    form = page.locator("#new-form")
+    title = "Check parser regression"
+    form.locator("#nw-brief").fill(title + "\n" + fake_line(
+        [[{"report": {"result": "Parser inspected"}}]]))
+    form.locator("#nw-ws").fill(j.workspace)
+    form.locator("#nw-agent").select_option(label="Writer")
+    form.locator("#nw-add-criterion").click()
+    form.locator("#nw-criteria textarea").fill("Parser tests pass")
+    form.locator("#nw-board").click()
+    task = j.wait_until(lambda: next((t for t in j.desk()["tasks"] if t["title"] == title), None),
+                        20, "the mission to be created")
+    p.check(task["criteria"] == [{"id": "C1", "text": "Parser tests pass"}], "missing UI criteria")
+    page.locator("#work-board").get_by_role("button", name=f"Edit {task['code']}", exact=True).click()
+    form.locator("#nw-criteria textarea").fill("All 17 parser tests pass")
+    form.locator("#nw-save").click()
+    expect(form).to_be_hidden()
+    path = f"/api/missions/{task['id']}"
+    p.check(j.get(path)["task"]["criteria"][0]["text"] == "All 17 parser tests pass", "UI edit lost")
+    j.post(path + "/action", {"action": "start"})
+    j.wait_mission(task["id"])
+    p.open("#/inbox")
+    page.get_by_role("button", name="Review criteria", exact=True).first.click(timeout=15000)
+    dialog = page.locator("#dlg-task")
+    expect(dialog).to_contain_text("All 17 parser tests pass")
+    dialog.get_by_label("Verdict for C1").select_option("achieved")
+    expect(dialog.get_by_role("button", name="Record verdict")).to_be_disabled()
+    dialog.get_by_label("Evidence file").set_input_files({
+        "name": "parser-output.txt", "mimeType": "text/plain", "buffer": b"17 tests passed"})
+    dialog.get_by_role("button", name="Attach evidence").click()
+    evidence = dialog.get_by_label("Evidence for C1")
+    expect(evidence.locator("option")).to_have_count(2, timeout=10000)
+    expect(dialog.get_by_label("Verdict for C1")).to_have_value("achieved")
+    evidence.select_option(index=1)
+    artifact = evidence.input_value()
+    p.check(j.get(f"/api/artifacts/{artifact}") == "17 tests passed", "uploaded evidence differs")
+    dialog.get_by_role("button", name="Accept mission", exact=True).click()
+    expect(dialog).to_contain_text("Latest verdict · Achieved")
+    expect(dialog).to_contain_text("Download parser-output.txt · v1")
+    saved = j.get(path)["task"]
+    p.check(saved["reviewed"] and saved["latest_verdict"]["evidence_artifact_versions"] ==
+            [{"criterion_id": "C1", "artifact_id": artifact, "version": "1"}],
+            "UI verdict did not retain the chosen evidence")
+    with page.expect_download(timeout=5000) as download:
+        dialog.get_by_role("button", name="Download parser-output.txt · v1").click()
+    p.check(download.value.path().read_bytes() == b"17 tests passed", "download did not match the attachment")
+    p.shot("mission-evidence")
+    page.keyboard.press("Escape")
+    p.wait_no_errors()
+
+
+def workflow_handoff_ui(p):
+    """Choose an output from a completed run and start the child in the desk."""
+    from playwright.sync_api import expect
+    j, page = p.j, p.page
+    def workflow(name, key):
+        step = {"key": key, "kind": "task", "role": "writer", "title": key,
+                "brief": fake_line([[{"report": {"result": key + " complete"}}]]),
+                "done_when": "Result saved", "depends_on": []}
+        return j.post("/api/workflows", {"name": name, "definition": {"version": 2, "steps": [step]}})["workflow"]
+    source = workflow("Desk ticket", "investigate")
+    target = workflow("Desk fix", "fix")
+    parent = j.post(f"/api/workflows/{source['id']}/runs",
+                    {"workspace": j.workspace, "inputs": {}, "request_id": "desk-ticket"})["run"]["id"]
+    completed = p.wait_run(parent, lambda r: r["status"] == "completed", "parent to finish")
+    pin = m4_step(completed, "investigate")
+    p.open("#/workflow-run/" + parent)
+    page.get_by_text("Hand off to another workflow", exact=True).click(timeout=15000)
+    page.get_by_label("Destination workflow").select_option(target["id"])
+    page.get_by_role("button", name="Review handoff", exact=True).click()
+    dialog = page.locator("#workflow-start")
+    expect(dialog).to_contain_text(pin["artifact_id"])
+    dialog.get_by_role("button", name="Start", exact=True).click()
+    expect(dialog).to_be_hidden(timeout=10000)
+    expect(page.get_by_role("link", name="Parent run")).to_have_attribute("href", "#/workflow-run/" + parent)
+    child = page.url.split("#/workflow-run/")[-1]
+    finished = p.wait_run(child, lambda r: r["status"] == "completed", "child to finish")
+    p.check(finished["handoff"] == {"parent_run_id": parent, "step_key": "investigate",
+            "artifact_id": pin["artifact_id"], "version": pin["artifact_version"]},
+            "desk selected the wrong handoff source")
+    expect(page.locator("#workflow-run-detail h1")).to_contain_text("completed", timeout=15000)
+    p.shot("workflow-handoff")
+    p.wait_no_errors()
+
+
+def verified_delivery_editor(p):
+    """Configuring a verifier must preserve the operator policy and artifact pin."""
+    from playwright.sync_api import expect
+    j = p.j
+    template = next(b for b in j.desk()["workflow_blueprints"] if b["name"] == "PR-Driven Delivery")
+    wf = j.post("/api/workflows", template)["workflow"]
+    p.open("#/workflows")
+    card = p.page.locator(f"[data-workflow-id='{wf['id']}']")
+    card.get_by_role("button", name="Edit", exact=True).click()
+    editor = p.page.locator("#workflow-editor")
+    script = editor.locator("[data-step-kind='script']")
+    script.get_by_label("Command", exact=True).fill(str(pathlib.Path(sys.executable).resolve()))
+    script.get_by_label("Arguments (JSON array of strings)", exact=True).fill('["-I", "approved.py"]')
+    editor.get_by_role("button", name="Save workflow", exact=True).click()
+    expect(editor).not_to_be_visible(timeout=8000)
+    saved = next(w for w in j.desk()["workflows"] if w["id"] == wf["id"])
+    steps = {s["key"]: s for s in saved["definition"]["steps"]}
+    gate = steps["delivery-gate"]
+    p.check(gate.get("gate_policy", {}).get("rule", {}).get("kind") == "verified_delivery",
+            "editing the verifier dropped the delivery rule")
+    p.check(gate.get("artifact_input") == "steps.independent-review",
+            "delivery no longer pins the review artifact")
+    p.check(gate["gate_policy"]["route_back_to"] == ["implement", "local-test"],
+            "delivery lost its rework targets")
+    p.check(steps["local-test"]["args"] == ["-I", "approved.py"], "verifier edit missing")
+    p.check(saved["definition"]["max_attempts"] == 3 and steps["implement"]["isolation"] == "worktree",
+            "editor changed the rework limit or isolation")
+
+
 def workflow_start_ui(p):
     """Start a workflow run from the Workflows view."""
     from playwright.sync_api import expect
@@ -315,19 +437,20 @@ def workflow_start_ui(p):
     ]
     wf = j.post("/api/workflows", {"name": "Playbook start-me",
                                    "definition": {"version": 2, "steps": steps}})["workflow"]
+    mission = j.mission({"title": "Collect draft evidence", "brief": "Keep the reviewed draft",
+                         "agent": "writer", "workspace": j.workspace, "auto": False,
+                         "criteria": [{"id": "draft", "text": "The draft has a review"}]})
     p.open("#/workflows")
-    p.page.wait_for_timeout(1500)
-    row = p.page.locator("text=Playbook start-me").first
+    row = p.page.locator(f"[data-workflow-id='{wf['id']}']")
     expect(row).to_be_visible(timeout=15000)
-    row.click()
-    p.page.wait_for_timeout(1200)
-    start = p.page.get_by_role("button", name="Start run", exact=True)
+    start = row.get_by_role("button", name="Start run", exact=True)
     expect(start).to_be_visible(timeout=10000)
     start.click()
     dialog = p.page.locator("#workflow-start")
     expect(dialog).to_be_visible(timeout=10000)
     dialog.locator("input[name='workspace']").fill(j.workspace)
     dialog.locator("textarea[name='inputs']").fill("{}")
+    dialog.get_by_label("Link evidence to mission").select_option(str(mission["id"]))
     p.shot("06-workflow-start-filled")
     dialog.get_by_role("button", name="Start", exact=True).click()
     p.page.wait_for_url("**#/workflow-run/*", timeout=20000)
@@ -336,6 +459,10 @@ def workflow_start_ui(p):
                      "the UI-started run to complete", timeout=60)
     p.check(all(m4_step(run, k)["status"] == "done" for k in ("draft", "review")),
             "UI-started run did not finish both steps")
+    linked = j.get(f"/api/missions/{mission['id']}")["evidence"]
+    p.check(run["mission_id"] == mission["id"] and {a["id"] for a in linked} ==
+            {m4_step(run, k)["artifact_id"] for k in ("draft", "review")},
+            "linked mission lacks workflow evidence")
     p.page.wait_for_timeout(1500)
     p.shot("07-workflow-run-done")
     p.wait_no_errors()
@@ -437,7 +564,10 @@ SPECS = [
     ("connections_view_wedge", connections_view_wedge),
     ("addons_activate_deactivate", addons_activate_deactivate),
     ("new_mission_ui", new_mission_ui),
+    ("mission_evidence_ui", mission_evidence_ui),
+    ("workflow_handoff_ui", workflow_handoff_ui),
     ("workflow_start_ui", workflow_start_ui),
+    ("verified_delivery_editor", verified_delivery_editor),
     ("gate_decide_ui", gate_decide_ui),
     ("human_task_ui", human_task_ui),
     ("rendering_eyeball", rendering_eyeball),

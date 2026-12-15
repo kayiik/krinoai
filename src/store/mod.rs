@@ -3,6 +3,7 @@ mod agents;
 mod approvals;
 mod artifacts;
 mod connections;
+mod delivery;
 mod desk;
 mod external_intents;
 mod knowledge;
@@ -257,7 +258,7 @@ CREATE TABLE IF NOT EXISTS workflow_runs(
   -- run or event started, its parent run and the mission it belongs
   -- to (a task id; NULL when the run is not part of a mission). No
   -- run starts anonymously.
-  trigger TEXT NOT NULL DEFAULT 'manual', parent_run_id TEXT, mission_id INTEGER);
+  trigger TEXT NOT NULL DEFAULT 'manual', parent_run_id TEXT, mission_id INTEGER, handoff TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS workflow_runs_request ON workflow_runs(workflow_id,request_id)
   WHERE request_id IS NOT NULL;
 -- Slice 3.10: RoleBindings (ontology p.24). A run starts with a
@@ -1097,6 +1098,7 @@ impl Store {
             ("workflow_runs", "trigger", "TEXT NOT NULL DEFAULT 'manual'"),
             ("workflow_runs", "parent_run_id", "TEXT"),
             ("workflow_runs", "mission_id", "INTEGER"),
+            ("workflow_runs", "handoff", "TEXT"),
             // GitHub Connections slice: connection columns on
             // subscriptions, schedules, triggers and tasks.
             ("event_subscriptions", "connection_id", "TEXT"),
@@ -1114,6 +1116,14 @@ impl Store {
                 conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind};"))?;
             }
         }
+        // An artifact id names one immutable version. A second request id
+        // for the same transfer must not enqueue the child again.
+        conn.execute_batch(
+            "CREATE UNIQUE INDEX IF NOT EXISTS workflow_runs_handoff
+             ON workflow_runs(workflow_id,parent_run_id,json_extract(handoff,'$.artifact_id'))
+             WHERE handoff IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS artifacts_supersedes ON artifacts(supersedes_id);",
+        )?;
         // Multi-user: the live-grant unique index must tell scoped
         // grants apart, so NULL scopes do not defeat uniqueness
         // (COALESCE turns NULL into '' for the index only). A plain

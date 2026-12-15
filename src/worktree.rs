@@ -20,6 +20,22 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
     }
 }
 
+/// Approval always pins an immutable Git commit, never a user-supplied ref.
+pub(crate) fn head_sha(dir: &Path) -> Result<String> {
+    git(dir, &["--no-replace-objects", "rev-parse", "--verify", "HEAD^{commit}"])
+}
+
+/// True when the checkout at `dir` has no staged, unstaged or untracked
+/// changes. Delivery approval pins a commit; a dirty tree means the
+/// verifier/reviewer may have seen content that is not in that commit.
+pub(crate) fn is_clean(dir: &Path) -> Result<bool> {
+    Ok(git(
+        dir,
+        &["status", "--porcelain", "--untracked-files=all"],
+    )?
+    .is_empty())
+}
+
 /// A branch-safe slug: lowercase letters, digits and dashes.
 pub fn slug(text: &str) -> String {
     let mut out = String::new();

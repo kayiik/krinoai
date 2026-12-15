@@ -46,7 +46,7 @@ pub fn mission_start(names: &Names, t: &TaskRow, s: &SessionRow, engineering: bo
         ws = s.workspace,
         brief = if t.brief.trim().is_empty() { "(No further brief.)" } else { t.brief.trim() },
         done = t.done_when.as_deref().map(str::trim).filter(|d| !d.is_empty()).unwrap_or("the outcome above is achieved and you have checked it"),
-        extra = handoff_note(t),
+        extra = [t.criteria_prompt(), handoff_note(t)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n"),
         rule = publish_rule(names, &s.permissions, engineering),
     )
 }
@@ -63,7 +63,7 @@ pub fn task_start(names: &Names, t: &TaskRow, s: &SessionRow) -> String {
         ws = s.workspace,
         brief = if t.brief.trim().is_empty() { "(No further brief.)" } else { t.brief.trim() },
         done = t.done_when.as_deref().map(str::trim).filter(|d| !d.is_empty()).unwrap_or("the outcome above is achieved and verified"),
-        extra = handoff_note(t),
+        extra = [t.criteria_prompt(), handoff_note(t)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n"),
         rule = publish_rule(names, &s.permissions, true),
     )
 }

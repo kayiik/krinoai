@@ -1271,6 +1271,12 @@ fn check_connection_kind(kind: &Option<String>) -> Result<()> {
 }
 
 fn check_gate_policy(policy: &GatePolicy, producing_role: Option<&str>) -> Result<()> {
+    if super::delivery::is_delivery(policy)
+        && (policy.when != GateWhen::Always
+            || !matches!(policy.evaluator, GateEvaluator::Builtin(BuiltinEvaluator::Operator)))
+    {
+        return Err(bad("Verified delivery requires an unconditional operator gate"));
+    }
     match policy.when {
         GateWhen::Always => {}
         GateWhen::Conditional => {

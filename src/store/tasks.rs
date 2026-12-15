@@ -244,6 +244,20 @@ impl TaskRow {
             || (self.inherited_fields & INHERITED_TOOL == 0 && self.tool.is_some())
             || (self.inherited_fields & INHERITED_PERMISSIONS == 0 && self.permissions.is_some())
     }
+    /// Workflow step criteria are generated from the pinned step definition.
+    /// Those tasks already settle through the workflow's review and gate path.
+    pub(crate) fn requires_evidence(&self) -> bool {
+        self.workflow_step_run_id.is_none()
+            && self.criteria.as_ref().and_then(Value::as_array).is_some_and(|rows| !rows.is_empty())
+    }
+
+    pub(crate) fn criteria_prompt(&self) -> String {
+        if !self.requires_evidence() {
+            return String::new();
+        }
+        format!("Acceptance criteria (provide evidence for each): {}", self.criteria.as_ref().unwrap())
+    }
+
     pub fn code(&self) -> String {
         code(self.id)
     }
@@ -604,7 +618,7 @@ impl Store {
         Ok(rows)
     }
 
-    /// Change a mission that hasn't started: `{title?, brief?, done_when?, agent?, priority?, tool?,
+    /// Change a mission that hasn't started: `{title?, brief?, done_when?, criteria?, agent?, priority?, tool?,
     /// model?, permissions?}`. A null `agent` means the default agent; null clears the others.
     pub fn edit_task(&self, id: i64, v: &Value, actor: &str) -> Result<TaskRow> {
         self.tx(|c| {
@@ -640,6 +654,13 @@ impl Store {
             if let Some(d) = v.get("done_when") {
                 let d = d.as_str().map(str::trim).filter(|d| !d.is_empty()).map(|d| clip(d, 2000));
                 c.execute("UPDATE tasks SET done_when=?2 WHERE id=?1", params![id, d])?;
+            }
+            if let Some(criteria) = v.get("criteria") {
+                if t.workflow_step_run_id.is_some() {
+                    return Err(bad("Edit workflow criteria in the workflow definition before starting a run"));
+                }
+                let criteria = Self::validate_criteria(criteria)?;
+                c.execute("UPDATE tasks SET criteria=?2 WHERE id=?1", params![id, criteria.to_string()])?;
             }
             if let Some(p) = v.get("priority").and_then(Value::as_str) {
                 if !["p0", "p1", "p2", "p3"].contains(&p) {
@@ -1438,13 +1459,11 @@ impl Store {
                     }
                 }
                 "accept" => {
-                    // Slice 3.8: accept is a deprecated alias for a
-                    // verdict. It records the verdict the old accept
-                    // implied (all declared criteria achieved, no
-                    // evidence — the verdict endpoint requires it)
-                    // and warns, then keeps its old behaviour so
-                    // existing routine settlement still works. The
-                    // alias is removed in the next slice.
+                    // Only ordinary reviews and engine-managed steps can use the
+                    // compatibility alias. A declared contract needs a new verdict.
+                    if t.requires_evidence() {
+                        return Err(conflict("EVIDENCE_REQUIRED", "Record a verdict with artifact evidence for every criterion"));
+                    }
                     if t.status == "done" && Self::latest_mission_verdict_in(c, id)?.is_none() {
                         let per_criterion = Value::Array(
                             Self::declared_criterion_ids(&t)
@@ -1454,7 +1473,7 @@ impl Store {
                                 })
                                 .collect(),
                         );
-                        Self::record_mission_verdict_in(
+                        self.record_mission_verdict_in(
                             c,
                             id,
                             &Self::settings_in(c)?.operator_display(),
@@ -1528,12 +1547,27 @@ impl Store {
     }
 
     pub(crate) fn accept_task_in(c: &Connection, t: &TaskRow, now: i64) -> Result<()> {
+        Self::accept_task_tree_in(c, t, now, false)
+    }
+
+    fn accept_task_tree_in(c: &Connection, t: &TaskRow, now: i64, with_verdict: bool) -> Result<()> {
         if t.status != "done" {
             return Err(conflict("TASK_NOT_DONE", format!("{} is not done", t.code())));
         }
         Self::check_finished_children_in(c, t.id)?;
         Self::retire_mission_grants_in(c,t.id,now)?;
         let team = Self::task_tree_ids_in(c, t.id)?;
+        // Check the whole tree before mutating any reviewed flag, so a
+        // caller that records this as a blocked step (workflow settle)
+        // does not persist a partial acceptance.
+        for child in &team {
+            // A parent review and a follow-up must not silently accept another
+            // mission's criteria. Reopened missions need a fresh verdict.
+            let row = Self::task_in(c, *child)?;
+            if !(with_verdict && *child == t.id) && !row.reviewed && row.status != "cancelled" && row.requires_evidence() {
+                return Err(conflict("EVIDENCE_REQUIRED", format!("Record a verdict with evidence for {} first", row.code())));
+            }
+        }
         for child in &team {
             c.execute("UPDATE tasks SET reviewed=1, updated_at=?2 WHERE id=?1", params![child, now])?;
         }
@@ -1658,7 +1692,7 @@ impl Store {
         let c = self.db();
         let mut st = c.prepare(
             "SELECT id,task_id,evaluator,evaluator_kind,decided_at,per_criterion,evidence_artifact_versions,verdict
-             FROM mission_verdicts WHERE task_id=?1 ORDER BY decided_at,id",
+             FROM mission_verdicts WHERE task_id=?1 ORDER BY decided_at,rowid",
         )?;
         let rows: Vec<MissionVerdictRow> = st
             .query_map([task_id], mission_verdict_row)?
@@ -1677,7 +1711,7 @@ impl Store {
         Ok(c
             .query_row(
                 "SELECT id,task_id,evaluator,evaluator_kind,decided_at,per_criterion,evidence_artifact_versions,verdict
-                 FROM mission_verdicts WHERE task_id=?1 ORDER BY decided_at DESC,id DESC LIMIT 1",
+                 FROM mission_verdicts WHERE task_id=?1 ORDER BY decided_at DESC,rowid DESC LIMIT 1",
                 [task_id],
                 mission_verdict_row,
             )
@@ -1688,9 +1722,15 @@ impl Store {
     /// {"id","text"} with unique nonempty ids — and return the
     /// normalized form.
     fn validate_criteria(criteria: &Value) -> Result<Value> {
+        if criteria.is_null() {
+            return Ok(Value::Array(vec![]));
+        }
         let list = criteria
             .as_array()
             .ok_or_else(|| bad("criteria must be an array of {\"id\",\"text\"} objects"))?;
+        if list.len() > 50 {
+            return Err(bad("criteria must contain at most 50 entries"));
+        }
         let mut ids = std::collections::BTreeSet::new();
         let mut out = vec![];
         for entry in list {
@@ -1706,10 +1746,13 @@ impl Store {
                 .map(str::trim)
                 .filter(|text| !text.is_empty())
                 .ok_or_else(|| bad("every criterion needs a nonempty text"))?;
+            if id.chars().count() > 100 || id.chars().any(char::is_control) || text.chars().count() > 2000 {
+                return Err(bad("Criterion ids must be at most 100 printable characters and text at most 2000 characters"));
+            }
             if !ids.insert(id.to_owned()) {
                 return Err(bad(format!("duplicate criterion id \"{id}\"")));
             }
-            out.push(json!({"id":id,"text":clip(text, 2000)}));
+            out.push(json!({"id":id,"text":text}));
         }
         Ok(Value::Array(out))
     }
@@ -1834,12 +1877,10 @@ impl Store {
     /// Slice 3.8: record a Verdict for a mission. `per_criterion` is
     /// [{"criterion_id","result","evidence":[{"artifact_id","version"}]}];
     /// the stored row keeps results in per_criterion and the pins flat
-    /// in evidence_artifact_versions. `legacy` is the deprecated
-    /// accept alias: it records the verdict the old accept implied
-    /// (all declared criteria achieved) without the evidence the
-    /// verdict endpoint requires — the alias is removed in the next
-    /// slice, so a legacy verdict is always visible as one.
-    pub(crate) fn record_mission_verdict_in(
+    /// in evidence_artifact_versions. Legacy reviews only apply to
+    /// undeclared missions and engine-managed workflow steps.
+    fn record_mission_verdict_in(
+        &self,
         c: &Connection,
         task_id: i64,
         evaluator: &str,
@@ -1880,6 +1921,12 @@ impl Store {
         let mut seen = std::collections::BTreeSet::new();
         let mut results = vec![];
         let mut evidence = vec![];
+        let available = if declared.is_empty() || legacy {
+            vec![]
+        } else {
+            Self::mission_evidence_in(c, &task)?
+        };
+        let mut checked = std::collections::BTreeSet::new();
         for entry in entries {
             let criterion_id = entry
                 .get("criterion_id")
@@ -1903,8 +1950,12 @@ impl Store {
             if !matches!(result, "achieved" | "not_achieved") {
                 return Err(bad("per_criterion result must be achieved or not_achieved"));
             }
-            let pins = entry.get("evidence").and_then(Value::as_array).cloned().unwrap_or_default();
-            for pin in &pins {
+            let pins = match entry.get("evidence") {
+                None => &[][..],
+                Some(Value::Array(pins)) => pins.as_slice(),
+                Some(_) => return Err(bad("evidence must be an array of artifact pins")),
+            };
+            for pin in pins {
                 let artifact_id = pin
                     .get("artifact_id")
                     .and_then(Value::as_str)
@@ -1917,9 +1968,16 @@ impl Store {
                     .map(str::trim)
                     .filter(|v| !v.is_empty())
                     .ok_or_else(|| bad("every evidence pin needs a nonempty version"))?;
+                if !available.iter().any(|a| a.id == artifact_id && a.version_no.to_string() == version) {
+                    return Err(bad(format!("Evidence for {criterion_id} must pin a current artifact version belonging to this mission")));
+                }
+                if checked.insert(artifact_id) {
+                    Self::verified_artifact_in(c, &self.root, artifact_id)
+                        .map_err(|_| bad(format!("Evidence for {criterion_id} is missing or failed its integrity check")))?;
+                }
                 evidence.push(json!({"criterion_id":criterion_id,"artifact_id":artifact_id,"version":version}));
             }
-            if verdict == "achieved" && !legacy && pins.is_empty() {
+            if result == "achieved" && !legacy && pins.is_empty() {
                 return Err(bad(format!(
                     "An achieved verdict needs evidence for every criterion; \"{criterion_id}\" has none — a run completing is not evidence"
                 )));
@@ -1977,7 +2035,7 @@ impl Store {
         now_ms: i64,
     ) -> Result<(MissionVerdictRow, TaskRow)> {
         let (row, task) = self.tx(|c| {
-            let row = Self::record_mission_verdict_in(
+            let row = self.record_mission_verdict_in(
                 c,
                 task_id,
                 evaluator,
@@ -1989,7 +2047,7 @@ impl Store {
             )?;
             let task = Self::task_in(c, task_id)?;
             if verdict == "achieved" {
-                Self::accept_task_in(c, &task, now_ms)?;
+                Self::accept_task_tree_in(c, &task, now_ms, true)?;
                 Self::accept_workflow_results_in(c, task_id)?;
                 settle_occurrence_in(c, task_id, OccurrenceDecision::VerdictAchieved, now_ms)?;
             } else {
@@ -2048,8 +2106,12 @@ impl Store {
             let mut closed = vec![];
             if t.status == "done" {
                 let sessions = Self::task_current_sessions_in(c, id)?;
-                Self::accept_task_in(c, &t, now)?;
-                settle_occurrence_in(c, id, OccurrenceDecision::OperatorAccepted, now)?;
+                if !t.requires_evidence() || t.reviewed {
+                    Self::accept_task_in(c, &t, now)?;
+                    settle_occurrence_in(c, id, OccurrenceDecision::OperatorAccepted, now)?;
+                } else if owner.is_none() {
+                    return Err(conflict("EVIDENCE_REQUIRED", "Reassign this mission or record its verdict before opening a separate follow-up"));
+                }
                 for s in sessions {
                     Self::close_session_sets_in(c, &s.id)?;
                     if s.origin == "launched" && owner.as_ref().is_none_or(|o| o.id != s.id) {
@@ -2763,9 +2825,11 @@ mod tests {
         s.create_tasks(vec![task]).unwrap()[0].id
     }
 
-    fn achieved_evidence() -> Value {
+    fn achieved_evidence(s: &Store, task: i64) -> Value {
+        let a = s.save_artifact(s.task(task).unwrap().workspace_id, Some(task), None,
+            "spec.json", "report", "application/json", br#"{"tests": 17}"#, "tester").unwrap();
         json!([{"criterion_id":"done_when","result":"achieved",
-            "evidence":[{"artifact_id":"step:spec","version":"abc123"}]}])
+            "evidence":[{"artifact_id":a.id,"version":a.version_no.to_string()}]}])
     }
 
     #[test]
@@ -2773,15 +2837,16 @@ mod tests {
         let (s, d) = test_store();
         let task = criteria_task(&s, d.path(), None);
         s.complete_task(task, None, "Done").unwrap();
+        let evidence = achieved_evidence(&s, task);
         let (row, done) = s
-            .record_mission_verdict(task, "Ada", "operator", &achieved_evidence(), "achieved", 20)
+            .record_mission_verdict(task, "Ada", "operator", &evidence, "achieved", 20)
             .unwrap();
         assert_eq!(row.verdict, "achieved");
         assert_eq!(row.evaluator, "Ada");
         assert_eq!(row.evaluator_kind, "operator");
         assert_eq!(
             row.evidence_artifact_versions,
-            json!([{"criterion_id":"done_when","artifact_id":"step:spec","version":"abc123"}])
+            json!([{"criterion_id":"done_when","artifact_id":evidence[0]["evidence"][0]["artifact_id"],"version":"1"}])
         );
         assert!(done.reviewed);
         assert_eq!(s.mission_verdicts(task).unwrap().len(), 1);
@@ -2847,9 +2912,10 @@ mod tests {
         // id or by name, in any case.
         let task = criteria_task(&s, d.path(), Some("coder"));
         s.complete_task(task, None, "Done").unwrap();
+        let evidence = achieved_evidence(&s, task);
         for evaluator in ["coder", "Coder", "CODER"] {
             let err = s
-                .record_mission_verdict(task, evaluator, "operator", &achieved_evidence(), "achieved", 20)
+                .record_mission_verdict(task, evaluator, "operator", &evidence, "achieved", 20)
                 .unwrap_err();
             assert_eq!(
                 (err.status, err.code.as_str()),
@@ -2858,7 +2924,7 @@ mod tests {
             );
         }
         // The operator may evaluate it.
-        s.record_mission_verdict(task, "Ada", "operator", &achieved_evidence(), "achieved", 20)
+        s.record_mission_verdict(task, "Ada", "operator", &evidence, "achieved", 20)
             .unwrap();
         // The Assistant did the work on another mission (its session
         // owns the task); only the operator may evaluate that one.
@@ -2877,11 +2943,12 @@ mod tests {
         s.claim_task(assisted, &session.id).unwrap();
         s.set_meta("assistant_session", &session.id).unwrap();
         s.complete_task(assisted, None, "Done").unwrap();
+        let evidence = achieved_evidence(&s, assisted);
         let err = s
-            .record_mission_verdict(assisted, "Krino", "assistant", &achieved_evidence(), "achieved", 20)
+            .record_mission_verdict(assisted, "Krino", "assistant", &evidence, "achieved", 20)
             .unwrap_err();
         assert_eq!((err.status, err.code.as_str()), (403, "VERDICT_SELF_EVALUATION"));
-        s.record_mission_verdict(assisted, "Ada", "operator", &achieved_evidence(), "achieved", 20)
+        s.record_mission_verdict(assisted, "Ada", "operator", &evidence, "achieved", 20)
             .unwrap();
     }
 
@@ -2921,9 +2988,9 @@ mod tests {
     }
 
     #[test]
-    fn accept_is_a_deprecated_alias_that_records_a_verdict() {
+    fn accept_is_a_deprecated_alias_for_missions_without_criteria() {
         let (s, d) = test_store();
-        let task = criteria_task(&s, d.path(), None);
+        let task = s.create_tasks(vec![nt(d.path(), "Ship", vec![])]).unwrap()[0].id;
         s.complete_task(task, None, "Done").unwrap();
         s.task_action(task, "accept").unwrap();
         assert!(s.task(task).unwrap().reviewed);
@@ -2943,6 +3010,49 @@ mod tests {
             )
             .unwrap();
         assert_eq!(audits, 1);
+    }
+
+    #[test]
+    fn verdict_rejects_stale_forged_unrelated_and_missing_artifacts() {
+        let (s, d) = test_store();
+        let id = criteria_task(&s, d.path(), None);
+        let other = criteria_task(&s, d.path(), None);
+        s.complete_task(id, None, "Done").unwrap();
+        let v1 = achieved_evidence(&s, id);
+        let old = v1[0]["evidence"][0]["artifact_id"].as_str().unwrap();
+        let v2 = s.save_artifact_new_version(old, b"correction", "operator").unwrap();
+        let mut evidence = v1.clone();
+        evidence[0]["evidence"][0]["artifact_id"] = json!(v2.id);
+        let submit = |pins: &Value| s.record_mission_verdict(id, "Ada", "operator", pins, "achieved", 20);
+        assert_eq!(s.task_action(id, "accept").unwrap_err().code, "EVIDENCE_REQUIRED");
+        assert!(submit(&achieved_evidence(&s, other)).is_err());
+        assert!(submit(&v1).is_err());
+        assert!(submit(&evidence).is_err(), "wrong version");
+        evidence[0]["evidence"][0]["version"] = json!("2");
+        let path = Store::artifact_row_in(&s.db(), &v2.id).unwrap().1;
+        std::fs::write(&path, b"tampering").unwrap();
+        assert!(submit(&evidence).is_err());
+        std::fs::remove_file(path).unwrap();
+        assert!(submit(&evidence).is_err());
+        assert!(!s.task(id).unwrap().reviewed);
+        assert!(s.mission_verdicts(id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn verdict_parent_cannot_accept_an_unjudged_child_contract() {
+        let (s, d) = test_store();
+        let parent = s.create_tasks(vec![nt(d.path(), "Parent", vec![])]).unwrap()[0].id;
+        let mut child = nt(d.path(), "Child", vec![]);
+        child.parent_id = Some(parent);
+        child.criteria = Some(json!([{"id":"done_when","text":"Tests pass"}]));
+        let id = s.create_tasks(vec![child]).unwrap()[0].id;
+        s.complete_task(id, None, "Done").unwrap();
+        s.complete_task(parent, None, "Done").unwrap();
+        assert_eq!(s.task_action(parent, "accept").unwrap_err().code, "EVIDENCE_REQUIRED");
+        assert!(!s.task(id).unwrap().reviewed);
+        assert!(s.mission_verdicts(parent).unwrap().is_empty());
+        s.record_mission_verdict(id, "Ada", "operator", &achieved_evidence(&s, id), "achieved", 20).unwrap();
+        s.task_action(parent, "accept").unwrap();
     }
 
     #[test]
