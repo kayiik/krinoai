@@ -224,7 +224,7 @@ elif title in ("Delivery implement", "Delivery review"):
         ref = (repo/".git/HEAD").read_text().strip().split(" ",1)[1]
         return (repo/".git"/ref).read_text().strip(), ref
     def git_obj(kind, payload):
-        raw = kind.encode()+b" "+str(len(payload)).encode()+b"\0"+payload
+        raw = kind.encode()+b" "+str(len(payload)).encode()+b"\\0"+payload
         sha = hashlib.sha1(raw).hexdigest()
         obj = repo/".git/objects"/sha[:2]/sha[2:]
         obj.parent.mkdir(parents=True, exist_ok=True)
@@ -236,18 +236,18 @@ elif title in ("Delivery implement", "Delivery review"):
         round_no = int(count_file.read_text())+1 if count_file.exists() else 1
         count_file.write_text(str(round_no))
         defect = mode == "budget" or round_no == 1
-        body = "def add(a, b):\n    return a "+("-" if defect else "+")+" b\n"
+        body = "def add(a, b):\\n    return a "+("-" if defect else "+")+" b\\n"
         (repo/"calc.py").write_text(body)
         entries = []
         for name in ("README.md", "calc.py"):
             blob = git_obj("blob", (repo/name).read_bytes())
-            entries.append(b"100644 "+name.encode()+b"\0"+bytes.fromhex(blob))
+            entries.append(b"100644 "+name.encode()+b"\\0"+bytes.fromhex(blob))
         tree = git_obj("tree", b"".join(entries))
         parent, ref = head_sha()
         ident = b"Fixture <fixture@example.invalid> 1700000000 +0000"
-        commit = git_obj("commit", b"tree "+tree.encode()+b"\nparent "+parent.encode()
-            +b"\nauthor "+ident+b"\ncommitter "+ident+b"\n\ndelivery round\n")
-        (repo/".git"/ref).write_text(commit+"\n")
+        commit = git_obj("commit", b"tree "+tree.encode()+b"\\nparent "+parent.encode()
+            +b"\\nauthor "+ident+b"\\ncommitter "+ident+b"\\n\\ndelivery round\\n")
+        (repo/".git"/ref).write_text(commit+"\\n")
         tool("report", result=json.dumps({"commit_sha": commit,
             "evidence": "calc.py committed round "+str(round_no)}))
     else:
