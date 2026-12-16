@@ -108,14 +108,29 @@ pub struct WorkerGrant {
     pub opencode_read_only: Option<bool>,
 }
 
+/// Desk-side override that may only shorten a worker grant, never
+/// extend it past the lease TTL. Lets an operator (or a disposable
+/// verification run, #16) prove expiry denial without waiting out
+/// the full TTL; invalid values fall back to the default.
+pub const WORKER_GRANT_TTL_ENV: &str = "KRINO_RELAY_WORKER_TTL_MS";
+
+pub(crate) fn parse_worker_grant_ttl_ms(raw: Option<&str>) -> i64 {
+    raw.and_then(|v| v.trim().parse::<i64>().ok())
+        .map(|v| v.clamp(1_000, super::leases::LEASE_TTL_MS))
+        .unwrap_or(super::leases::LEASE_TTL_MS)
+}
+
 impl WorkerGrant {
     pub fn new(session_id: &str, run_id: i64, project_id: i64) -> Self {
+        let ttl = parse_worker_grant_ttl_ms(
+            std::env::var(WORKER_GRANT_TTL_ENV).ok().as_deref(),
+        );
         Self {
             lease_id: new_uuid(),
             session_id: session_id.into(),
             run_id,
             project_id,
-            expires_at: now_ms() + super::leases::LEASE_TTL_MS,
+            expires_at: now_ms() + ttl,
             opencode_read_only: None,
         }
     }
@@ -291,6 +306,17 @@ mod tests {
         assert!(req.validate().is_ok());
         req.argv.clear();
         assert!(req.validate().is_err());
+    }
+
+    #[test]
+    fn worker_grant_ttl_override_only_shortens() {
+        let full = super::super::leases::LEASE_TTL_MS;
+        assert_eq!(parse_worker_grant_ttl_ms(None), full);
+        assert_eq!(parse_worker_grant_ttl_ms(Some("junk")), full);
+        assert_eq!(parse_worker_grant_ttl_ms(Some("30000")), 30_000);
+        assert_eq!(parse_worker_grant_ttl_ms(Some("1")), 1_000, "floor keeps a grant usable");
+        assert_eq!(parse_worker_grant_ttl_ms(Some("999999999")), full, "never extends");
+        assert_eq!(parse_worker_grant_ttl_ms(Some("-5")), 1_000);
     }
 
     #[test]

@@ -1,6 +1,9 @@
-# Krino #13 relay pairing (MuseX lane, MuseD cross-review).
+# Krino #13 relay pairing + #16 scope/revocation (MuseX author,
+# MuseD cross-review).
 # Two isolated worker containers on one GitHub runner paired to a
-# loopback desk: restart, disconnect/reconnect, selective revocation.
+# loopback desk: two-project scope denials with audit receipts,
+# grant expiry, restart, disconnect/reconnect, mid-run revocation
+# with the unrelated pairing as positive control.
 # Disposable credentials local to the run, never printed; pushes
 # nothing, needs no secrets, contents:read.
 name: relay-pairing
@@ -25,5 +28,5 @@ jobs:
       - name: Build krino and krino-relay from this SHA
         run: cargo build --locked --bins --examples
 
-      - name: Pair two isolated container workers
+      - name: Pair two isolated container workers; verify scope, expiry, revocation
         run: python3 tests/relay_containers.py

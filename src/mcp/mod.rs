@@ -53,6 +53,24 @@ const RELAY_WORKER_TOOLS: &[&str] = &[
     "set_attention", "clear_attention",
 ];
 
+/// Every tool name Krino itself defines. Audit receipts for denied
+/// worker calls may name the tool only when it is one of these: the
+/// requested name is worker-controlled, so anything else (arbitrary
+/// text, other-project names, very long strings) is logged as
+/// `unknown` and never reaches the desk audit log verbatim.
+const KNOWN_TOOLS: &[&str] = &[
+    "state", "start_session", "delegate", "take_mission", "update", "report", "handoff",
+    "claim", "release", "message", "messages", "remember", "recall",
+    "create_session", "list_sessions", "get_session", "get_session_output", "delete_session",
+    "set_attention", "clear_attention", "list_schedules", "set_schedule", "remove_schedule",
+    "get_workflow", "update_progress", "publish_questions", "read_answers",
+    "settle_questions", "withdraw_question", "request_approval", "read_approval", "api",
+];
+
+fn audit_tool_name(name: &str) -> &str {
+    if KNOWN_TOOLS.contains(&name) { name } else { "unknown" }
+}
+
 pub(crate) fn handle_relay_worker(
     app: &Shared, session: &str, run: i64, project: i64, request: Value,
 ) -> Result<Value> {
@@ -70,6 +88,13 @@ pub(crate) fn handle_relay_worker(
             || me.state == "stopped" || Store::is_assistant_session_in(&db, &me)?
             || task.as_ref().map_or(me.workspace_id, |t| t.workspace_id) != project
             || task.as_ref().is_some_and(|t| t.owner_session.as_deref() != Some(session)) {
+            // Denied worker calls leave an audit receipt (#16). Known
+            // tool name only — never arguments, which may name other
+            // projects, and never the raw worker-supplied name. A
+            // failed audit write never turns a denial into an allow.
+            let name = audit_tool_name(request["params"]["name"].as_str().unwrap_or_default());
+            let _ = Store::audit_in(&db, session, "worker.denied", session,
+                &format!("run {run} project {project}: authorization no longer matches ({name})"));
             return Err(conflict("RUN_CHANGED", "Worker authorization no longer matches this run"));
         }
         task.map(|t| t.id)
@@ -85,12 +110,29 @@ pub(crate) fn handle_relay_worker(
             || args.get("parent").is_some_and(|id| !id.is_null() && wrong_task(id))
             || ["project", "workspace", "project_id", "workspace_id", "run_id", "session_id"].iter().any(|k| args.get(k).is_some()) {
             let denied = Error::new(403, "NOT_ALLOWED", "This worker can only use authorized tools for its current mission and project");
+            let _ = app.store.audit(session, "worker.denied", session,
+                &format!("run {run} project {project}: out-of-scope tool call ({})", audit_tool_name(name)));
             return Ok(json!({"jsonrpc":"2.0","id":request["id"],"result":tool_error(denied)}));
         }
     }
     let list = method == "tools/list";
+    let tool_name = if method == "tools/call" {
+        request["params"]["name"].as_str().unwrap_or_default().to_owned()
+    } else {
+        String::new()
+    };
     let bound = Bound::Native { session: session.to_owned(), run };
     let mut result = handle(app, bound, request).ok_or_else(|| bad("Missing worker request id"))?;
+    // Denials raised downstream (cross-project message/delegate)
+    // get the same receipt; ordinary tool errors do not.
+    if !tool_name.is_empty() && result["result"]["isError"] == json!(true) {
+        let text = result["result"]["content"][0]["text"].as_str().unwrap_or_default();
+        let code = text.split(':').next().unwrap_or_default();
+        if matches!(code, "NOT_ALLOWED" | "NOT_YOURS" | "ADDON_REQUIRED") {
+            let _ = app.store.audit(session, "worker.denied", session,
+                &format!("run {run} project {project}: {code} tool call ({})", audit_tool_name(&tool_name)));
+        }
+    }
     if list {
         if let Some(tools) = result["result"]["tools"].as_array_mut() {
             tools.retain(|t| t["name"].as_str().is_some_and(|name| RELAY_WORKER_TOOLS.contains(&name)));
