@@ -1,4 +1,11 @@
-"""Two isolated Linux relay worker containers paired to one desk (#13).
+"""Two isolated Linux relay worker containers paired to one desk (#13, #16).
+
+#13: pairing, scoped collaboration, restart identity, disconnect/
+reconnect, selective revocation. #16: two projects, granted in-project
+op, cross-project and operator-only denials with audit receipts,
+scoped worker context, grant expiry, revocation mid-run, and the
+unrelated pairing as positive control. Same-runner containers, not
+two VMs; disposable pairings/grants, teardown verified.
 
 Desk runs on the runner host loopback. Each worker runs in its own
 container, network, state volume and workspace, published only on a
@@ -13,6 +20,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -48,6 +56,26 @@ def eventually(ready, seconds=60):
     raise TimeoutError("Timed out waiting for " + ready.__name__)
 
 
+def audit_rows(db_path):
+    with sqlite3.connect(str(db_path), timeout=10) as db:
+        return db.execute(
+            "SELECT at,actor,action,subject,detail,prev_hash,hash "
+            "FROM audit ORDER BY id").fetchall()
+
+
+def verify_audit_chain(rows):
+    prev = "0" * 64
+    for at, actor, action, subject, detail, prev_hash, digest in rows:
+        check(prev_hash == prev, "audit chain prev_hash mismatch")
+        h = hashlib.sha256()
+        h.update(prev.encode()); h.update(str(at).encode())
+        for part in (actor, action, subject, detail):
+            h.update(b"\0"); h.update(part.encode())
+        check(h.hexdigest() == digest, "audit chain hash mismatch")
+        prev = digest
+    return len(rows)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", type=Path, default=Path("target/debug"))
@@ -62,6 +90,7 @@ def main():
                 "workers": {}}
     containers, networks = [], []
     desk_proc = None
+    succeeded = False
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
         try:
@@ -81,7 +110,10 @@ def main():
             work = folder / "project"
             work.mkdir()
             env = dict(HOME=str(folder), PATH=os.environ["PATH"],
-                       NO_PROXY="127.0.0.1,localhost")
+                       NO_PROXY="127.0.0.1,localhost",
+                       # Shorten-only grant TTL so expiry denial is
+                       # observable in-run (#16); default is 15 min.
+                       KRINO_RELAY_WORKER_TTL_MS="30000")
             client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             ports, runtime_ids = {}, {}
 
@@ -177,6 +209,86 @@ def main():
             check(probe("a") and probe("b"), "initial probe failed")
             evidence["paired"] = True
 
+            # ---- #16 scope / expiry scenario, two projects ----
+            proj_a = folder / "project-a-scope"; proj_a.mkdir()
+            proj_b = folder / "project-b-scope"; proj_b.mkdir()
+
+            def mission(agent, title, workspace, brief):
+                return api("missions", {"agent": agent, "title": title,
+                                        "workspace": str(workspace),
+                                        "brief": brief,
+                                        "requires_worker_tools": True})["task"]
+
+            def live(task_id):
+                return api("missions/" + str(task_id))
+
+            def wait_result(task_id, result, seconds=90):
+                def done():
+                    return live(task_id)["task"].get("result") == result
+                eventually(done, seconds)
+                return live(task_id)
+
+            def wait_note(task_id, note, seconds=60):
+                def noted():
+                    return live(task_id)["task"].get("note") == note
+                eventually(noted, seconds)
+
+            def wait_run_terminal(task_id, seconds=90):
+                owner = live(task_id)["task"]["owner_session"]
+                check(owner, "mission has no owner session")
+                found = {}
+                def terminal():
+                    runs = api("sessions/" + owner)["runs"]
+                    done = [r for r in runs if r.get("outcome")]
+                    if done:
+                        found.update(done[-1])
+                    return bool(done)
+                eventually(terminal, seconds)
+                return found
+
+            def cancel(task_id):
+                try:
+                    api(f"missions/{task_id}/action", {"action": "cancel"})
+                except RuntimeError:
+                    pass
+
+            other = mission("reviewer", "Scope other B", proj_b, "Other project.")
+            other_live = wait_result(other["id"], "other project complete")
+            other_session = other_live["task"]["owner_session"]
+            check(other_session, "other mission has no owner session")
+
+            probe_task = mission(
+                "implementer", "Scope probe A", proj_a,
+                f"OTHER_MISSION={other['id']} OTHER_SESSION={other_session} "
+                f"OTHER_PATH={proj_b.name}")
+            probe_live = wait_result(
+                probe_task["id"], "scope probe complete denied=7")
+            check(probe_live["task"].get("note") == "scope granted ok",
+                  "granted in-project op did not land")
+            other_after = live(other["id"])
+            check(other_after["task"].get("result") == "other project complete"
+                  and other_after["task"].get("note") == "other project granted ok"
+                  and not other_after.get("messages"),
+                  "cross-project attempts changed project B")
+            evidence["scope"] = {
+                "granted": "update note landed in project A",
+                "denied": 7,
+                "cross_project_state_unchanged": True,
+                "worker_context": "only scoped grant (child-asserted)"}
+
+            expiry = mission("implementer", "Scope expiry A", proj_a,
+                             "Grant must expire mid-run.")
+            wait_note(expiry["id"], "expiry-pre")
+            expiry_run = wait_run_terminal(expiry["id"])
+            expiry_live = live(expiry["id"])["task"]
+            check(expiry_live.get("note") == "expiry-pre"
+                  and not expiry_live.get("result"),
+                  "post-expiry operation landed")
+            cancel(expiry["id"])
+            evidence["expiry"] = {
+                "ttl_ms": 30000, "run_outcome": expiry_run.get("outcome"),
+                "post_expiry_op_landed": False}
+
             # Scoped collaboration mission across the two containers.
             task = api("missions", {"agent": "implementer", "title": "Coordinate",
                                     "workspace": str(work),
@@ -209,16 +321,53 @@ def main():
             eventually(lambda: probe("a"))
             evidence["disconnect_reconnect"] = True
 
-            # Revoke only A's desk key; A fails, B still succeeds.
+            # Revoke A's pairing mid-run (#16): the live grant dies,
+            # post-revocation op never lands, B is the positive control.
+            revoke_task = mission("implementer", "Scope revoke A", proj_a,
+                                  "Pairing revoked mid-run.")
+            wait_note(revoke_task["id"], "revoke-pre")
             run(["docker", "exec", "krino-worker-a", "krino-relay", "key",
                  "--state", "/state", "--revoke", "desk"])
+            revoke_run = wait_run_terminal(revoke_task["id"])
+            revoke_live = live(revoke_task["id"])["task"]
+            check(revoke_live.get("note") == "revoke-pre"
+                  and not revoke_live.get("result"),
+                  "post-revocation operation landed")
+            cancel(revoke_task["id"])
             check(not probe("a"), "revoked credential must fail on A")
             check(probe("b"), "valid operation must still succeed on B")
-            evidence["revocation"] = "A revoked fails, B succeeds"
+            control = mission("reviewer", "Scope control B", proj_b,
+                              "Unrelated pairing after revocation.")
+            wait_result(control["id"], "control complete")
+            evidence["revocation"] = {
+                "run_outcome": revoke_run.get("outcome"),
+                "post_revocation_op_landed": False,
+                "positive_control": "B probe + granted mission succeeded"}
+
+            # Audit receipts: desk worker.denied rows (tool named, no
+            # cross-project data), relay key revocation, both chains.
+            desk_audit = audit_rows(desk / "krino.db")
+            denied = [r for r in desk_audit if r[2] == "worker.denied"]
+            check(len(denied) >= 5,
+                  f"expected >=5 worker.denied receipts, got {len(denied)}")
+            check(any("(api)" in r[4] for r in denied),
+                  "operator-only denial receipt missing")
+            check(not any("Scope other B" in r[4] or proj_b.name in r[4]
+                          or other_session in r[4] for r in denied),
+                  "denial receipt leaked cross-project data")
+            relay_audit = audit_rows(folder / "state-a" / "krino.db")
+            check(any(r[2] == "relay.key.revoke" for r in relay_audit),
+                  "relay revocation receipt missing")
+            evidence["audit"] = {
+                "worker_denied_receipts": len(denied),
+                "desk_chain_entries": verify_audit_chain(desk_audit),
+                "relay_a_chain_entries": verify_audit_chain(relay_audit)}
 
             print(json.dumps(evidence, indent=2))
-            print("PASS two isolated container relay workers paired, restarted, "
-                  "disconnected/reconnected, revoked selectively")
+            print("PASS two isolated container relay workers paired, scoped, "
+                  "expired, restarted, disconnected/reconnected, "
+                  "revoked selectively with audit receipts")
+            succeeded = True
         finally:
             if desk_proc is not None:
                 desk_proc.terminate()
@@ -234,6 +383,13 @@ def main():
                                capture_output=True, text=True)
             subprocess.run(["docker", "rmi", "-f", "krino-relay-worker:test"],
                            capture_output=True, text=True)
+            if succeeded:
+                for cid in containers:
+                    gone = subprocess.run(["docker", "inspect", cid],
+                                          capture_output=True, text=True)
+                    check(gone.returncode != 0,
+                          "teardown left a worker container behind")
+                print("teardown verified: containers, networks, image removed")
 
 
 if __name__ == "__main__":

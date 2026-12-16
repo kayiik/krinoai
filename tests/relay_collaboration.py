@@ -13,20 +13,31 @@ import urllib.request
 
 
 CHILD = '''#!/usr/bin/env python3
-import json, os, sys, urllib.request
+# Fake relay CLI. Collaboration titles prove scoped delegation (#13);
+# Scope titles prove grant scope/expiry/revocation (#16) through the
+# normal worker interface only.
+import json, os, sys, time, urllib.error, urllib.request
 from pathlib import Path
-sys.stdin.readline()
+sys.stdin.readline()  # mission line; brief arrives via state
 client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-def tool(name, **args):
-    body = dict(id=1, jsonrpc="2.0", method="tools/call", params=dict(name=name, arguments=args))
+def rpc(method, params=None, bearer=None):
+    body = dict(id=1, jsonrpc="2.0", method=method, params=params or {})
     req = urllib.request.Request(os.environ["KRINO_MCP_URL"], json.dumps(body).encode(), headers={
-        "Content-Type":"application/json", "Authorization":"Bearer "+os.environ["KRINO_MCP_TOKEN"]})
+        "Content-Type":"application/json",
+        "Authorization":"Bearer "+(bearer or os.environ["KRINO_MCP_TOKEN"])})
     with client.open(req,timeout=15) as res:
-        data=json.load(res)["result"]
+        return json.load(res)["result"]
+def tool(name, **args):
+    data = rpc("tools/call", dict(name=name, arguments=args))
     if data["isError"]: raise RuntimeError(data["content"][0]["text"])
     return data["content"][0]["text"]
+def denied(name, **args):
+    data = rpc("tools/call", dict(name=name, arguments=args))
+    if not data["isError"]: raise RuntimeError("expected denial: "+name)
+    return data["content"][0]["text"]
 mission = json.loads(tool("state"))["mission"]
-if mission["title"] == "Coordinate":
+title = mission["title"]
+if title == "Coordinate":
     if mission.get("subtasks"):
         if "review complete" not in str(mission["subtasks"]): raise RuntimeError("Missing independent result")
         tool("report",result="review incorporated")
@@ -34,9 +45,75 @@ if mission["title"] == "Coordinate":
         tool("update",note="Sending candidate")
         made=json.loads(tool("delegate",missions=[dict(title="Check candidate",agent="reviewer",brief="Inspect revision")]))
         tool("message",to=made["created"][0]["code"],subject="Review",body="Check the exact revision")
-elif mission["title"] == "Check candidate":
+elif title == "Check candidate":
     if Path.cwd().name != "work-b": raise RuntimeError("Wrong reviewer host")
     tool("report",result="review complete")
+elif title == "Scope other B":
+    tool("update",note="other project granted ok")
+    tool("report",result="other project complete")
+elif title == "Scope control B":
+    tool("update",note="control granted ok")
+    tool("report",result="control complete")
+elif title in ("Scope expiry A", "Scope revoke A"):
+    kind = "expiry" if "expiry" in title else "revoke"
+    tool("update",note=kind+"-pre")
+    time.sleep(45)
+    # Grant must be dead by now: expiry elapsed, or pairing revoked
+    # while sleeping. A success here is the failure this proves.
+    try:
+        tool("update",note=kind+"-post-should-not-land")
+    except Exception:
+        print(kind+" post-grant call denied")
+    else:
+        raise RuntimeError(kind+" grant still worked after it should have died")
+elif title == "Scope probe A":
+    kv = dict(t.split("=",1) for t in mission.get("brief","").split() if "=" in t)
+    other = int(kv["OTHER_MISSION"]); other_session = kv["OTHER_SESSION"]
+    # Worker context exposes only its scoped grant.
+    token = os.environ["KRINO_MCP_TOKEN"]
+    if not token.startswith("krino_worker_"): raise RuntimeError("unexpected worker credential kind")
+    if not os.environ["KRINO_MCP_URL"].startswith("http://127.0.0.1:"): raise RuntimeError("worker MCP not loopback")
+    leaked = [k for k in os.environ if k.startswith("KRINO_WORKER_")
+              or k in ("KRINO_RELAY_KEY","GH_TOKEN","GITHUB_TOKEN")]
+    if leaked: raise RuntimeError("ambient credentials in worker context: "+str(leaked))
+    cfg = json.loads(os.environ["OPENCODE_CONFIG_CONTENT"])
+    if set(cfg.get("mcp", {})) != {"krino"}: raise RuntimeError("worker config exposes more than krino MCP")
+    if cfg["mcp"]["krino"]["headers"]["Authorization"] != "Bearer "+token:
+        raise RuntimeError("worker config credential mismatch")
+    tools = rpc("tools/list")["tools"]
+    names = {t["name"] for t in tools}
+    worker_tools = {"state","update","delegate","message","messages","report","claim","release",
+                    "publish_questions","read_answers","settle_questions","withdraw_question",
+                    "set_attention","clear_attention"}
+    if not names <= worker_tools: raise RuntimeError("operator/host tools exposed: "+str(names-worker_tools))
+    if any("session" in t.get("inputSchema",{}).get("properties",{}) for t in tools):
+        raise RuntimeError("worker tool schema exposes a session selector")
+    try:
+        rpc("ping", bearer="krino_worker_foreign")
+        raise RuntimeError("foreign worker credential accepted")
+    except urllib.error.HTTPError as e:
+        if e.code != 401: raise
+    # Own state only: no other-project title/path/session.
+    state = json.loads(tool("state"))
+    state.get("mission",{}).pop("brief",None)
+    raw = json.dumps(state)
+    for marker in ("Scope other B", kv["OTHER_PATH"], other_session):
+        if marker in raw: raise RuntimeError("cross-project data in worker state: "+marker)
+    # Granted in-project operation succeeds.
+    tool("update",note="scope granted ok")
+    # Cross-project and operator-only attempts are denied.
+    attempts = [
+        ("state", dict(mission=other)),
+        ("state", dict(session=other_session)),
+        ("message", dict(to="T-"+str(other),subject="probe",body="cross-project")),
+        ("delegate", dict(missions=[dict(title="escape",workspace="/")])),
+        ("delegate", dict(missions=[dict(title="escape",depends_on=[other])])),
+        ("api", dict(method="GET",path="/api/desk")),
+        ("start_session", dict(workspace="/")),
+    ]
+    for name, args in attempts:
+        denied(name, **args)
+    tool("report",result="scope probe complete denied="+str(len(attempts)))
 else:
     raise RuntimeError("Unexpected mission")
 print("Ordinary stdout must never become a mission report")

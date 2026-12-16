@@ -70,6 +70,13 @@ pub(crate) fn handle_relay_worker(
             || me.state == "stopped" || Store::is_assistant_session_in(&db, &me)?
             || task.as_ref().map_or(me.workspace_id, |t| t.workspace_id) != project
             || task.as_ref().is_some_and(|t| t.owner_session.as_deref() != Some(session)) {
+            // Denied worker calls leave an audit receipt (#16). Tool
+            // name only — never arguments, which may name other
+            // projects. A failed audit write never turns a denial
+            // into an allow.
+            let name = request["params"]["name"].as_str().unwrap_or_default();
+            let _ = Store::audit_in(&db, session, "worker.denied", session,
+                &format!("run {run} project {project}: authorization no longer matches ({name})"));
             return Err(conflict("RUN_CHANGED", "Worker authorization no longer matches this run"));
         }
         task.map(|t| t.id)
@@ -85,12 +92,29 @@ pub(crate) fn handle_relay_worker(
             || args.get("parent").is_some_and(|id| !id.is_null() && wrong_task(id))
             || ["project", "workspace", "project_id", "workspace_id", "run_id", "session_id"].iter().any(|k| args.get(k).is_some()) {
             let denied = Error::new(403, "NOT_ALLOWED", "This worker can only use authorized tools for its current mission and project");
+            let _ = app.store.audit(session, "worker.denied", session,
+                &format!("run {run} project {project}: out-of-scope tool call ({name})"));
             return Ok(json!({"jsonrpc":"2.0","id":request["id"],"result":tool_error(denied)}));
         }
     }
     let list = method == "tools/list";
+    let tool_name = if method == "tools/call" {
+        request["params"]["name"].as_str().unwrap_or_default().to_owned()
+    } else {
+        String::new()
+    };
     let bound = Bound::Native { session: session.to_owned(), run };
     let mut result = handle(app, bound, request).ok_or_else(|| bad("Missing worker request id"))?;
+    // Denials raised downstream (cross-project message/delegate)
+    // get the same receipt; ordinary tool errors do not.
+    if !tool_name.is_empty() && result["result"]["isError"] == json!(true) {
+        let text = result["result"]["content"][0]["text"].as_str().unwrap_or_default();
+        let code = text.split(':').next().unwrap_or_default();
+        if matches!(code, "NOT_ALLOWED" | "NOT_YOURS" | "ADDON_REQUIRED") {
+            let _ = app.store.audit(session, "worker.denied", session,
+                &format!("run {run} project {project}: {code} tool call ({tool_name})"));
+        }
+    }
     if list {
         if let Some(tools) = result["result"]["tools"].as_array_mut() {
             tools.retain(|t| t["name"].as_str().is_some_and(|name| RELAY_WORKER_TOOLS.contains(&name)));

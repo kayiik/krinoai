@@ -203,6 +203,21 @@ print("Waiting for the child")
     ).unwrap();
     let inbox = r.store.unread_mail(&r.store.session(&sid).unwrap(), false).unwrap();
     assert!(!json!(inbox).to_string().contains("foreign-body"));
+    // Denied out-of-scope calls leave audit receipts (#16) that name
+    // the tool but never the other project's data.
+    let denied: Vec<String> = {
+        let db = r.store.db();
+        let mut st = db.prepare(
+            "SELECT detail FROM audit WHERE action='worker.denied' AND actor=?1 ORDER BY id",
+        ).unwrap();
+        st.query_map([&sid], |row| row.get(0)).unwrap()
+            .collect::<std::result::Result<_, _>>().unwrap()
+    };
+    assert!(denied.len() >= 5, "expected receipts for denied calls: {denied:?}");
+    assert!(denied.iter().any(|d| d.contains("(api)")), "{denied:?}");
+    assert!(!denied.join(" ").contains("private-title")
+        && !denied.join(" ").contains("secret-project"), "{denied:?}");
+    assert!(r.store.verify_audit().unwrap().is_ok());
     assert!(
         crate::mcp::handle_relay_worker(
             &app,
