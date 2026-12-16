@@ -348,8 +348,8 @@ def main():
             # cross-project data), relay key revocation, both chains.
             desk_audit = audit_rows(desk / "krino.db")
             denied = [r for r in desk_audit if r[2] == "worker.denied"]
-            check(len(denied) >= 5,
-                  f"expected >=5 worker.denied receipts, got {len(denied)}")
+            check(len(denied) >= 7,
+                  f"expected >=7 worker.denied receipts, got {len(denied)}")
             check(any("(api)" in r[4] for r in denied),
                   "operator-only denial receipt missing")
             check(not any("Scope other B" in r[4] or proj_b.name in r[4]
@@ -389,7 +389,7 @@ def main():
                                           capture_output=True, text=True)
                     check(gone.returncode != 0,
                           "teardown left a worker container behind")
-                print("teardown verified: containers, networks, image removed")
+                print("teardown verified: worker containers removed")
 
 
 if __name__ == "__main__":

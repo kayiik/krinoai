@@ -157,6 +157,9 @@ assert "private-title" not in raw and "private-session" not in raw and "secret-p
 assert json.loads(raw)["mission"]["title"] == "Relay worker"
 tool("api", True, method="GET", path="/api/desk")
 tool("start_session", True, workspace="/")
+# Negative control: a worker-controlled tool name carrying markers
+# must not be copied into the audit receipt.
+tool("private-title/secret-project", True)
 tool("state", True, session="wrong")
 tool("state", True, mission=OTHER_TASK)
 tool("message", True, to=OTHER_SESSION, subject="private", body="wrong")
@@ -215,6 +218,8 @@ print("Waiting for the child")
     };
     assert!(denied.len() >= 5, "expected receipts for denied calls: {denied:?}");
     assert!(denied.iter().any(|d| d.contains("(api)")), "{denied:?}");
+    assert!(denied.iter().any(|d| d.contains("(unknown)")),
+        "marker-carrying tool name must be logged as unknown: {denied:?}");
     assert!(!denied.join(" ").contains("private-title")
         && !denied.join(" ").contains("secret-project"), "{denied:?}");
     assert!(r.store.verify_audit().unwrap().is_ok());

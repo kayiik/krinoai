@@ -1,5 +1,5 @@
 # Krino #13 relay pairing + #16 scope/revocation (MuseX author,
-# MuseD cross-review; #16 prep until #15 formally closes).
+# MuseD cross-review).
 # Two isolated worker containers on one GitHub runner paired to a
 # loopback desk: two-project scope denials with audit receipts,
 # grant expiry, restart, disconnect/reconnect, mid-run revocation
