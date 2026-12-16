@@ -60,3 +60,13 @@ edits and expects two deliberate errors. Register all project paths before
 dispatch. Adding projects during launch can change the approval context and
 put work on hold. Keep the approval check enabled. The test sets the desk
 concurrency limit to match the number of disposable workers.
+
+## Repeatable two-container pairing check
+
+`tests/relay_containers.py` recreates an independent pair for #16/#17:
+desk on host loopback, two worker containers with separate networks,
+state volumes, workspaces, keys and certificates, published only on
+distinct loopback ports. It proves pairing, scoped collaboration,
+restart identity, disconnect/reconnect and selective revocation, then
+removes all disposable resources. CI runs it as the `relay-pairing`
+workflow on staging PRs/pushes and manual dispatch.

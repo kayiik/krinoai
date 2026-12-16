@@ -1,0 +1,29 @@
+# Krino #13 relay pairing (MuseX lane, MuseD cross-review).
+# Two isolated worker containers on one GitHub runner paired to a
+# loopback desk: restart, disconnect/reconnect, selective revocation.
+# Disposable credentials local to the run, never printed; pushes
+# nothing, needs no secrets, contents:read.
+name: relay-pairing
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [staging]
+  push:
+    branches: [staging]
+
+permissions:
+  contents: read
+
+jobs:
+  pair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build krino and krino-relay from this SHA
+        run: cargo build --locked --bins --examples
+
+      - name: Pair two isolated container workers
+        run: python3 tests/relay_containers.py
