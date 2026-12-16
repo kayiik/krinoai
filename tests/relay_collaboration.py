@@ -39,10 +39,12 @@ def rpc(method, params=None, bearer=None):
     with client.open(req,timeout=15) as res:
         return json.load(res)["result"]
 # Mail reaches a live run on its next Krino call, piggybacked on ANY
-# tool result (agent_messages on JSON, a "Messages from your team:"
-# suffix on text, messages on the messages tool) and is then marked
-# read. Collect it in tool() itself, or an update/message call that
-# happens to carry the reply would silently drop it.
+# tool result (inbox on state, agent_messages on other JSON, a
+# "Messages from your team:" suffix on text, messages on the
+# messages tool) and is then marked read. Collect it in tool()
+# itself, or a state/update/message call that happens to carry the
+# reply would silently drop it (B's first state() consumed A's
+# review request into inbox that way, deadlocking the exchange).
 inbox = []
 def collect(mail):
     for item in mail or []:
@@ -60,6 +62,7 @@ def tool(name, **args):
         parsed = None
     if isinstance(parsed, dict):
         collect(parsed.get("agent_messages"))
+        collect(parsed.get("inbox"))
         if name == "messages": collect(parsed.get("messages"))
     marker = "Messages from your team:\\n"
     if marker in text:
