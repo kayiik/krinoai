@@ -27,7 +27,7 @@ CHILD = '''#!/usr/bin/env python3
 # (#17); Scope titles prove grant scope/expiry/revocation (#16)
 # through the normal worker interface only. No model inference: this
 # script is the whole "CLI" and its authorized model is scripted-free.
-import json, os, sys, time, urllib.error, urllib.request
+import hashlib, json, os, sys, time, urllib.error, urllib.request, zlib
 from pathlib import Path
 sys.stdin.readline()  # mission line; brief arrives via state
 client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -214,6 +214,49 @@ elif title == "Scope probe A":
     for name, args in attempts:
         denied(name, **args)
     tool("report",result="scope probe complete denied="+str(len(attempts)))
+elif title in ("Delivery implement", "Delivery review"):
+    # #18 seeded-defect delivery: A commits calc.py (defect first,
+    # corrected on the repair round; always defect in budget mode),
+    # B read-only reviews the exact committed content. Manual git
+    # objects: the slim worker image has no git binary.
+    repo = Path("/delivery")
+    def head_sha():
+        ref = (repo/".git/HEAD").read_text().strip().split(" ",1)[1]
+        return (repo/".git"/ref).read_text().strip(), ref
+    def git_obj(kind, payload):
+        raw = kind.encode()+b" "+str(len(payload)).encode()+b"\0"+payload
+        sha = hashlib.sha1(raw).hexdigest()
+        obj = repo/".git/objects"/sha[:2]/sha[2:]
+        obj.parent.mkdir(parents=True, exist_ok=True)
+        if not obj.exists(): obj.write_bytes(zlib.compress(raw))
+        return sha
+    if title == "Delivery implement":
+        mode = mission.get("brief","").split("MODE=")[1].split()[0]
+        count_file = Path.cwd()/("delivery-count-"+mode)
+        round_no = int(count_file.read_text())+1 if count_file.exists() else 1
+        count_file.write_text(str(round_no))
+        defect = mode == "budget" or round_no == 1
+        body = "def add(a, b):\n    return a "+("-" if defect else "+")+" b\n"
+        (repo/"calc.py").write_text(body)
+        entries = []
+        for name in ("README.md", "calc.py"):
+            blob = git_obj("blob", (repo/name).read_bytes())
+            entries.append(b"100644 "+name.encode()+b"\0"+bytes.fromhex(blob))
+        tree = git_obj("tree", b"".join(entries))
+        parent, ref = head_sha()
+        ident = b"Fixture <fixture@example.invalid> 1700000000 +0000"
+        commit = git_obj("commit", b"tree "+tree.encode()+b"\nparent "+parent.encode()
+            +b"\nauthor "+ident+b"\ncommitter "+ident+b"\n\ndelivery round\n")
+        (repo/".git"/ref).write_text(commit+"\n")
+        tool("report", result=json.dumps({"commit_sha": commit,
+            "evidence": "calc.py committed round "+str(round_no)}))
+    else:
+        sha, _ = head_sha()
+        ok = "return a + b" in (repo/"calc.py").read_text()
+        tool("report", result=json.dumps({"commit_sha": sha,
+            "verdict": "approve" if ok else "request_changes",
+            "evidence": "calc.py inspected at exact commit; add() "
+                + ("correct" if ok else "subtracts instead of adding")}))
 else:
     raise RuntimeError("Unexpected mission")
 print("Ordinary stdout must never become a mission report")

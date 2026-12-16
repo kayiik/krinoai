@@ -114,6 +114,8 @@ def main():
             desk = folder / "desk-state"
             work = folder / "project"
             work.mkdir()
+            delivery = folder / "delivery"
+            delivery.mkdir()
             env = dict(HOME=str(folder), PATH=os.environ["PATH"],
                        NO_PROXY="127.0.0.1,localhost",
                        # Shorten-only grant TTL so expiry denial is
@@ -144,6 +146,7 @@ def main():
                            "--network", net,
                            "-p", f"127.0.0.1:{port}:7879",
                            "-v", f"{state}:/state", "-v", f"{wdir}:/work-{label}",
+                           "-v", f"{delivery}:/delivery",
                            "-e", "HOME=/state",
                            "krino-relay-worker:test", "krino-relay", "serve",
                            "--tls", "--bind", "0.0.0.0", "--port", "7879",
@@ -310,6 +313,149 @@ def main():
                 api, task["id"], folder / "work-b" / ARTIFACT)
             evidence.update(verify_direct_and_unsupported(
                 api, work, "box-b", "/usr/local/bin/worker.py"))
+
+
+            # ---- #18 live seeded-defect delivery workflow ----
+            # A implements+commits in the shared repo, trusted script
+            # verifies on the host, B read-only reviews exact commit,
+            # verified-delivery gate decides. Repair run: rejection ->
+            # corrected commit -> fresh tests -> approval; changed and
+            # dirty tree fail the gate. Budget run: two rejected rounds
+            # pause at the gate with one actionable decision.
+            def git(*args):
+                return run(["git", "-C", str(delivery), "-c",
+                            "user.name=Fixture", "-c",
+                            "user.email=fixture@example.invalid", *args]).stdout.strip()
+            (delivery / "README.md").write_text("delivery fixture\n")
+            git("init", "-q"); git("add", "README.md")
+            git("commit", "-qm", "base")
+            verifier = folder / "verify_delivery.py"
+            verifier.write_text(
+                "import json, subprocess, sys\n"
+                "repo = sys.argv[1]\n"
+                "subprocess.run(['git','-C',repo,'add','-A'],check=True)\n"
+                "sha = subprocess.check_output(['git','-C',repo,'rev-parse','HEAD'],text=True).strip()\n"
+                "sys.path.insert(0, repo)\n"
+                "import calc\n"
+                "ok = calc.add(2, 3) == 5\n"
+                "print(json.dumps({'commit_sha': sha, 'passed': 1 if ok else 0,"
+                " 'failed': 0 if ok else 1}))\n")
+
+            def delivery_run(mode, max_attempts):
+                steps = [
+                    {"key": "implement", "kind": "task", "role": "implementer",
+                     "title": "Delivery implement", "brief": f"MODE={mode} commit calc.py",
+                     "done_when": "commit reported", "depends_on": []},
+                    {"key": "local-test", "kind": "script",
+                     "command": sys.executable,
+                     "args": [str(verifier), str(delivery)],
+                     "timeout_seconds": 30, "depends_on": ["implement"]},
+                    {"key": "independent-review", "kind": "task",
+                     "role": "reviewer", "title": "Delivery review",
+                     "brief": "Review exact committed calc.py",
+                     "done_when": "verdict reported",
+                     "depends_on": ["local-test"], "permissions": "read-only"},
+                    {"key": "delivery-gate", "kind": "gate",
+                     "depends_on": ["independent-review"],
+                     "prompt": "Approve delivery?",
+                     "artifact_input": "steps.independent-review",
+                     "send_back_targets": ["implement"],
+                     "gate_policy": {"evaluator": "operator",
+                                     "route_back_to": ["implement"],
+                                     "rule": {"kind": "verified_delivery"}}}]
+                definition = {"version": 2, "steps": steps,
+                              "max_attempts": max_attempts}
+                wf = api("workflows", {"name": f"Delivery {mode}",
+                                       "definition": definition})["workflow"]
+                stored = api(f"workflows/{wf['id']}")["workflow"]
+                body = {"workspace": str(delivery), "inputs": {},
+                        "request_id": f"delivery-{mode}",
+                        "script_trust": {"workspace": str(delivery),
+                                         "revision": stored["revision"],
+                                         "definition": stored["definition"]}}
+                return api(f"workflows/{wf['id']}/runs", body)["run"]["id"]
+
+            def run_steps(rid):
+                return api(f"workflow-runs/{rid}")["run"]
+
+            def latest(rid, key):
+                rows = [x for x in run_steps(rid)["steps"]
+                        if x["step_key"] == key]
+                return max(rows, key=lambda x: x["generation"])
+
+            def wait_gate(rid, generation):
+                found = {}
+                def gated():
+                    gate = latest(rid, "delivery-gate")
+                    if gate["status"] == "gate" and gate["generation"] == generation:
+                        found.update(gate); return True
+                    return False
+                eventually(gated, 120)
+                return found
+
+            def decide(rid, gate, action, **kw):
+                return api(f"workflow-runs/{rid}/gates/delivery-gate",
+                           {"decision_id": gate["decision_id"],
+                            "action": action, **kw})
+
+            def decide_fails(rid, gate, action, code, **kw):
+                try:
+                    decide(rid, gate, action, **kw)
+                except RuntimeError as exc:
+                    check(code in str(exc), f"expected {code}, got {exc}")
+                    return
+                raise RuntimeError(f"gate {action} unexpectedly succeeded")
+
+            rid = delivery_run("repair", 3)
+            gate = wait_gate(rid, 1)
+            bad_sha = git("rev-parse", "HEAD")
+            receipt1 = json.loads(latest(rid, "local-test")["output_summary"])
+            check(receipt1 == {"commit_sha": bad_sha, "passed": 0, "failed": 1},
+                  f"seeded defect not detected: {receipt1}")
+            decide_fails(rid, gate, "approve", "DELIVERY_EVIDENCE_REQUIRED")
+            decide(rid, gate, "send_back", target_step="implement",
+                   note="calc.add subtracts; fix it")
+            gate = wait_gate(rid, 2)
+            good_sha = git("rev-parse", "HEAD")
+            check(good_sha != bad_sha, "corrected commit did not change HEAD")
+            receipt2 = json.loads(latest(rid, "local-test")["output_summary"])
+            check(receipt2 == {"commit_sha": good_sha, "passed": 1, "failed": 0},
+                  f"fresh tests not green on corrected commit: {receipt2}")
+            git("commit", "-qm", "moved", "--allow-empty")
+            decide_fails(rid, gate, "approve", "DELIVERY_EVIDENCE_REQUIRED")
+            git("reset", "-q", "--hard", "HEAD~1")
+            (delivery / "untracked.txt").write_text("dirty\n")
+            decide_fails(rid, gate, "approve", "DELIVERY_EVIDENCE_REQUIRED")
+            (delivery / "untracked.txt").unlink()
+            decide(rid, gate, "approve")
+            def completed():
+                return run_steps(rid)["status"] == "completed"
+            eventually(completed, 60)
+
+            rid2 = delivery_run("budget", 2)
+            gate = wait_gate(rid2, 1)
+            decide_fails(rid2, gate, "approve", "DELIVERY_EVIDENCE_REQUIRED")
+            decide(rid2, gate, "send_back", target_step="implement",
+                   note="still subtracting")
+            gate = wait_gate(rid2, 2)
+            decide_fails(rid2, gate, "approve", "DELIVERY_EVIDENCE_REQUIRED")
+            decide_fails(rid2, gate, "send_back", "ATTEMPT_LIMIT_REACHED",
+                         target_step="implement", note="third round")
+            paused = latest(rid2, "delivery-gate")
+            check(paused["status"] == "gate"
+                  and paused["decision_id"] == gate["decision_id"],
+                  "budget run did not pause at the same gate decision")
+            cards = [c for c in api("desk")["needs_you"]
+                     if c.get("kind") == "workflow_gate"
+                     and c.get("run_id") == rid2]
+            check(len(cards) == 1, f"expected one actionable gate card, got {len(cards)}")
+            evidence["delivery_18"] = {
+                "defect_commit": bad_sha, "corrected_commit": good_sha,
+                "receipts": [receipt1, receipt2],
+                "gate_failures": ["rejected defect", "changed commit", "dirty tree"],
+                "repair_run": "completed after send-back",
+                "budget_run": "paused at gate after two rejected rounds",
+                "actionable_cards": len(cards)}
 
             # Restart each worker, state preserved, identity unchanged.
             for label in ("a", "b"):
