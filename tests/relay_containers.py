@@ -94,7 +94,7 @@ def main():
                 networks.append(net)
                 # Mint the one-time pairing key inside the worker image,
                 # against its own state volume. Never printed.
-                out = run(["docker", "run", "--rm", "-v", f"{state}:/state",
+                out = run(["docker", "run", "--rm", "--user", f"{os.getuid()}:{os.getgid()}", "-v", f"{state}:/state",
                            "krino-relay-worker:test", "krino-relay", "key",
                            "--state", "/state", "--label", "desk"]).stdout
                 secret_env = "KRINO_WORKER_" + label.upper() + "_KEY"
@@ -102,7 +102,7 @@ def main():
                                        if s.startswith("krino_relay_"))
                 port = free_port()
                 ports[label] = port
-                cid = run(["docker", "run", "-d", "--name", "krino-worker-" + label,
+                cid = run(["docker", "run", "-d", "--user", f"{os.getuid()}:{os.getgid()}", "--name", "krino-worker-" + label,
                            "--network", net,
                            "-p", f"127.0.0.1:{port}:7879",
                            "-v", f"{state}:/state", "-v", f"{wdir}:/work-{label}",
