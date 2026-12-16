@@ -102,8 +102,11 @@ export function m4Dialog(id, title) {
 // regular start form so scripts, connection choices and retries stay visible.
 function handoffForm(run) {
   if (run.status !== 'completed') return null;
+  // Any settled step with a pinned artifact output may be handed off,
+  // including script steps (no task_id); the API re-validates the pin.
   const outputs = [...new Map(run.steps.map((step) => [step.step_key, step])).values()]
-    .filter((step) => step.status === 'done' && step.task_id && step.artifact_id?.startsWith('art_'));
+    .filter((step) => step.status === 'done' && step.artifact_version
+      && step.artifact_id?.startsWith('art_'));
   const targets = (desk().workflows || []).filter((w) => !w.archived);
   if (!outputs.length || !targets.length) return null;
   const source = h('select', { 'aria-label': 'Source step' },
