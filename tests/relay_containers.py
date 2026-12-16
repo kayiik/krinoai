@@ -1,8 +1,11 @@
-"""Two isolated Linux relay worker containers paired to one desk (#13, #16).
+"""Two isolated Linux relay worker containers paired to one desk (#13, #16, #17).
 
-#13: pairing, scoped collaboration, restart identity, disconnect/
-reconnect, selective revocation. #16: two projects, granted in-project
-op, cross-project and operator-only denials with audit receipts,
+#13: pairing, restart identity, disconnect/reconnect, selective
+revocation. #17: A delegates/messages B and receives B's question and
+result in the same run (one run each), desk sessions/replies/artifact
+with mission/session IDs and the scripted-free model receipt, direct
+dispatch separately, dispatch-only assignment rejected pre-launch.
+#16: two projects, granted in-project op, cross-project and operator-only denials with audit receipts,
 scoped worker context, grant expiry, revocation mid-run, and the
 unrelated pairing as positive control. Same-runner containers, not
 two VMs; disposable pairings/grants, teardown verified.
@@ -29,7 +32,9 @@ import urllib.error
 import urllib.request
 
 sys.path.insert(0, str(Path(__file__).parent))
-from relay_collaboration import CHILD  # noqa: E402
+from relay_collaboration import (  # noqa: E402
+    ARTIFACT, CHILD, SCRIPTED_MODEL,
+    verify_direct_and_unsupported, verify_live_collaboration)
 
 
 def check(value, message):
@@ -112,8 +117,9 @@ def main():
             env = dict(HOME=str(folder), PATH=os.environ["PATH"],
                        NO_PROXY="127.0.0.1,localhost",
                        # Shorten-only grant TTL so expiry denial is
-                       # observable in-run (#16); default is 15 min.
-                       KRINO_RELAY_WORKER_TTL_MS="30000")
+                       # observable in-run (#16) while the #17 live
+                       # exchange fits inside one grant; default 15 min.
+                       KRINO_RELAY_WORKER_TTL_MS="60000")
             client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             ports, runtime_ids = {}, {}
 
@@ -196,7 +202,8 @@ def main():
                                                  "default_workdir": "/work-" + label}}
                          )["runtime"]["id"]
                 runtime_ids[label] = rt
-                api("agents", {"name": role, "tool": rt, "permissions": "guarded",
+                api("agents", {"name": role, "tool": rt, "model": SCRIPTED_MODEL,
+                               "permissions": "guarded",
                                "instructions": "Inspect only this project."})
 
             def probe(label):
@@ -286,21 +293,23 @@ def main():
                   "post-expiry operation landed")
             cancel(expiry["id"])
             evidence["expiry"] = {
-                "ttl_ms": 30000, "run_outcome": expiry_run.get("outcome"),
+                "ttl_ms": 60000, "run_outcome": expiry_run.get("outcome"),
                 "post_expiry_op_landed": False}
 
-            # Scoped collaboration mission across the two containers.
-            task = api("missions", {"agent": "implementer", "title": "Coordinate",
+            # #17 scoped collaboration across the two containers: A
+            # stays in one run for B's question and result; desk
+            # sessions/replies/artifact and IDs are correlated, then
+            # direct dispatch and the dispatch-only preflight run
+            # separately while B is still paired.
+            task = api("missions", {"agent": "implementer",
+                                    "title": "Coordinate live",
                                     "workspace": str(work),
-                                    "brief": "Delegate the review.",
+                                    "brief": "Delegate the review live.",
                                     "requires_worker_tools": True})["task"]
-            path = "missions/" + str(task["id"])
-
-            def finished():
-                live = api(path)["task"]
-                return live.get("result") == "review incorporated"
-            eventually(finished, 90)
-            evidence["collaboration"] = "review incorporated"
+            evidence["collaboration_17"] = verify_live_collaboration(
+                api, task["id"], folder / "work-b" / ARTIFACT)
+            evidence.update(verify_direct_and_unsupported(
+                api, work, "box-b", "/usr/local/bin/worker.py"))
 
             # Restart each worker, state preserved, identity unchanged.
             for label in ("a", "b"):
@@ -365,8 +374,10 @@ def main():
 
             print(json.dumps(evidence, indent=2))
             print("PASS two isolated container relay workers paired, scoped, "
-                  "expired, restarted, disconnected/reconnected, "
-                  "revoked selectively with audit receipts")
+                  "same-run collaboration with desk artifact, direct "
+                  "dispatch, dispatch-only preflight, expired, restarted, "
+                  "disconnected/reconnected, revoked selectively with "
+                  "audit receipts")
             succeeded = True
         finally:
             if desk_proc is not None:
