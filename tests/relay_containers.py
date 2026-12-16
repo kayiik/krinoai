@@ -105,7 +105,7 @@ def main():
             (ctx / "krino-relay").write_bytes(relay_bin.read_bytes())
             (ctx / "worker.py").write_text(CHILD)
             (ctx / "Dockerfile").write_text(
-                "FROM python:3.12-slim\n"
+                "FROM public.ecr.aws/docker/library/python:3.12-slim\n"
                 "COPY krino-relay /usr/local/bin/krino-relay\n"
                 "COPY worker.py /usr/local/bin/worker.py\n"
                 "RUN chmod +x /usr/local/bin/krino-relay /usr/local/bin/worker.py\n")
