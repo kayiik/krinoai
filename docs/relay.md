@@ -66,7 +66,17 @@ concurrency limit to match the number of disposable workers.
 `tests/relay_containers.py` recreates an independent pair for #16/#17:
 desk on host loopback, two worker containers with separate networks,
 state volumes, workspaces, keys and certificates, published only on
-distinct loopback ports. It proves pairing, scoped collaboration,
-restart identity, disconnect/reconnect and selective revocation, then
-removes all disposable resources. CI runs it as the `relay-pairing`
-workflow on staging PRs/pushes and manual dispatch.
+distinct loopback ports. It proves pairing, scope/expiry/revocation,
+and #17 live collaboration: worker A reads its mission, reports
+progress, delegates to B, messages B, and receives B's question and
+result during the same run (exactly one run per session), with the
+desk showing both sessions, the matching replies, B's artifact ref
+and file hash, mission/session IDs, and the authorized model receipt
+(`scripted-free`: a scripted fake CLI, no provider inference). Direct
+dispatch is exercised separately, and an assignment requiring
+in-session worker tools on a dispatch-only relay runtime is rejected
+before launch (`409 WORKER_TOOLS_REQUIRED`, no mission or session
+created). It then proves restart identity, disconnect/reconnect and
+selective revocation, and removes all disposable resources. CI runs
+it as the `relay-pairing` workflow on staging PRs/pushes and manual
+dispatch. This is same-runner containers, not multi-host proof.
