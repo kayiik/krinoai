@@ -1926,6 +1926,12 @@ impl Store {
         } else {
             Self::mission_evidence_in(c, &task)?
         };
+        // Index available evidence once; per-pin linear scans made a
+        // verdict with many pins quadratic in the evidence set.
+        let available: std::collections::BTreeSet<(String, String)> = available
+            .iter()
+            .map(|a| (a.id.clone(), a.version_no.to_string()))
+            .collect();
         let mut checked = std::collections::BTreeSet::new();
         for entry in entries {
             let criterion_id = entry
@@ -1955,6 +1961,14 @@ impl Store {
                 Some(Value::Array(pins)) => pins.as_slice(),
                 Some(_) => return Err(bad("evidence must be an array of artifact pins")),
             };
+            // Bound pins per criterion like the 50-criterion cap, so a
+            // verdict payload cannot grow stored evidence without limit.
+            if pins.len() > 50 {
+                return Err(bad(format!(
+                    "evidence for {criterion_id} must contain at most 50 pins"
+                )));
+            }
+            let mut seen_pins = std::collections::BTreeSet::new();
             for pin in pins {
                 let artifact_id = pin
                     .get("artifact_id")
@@ -1968,7 +1982,10 @@ impl Store {
                     .map(str::trim)
                     .filter(|v| !v.is_empty())
                     .ok_or_else(|| bad("every evidence pin needs a nonempty version"))?;
-                if !available.iter().any(|a| a.id == artifact_id && a.version_no.to_string() == version) {
+                if !seen_pins.insert((artifact_id, version)) {
+                    continue;
+                }
+                if !available.contains(&(artifact_id.to_owned(), version.to_owned())) {
                     return Err(bad(format!("Evidence for {criterion_id} must pin a current artifact version belonging to this mission")));
                 }
                 if checked.insert(artifact_id) {
@@ -2902,6 +2919,32 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.status, 400);
         assert!(s.mission_verdicts(task).unwrap().is_empty());
+    }
+
+    #[test]
+    fn verdict_evidence_pins_are_capped_and_deduped_per_criterion() {
+        let (s, d) = test_store();
+        let task = criteria_task(&s, d.path(), None);
+        s.complete_task(task, None, "Done").unwrap();
+        let evidence = achieved_evidence(&s, task);
+        let pin = evidence[0]["evidence"][0].clone();
+        // Over the 50-pin cap: rejected before any verdict is stored,
+        // even though every pin names a real artifact.
+        let many_pins = Value::Array(vec![pin.clone(); 51]);
+        let over_cap = json!([{"criterion_id":"done_when","result":"achieved",
+            "evidence":many_pins}]);
+        let err = s
+            .record_mission_verdict(task, "Ada", "operator", &over_cap, "achieved", 20)
+            .unwrap_err();
+        assert_eq!(err.status, 400);
+        assert!(s.mission_verdicts(task).unwrap().is_empty());
+        // Duplicate pins collapse to one stored pin.
+        let dupes = json!([{"criterion_id":"done_when","result":"achieved",
+            "evidence":[pin.clone(), pin.clone(), pin]}]);
+        let (row, _) = s
+            .record_mission_verdict(task, "Ada", "operator", &dupes, "achieved", 20)
+            .unwrap();
+        assert_eq!(row.evidence_artifact_versions.as_array().unwrap().len(), 1);
     }
 
     #[test]
