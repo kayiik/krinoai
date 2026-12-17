@@ -4140,16 +4140,42 @@ impl Store {
         // A confirmed intent never reaches the launch closure:
         // dispatch_scripts reuses it first, and this is the guard
         // for any path that did not.
-        if let StepKind::Script { command, args, .. } = &step.kind {
+        if let StepKind::Script { command, args, external_effect, .. } = &step.kind {
             let (attempt, iteration, generation): (i64, i64, i64) = db.query_row(
                 "SELECT attempt,iteration,generation FROM workflow_step_runs WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             let intent_key = external_intent_key(&run.id, &key, attempt, iteration, generation);
-            let payload = json!({"command": command, "args": args, "brief": brief.trim_start_matches('\n')});
-            let intent = Store::prepare_external_intent_in(&db, &intent_key, &run.id, &key, attempt, command, &payload, false)?;
+            let mut payload = json!({"command": command, "args": args, "brief": brief.trim_start_matches('\n')});
+            if let Some(kind) = external_effect {
+                payload["external_effect"] = json!(kind);
+            }
+            // #19: a declared external effect has no provider lookup
+            // wired in Krino, so its intent is no-lookup: an
+            // uncertain outcome pauses for operator verification
+            // rather than retrying into a possible duplicate write.
+            let intent = Store::prepare_external_intent_in(
+                &db, &intent_key, &run.id, &key, attempt,
+                external_effect.as_deref().unwrap_or(command), &payload,
+                external_effect.is_some(),
+            )?;
             if intent.status == "confirmed" {
                 return Err(conflict(
                     "INTENT_ALREADY_CONFIRMED",
                     "This script step's external effect is already confirmed; reuse its recorded reference instead of running it again",
+                ));
+            }
+            if intent.status == "dispatched" {
+                // This attempt was already dispatched and its outcome
+                // is not recorded: launching again could repeat the
+                // external write. Verification resolves it first.
+                return Err(conflict(
+                    "INTENT_UNCERTAIN",
+                    "This script step was already dispatched and its external effect is unverified; verify it before running it again",
+                ));
+            }
+            if intent.status == "void" {
+                return Err(conflict(
+                    "INTENT_UNCERTAIN",
+                    "This script step's external intent was voided after verification; a fresh attempt is required",
                 ));
             }
             Store::mark_external_intent_dispatched_in(&db, &intent_key, None)?;
@@ -4208,6 +4234,29 @@ impl Store {
                 let row = current_steps(c, &run)?.remove(key.as_str()).ok_or_else(|| internal("Missing script row"))?;
                 if row.id != id {
                     return Err(conflict("SCRIPT_ATTEMPT_CHANGED","Script attempt already settled"));
+                }
+                // #19: a declared external effect whose intent is
+                // still dispatched has an uncertain outcome — the
+                // write may have happened before the failure or
+                // interruption (e.g. a PR created, then the response
+                // lost). Uncertainty overrides retry and failure
+                // policy: pause blocked for operator verification
+                // instead of writing a second time. The intent stays
+                // dispatched until verification resolves it.
+                if let StepKind::Script { external_effect: Some(kind), .. } = &step.kind {
+                    let intent_key = external_intent_key(&run, &key, attempt, iteration, generation);
+                    if intent_in(c, &intent_key)?.is_some_and(|i| i.status == "dispatched") {
+                        let reason = format!(
+                            "Verify external effect: step {key} ({kind}) may have completed before its outcome was lost ({}). Confirm it with its external reference, or declare it did not happen, before this run continues. Intent {intent_key}",
+                            error.unwrap()
+                        );
+                        c.execute("UPDATE workflow_step_runs SET status='failed',script_receipt=?2,output_summary=?3,completed_at=?4,updated_at=?4 WHERE id=?1",
+                            params![id,receipt.to_string(),clip(summary,4000),now])?;
+                        persist_run_blocker_in(c, &run_row, "blocked", &reason, now)?;
+                        Self::audit_in(c, "system", "workflow.intent_verification_required", &run,
+                            &json!({"step_key":key,"external_effect":kind,"intent_key":intent_key,"error":error.unwrap()}).to_string())?;
+                        return Ok(());
+                    }
                 }
                 match apply_step_failure_in(c, &run_row, &row, step, None, error.unwrap(), now)? {
                     None => {
@@ -7202,9 +7251,124 @@ impl Store {
     /// pause_for_operator policy exhausted; a blocked run with no
     /// failed steps (a missing role or runtime) resumes with its
     /// blocked rows still retryable pending work. Nothing is rewritten.
+    /// #19: resolve one uncertain external effect. `confirmed`
+    /// (with the provider reference the operator verified, e.g. the
+    /// original PR) confirms the intent and settles its step done
+    /// without re-executing; the blocked run returns to running.
+    /// `not_happened` voids the intent — only then may resume create
+    /// a fresh attempt that writes again. Anything else is rejected;
+    /// a dispatched intent is never resolved by plain resume.
+    pub fn resolve_external_intent_verification(
+        &self,
+        run_id: &str,
+        intent_key: &str,
+        outcome: &str,
+        external_ref: Option<&str>,
+        actor: &str,
+    ) -> Result<Value> {
+        let result = self.tx(|c| {
+            let run = run_in(c, run_id)?;
+            let intent = intent_in(c, intent_key)?
+                .filter(|i| i.run_id == run_id)
+                .ok_or_else(|| not_found(format!("No external intent {intent_key} for this run")))?;
+            if !intent.no_lookup || !matches!(intent.status.as_str(), "dispatched" | "confirmed") {
+                return Err(conflict(
+                    "INTENT_NOT_AWAITING_VERIFICATION",
+                    "This external intent is not awaiting verification",
+                ));
+            }
+            // Only a settled-failed step awaits verification: a
+            // dispatched intent whose script is still running must
+            // not be confirmed or voided underneath it.
+            let step_status: Option<String> = c.query_row(
+                "SELECT status FROM workflow_step_runs
+                 WHERE run_id=?1 AND step_key=?2
+                   AND id=(SELECT MAX(id) FROM workflow_step_runs WHERE run_id=?1 AND step_key=?2)",
+                params![run_id, intent.step_key], |r| r.get(0),
+            ).optional()?;
+            if step_status.as_deref() != Some("failed") {
+                return Err(conflict(
+                    "INTENT_NOT_AWAITING_VERIFICATION",
+                    "This external intent is not awaiting verification",
+                ));
+            }
+            let now = now_ms();
+            match outcome {
+                "confirmed" => {
+                    let reference = external_ref.map(str::trim).filter(|r| !r.is_empty())
+                        .ok_or_else(|| bad("Confirming an external effect requires its external reference"))?;
+                    // A provider lookup may already have reconciled
+                    // the intent; settling the step still needs the
+                    // same reference, never a different one.
+                    if intent.status == "confirmed"
+                        && intent.external_ref.as_deref() != Some(reference)
+                    {
+                        return Err(conflict(
+                            "INTENT_ALREADY_CONFIRMED",
+                            "This external effect was already reconciled to a different reference",
+                        ));
+                    }
+                    Self::confirm_external_intent_in(c, intent_key, Some(reference))?;
+                    // Settle the failed step from the verified
+                    // reference; it is not re-executed.
+                    let receipt = json!({
+                        "exit_code": 0, "timed_out": false, "stdout": "", "stderr": "",
+                        "output": Value::Null, "intent_key": intent_key,
+                        "external_ref": reference, "verified_external_effect": true,
+                    });
+                    let n = c.execute(
+                        "UPDATE workflow_step_runs SET status='done',script_receipt=?3,output_summary=?4,completed_at=?5,updated_at=?5
+                         WHERE run_id=?1 AND step_key=?2 AND attempt=?6 AND status='failed'
+                         AND id=(SELECT MAX(id) FROM workflow_step_runs WHERE run_id=?1 AND step_key=?2)",
+                        params![run_id, intent.step_key, receipt.to_string(),
+                            clip(&format!("External effect verified: {reference}"), 4000), now, intent.attempt],
+                    )?;
+                    if n == 0 {
+                        return Err(conflict(
+                            "INTENT_STEP_CHANGED",
+                            "The step for this intent is no longer awaiting verification",
+                        ));
+                    }
+                    if run.status == "blocked"
+                        && Self::unresolved_verification_intents_in(c, run_id)?.is_empty()
+                    {
+                        validate_engine_move(&run.status, "running")?;
+                        c.execute(
+                            "UPDATE workflow_runs SET status='running',error=NULL,updated_at=?2 WHERE id=?1",
+                            params![run_id, now],
+                        )?;
+                    }
+                    Self::audit_in(c, actor, "workflow.intent_verified", run_id,
+                        &json!({"step_key":intent.step_key,"intent_key":intent_key,"external_ref":reference}).to_string())?;
+                    Ok(json!({"outcome":"confirmed","intent_key":intent_key,"external_ref":reference,"step_key":intent.step_key}))
+                }
+                "not_happened" => {
+                    Self::void_external_intent_in(c, intent_key)?;
+                    Self::audit_in(c, actor, "workflow.intent_voided", run_id,
+                        &json!({"step_key":intent.step_key,"intent_key":intent_key}).to_string())?;
+                    Ok(json!({"outcome":"not_happened","intent_key":intent_key,"step_key":intent.step_key}))
+                }
+                _ => Err(bad("outcome must be \"confirmed\" or \"not_happened\"")),
+            }
+        })?;
+        self.notify();
+        Ok(result)
+    }
+
     pub fn resume_workflow_run(&self, id: &str, now_ms: i64) -> Result<WorkflowRunRow> {
         let row = self.tx(|c| {
             let run = run_in(c, id)?;
+            // #19: resume must never re-execute an unverified
+            // external effect; verification resolves it first.
+            if let Some(intent) = Self::unresolved_verification_intents_in(c, id)?.first() {
+                return Err(conflict(
+                    "INTENT_VERIFICATION_REQUIRED",
+                    format!(
+                        "Step {} has an unverified external effect ({}); confirm it with its external reference or declare it did not happen before resuming",
+                        intent.step_key, intent.idempotency_key
+                    ),
+                ));
+            }
             validate_run_transition(&run.status, "running")?;
             if cleanup_pending(c, id)? {
                 return Err(conflict(
@@ -7694,6 +7858,26 @@ impl Store {
                 }
                 cards.push(card);
             }
+            // #19: an uncertain external effect is an explicit
+            // verification need, not a silent blocked run. Only a
+            // blocked run surfaces it — a dispatched intent whose
+            // script is still running is not yet uncertain.
+            if run.status != "blocked" { continue; }
+            for intent in Self::unresolved_verification_intents_in(&c, &run.id)? {
+                cards.push(json!({
+                    "kind": "intent_verification",
+                    "run_id": run.id, "workflow_id": run.workflow_id,
+                    "workspace_id": run.workspace_id,
+                    "step_key": intent.step_key, "step": intent.step_key,
+                    "workflow": c.query_row("SELECT name FROM workflows WHERE id=?1", [&run.workflow_id], |r| r.get::<_, String>(0))?,
+                    "intent_key": intent.idempotency_key,
+                    "external_effect": intent.target,
+                    "prompt": format!(
+                        "Verify whether step {} ({}) already happened before this run continues. Confirm it with its external reference, or declare it did not happen.",
+                        intent.step_key, intent.target
+                    ),
+                }));
+            }
         }
         Ok(cards)
     }
@@ -7820,6 +8004,7 @@ mod tests {
                 args: vec![],
                 timeout_seconds: 30,
                 cwd_subdir: None,
+                external_effect: None,
                 routes: [("review".into(), vec!["next".into()])].into_iter().collect(),
                 default_route: vec![],
             },
@@ -7839,6 +8024,7 @@ mod tests {
                 args: vec![],
                 timeout_seconds: 30,
                 cwd_subdir: None,
+                external_effect: None,
                 routes: [
                     ("lane\u{2028}one".into(), vec!["a".into()]),
                     (r"lane\u2028one".into(), vec!["b".into()]),
@@ -7864,6 +8050,7 @@ mod tests {
                 args: vec![],
                 timeout_seconds: 30,
                 cwd_subdir: None,
+                external_effect: None,
                 routes: [
                     ("red, blue".into(), vec!["a".into()]),
                     ("green".into(), vec!["b".into()]),
@@ -7890,6 +8077,7 @@ mod tests {
                 args: vec![],
                 timeout_seconds: 30,
                 cwd_subdir: None,
+                external_effect: None,
                 routes: [
                     (" green ".into(), vec!["a".into()]),
                     ("green".into(), vec!["b".into()]),
@@ -7969,7 +8157,7 @@ mod tests {
             key: "a".into(),
             kind: StepKind::Script {
                 command: "true".into(), args: vec![], timeout_seconds: 30,
-                cwd_subdir: None, routes: BTreeMap::new(), default_route: vec![],
+                cwd_subdir: None, external_effect: None, routes: BTreeMap::new(), default_route: vec![],
             },
             depends_on: vec!["router".into()],
             name: None,
@@ -7983,7 +8171,7 @@ mod tests {
             key: "b".into(),
             kind: StepKind::Script {
                 command: "true".into(), args: vec![], timeout_seconds: 30,
-                cwd_subdir: None, routes: BTreeMap::new(), default_route: vec![],
+                cwd_subdir: None, external_effect: None, routes: BTreeMap::new(), default_route: vec![],
             },
             depends_on: vec!["router".into()],
             name: None,
@@ -13451,6 +13639,322 @@ mod tests {
         assert_eq!(approvals.len(), 2);
         assert!(approvals.iter().all(|a| a.decision == "approve"));
         assert_eq!(approvals[1].actor, format!("trust_grant:{}", grant.id));
+    }
+
+
+    // ---- #19: uncertain external writes + current approval ----
+
+    /// Isolated PR API fixture: POST /pulls persists a PR, then
+    /// (when `drop_first`) drops the first response — the write
+    /// happened, the caller cannot know. Counts create requests.
+    struct PrFixture {
+        addr: String,
+        creates: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    fn pr_fixture(drop_first: bool) -> PrFixture {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let creates = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = creates.clone();
+        std::thread::spawn(move || {
+            let mut prs: Vec<String> = vec![];
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                if req.starts_with("POST /pulls") {
+                    let count = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    let url = format!("https://fixture.invalid/pull/{count}");
+                    prs.push(url.clone());
+                    if drop_first && count == 1 {
+                        // Persisted, response lost.
+                        drop(stream);
+                        continue;
+                    }
+                    let body = json!({"html_url": url}).to_string();
+                    let _ = write!(stream, "HTTP/1.1 201 Created\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                } else if req.starts_with("GET /pulls") {
+                    let body = json!(prs.iter().map(|u| json!({"html_url": u})).collect::<Vec<_>>()).to_string();
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                }
+            }
+        });
+        PrFixture { addr, creates }
+    }
+
+    impl PrFixture {
+        fn creates(&self) -> usize {
+            self.creates.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        /// One create attempt; Err when the response is lost.
+        fn create_pr(&self) -> std::result::Result<String, String> {
+            use std::io::{Read, Write};
+            let mut stream = std::net::TcpStream::connect(&self.addr).map_err(|e| e.to_string())?;
+            stream.write_all(b"POST /pulls HTTP/1.1\r\nhost: fixture\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}")
+                .map_err(|e| e.to_string())?;
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp).map_err(|e| e.to_string())?;
+            if resp.is_empty() {
+                return Err("response lost after write".into());
+            }
+            let body: Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap_or(""))
+                .map_err(|e| e.to_string())?;
+            Ok(body["html_url"].as_str().unwrap().to_owned())
+        }
+        fn lookup_pr(&self) -> Option<String> {
+            use std::io::{Read, Write};
+            let mut stream = std::net::TcpStream::connect(&self.addr).ok()?;
+            stream.write_all(b"GET /pulls HTTP/1.1\r\nhost: fixture\r\nconnection: close\r\n\r\n").ok()?;
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp).ok()?;
+            let body: Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1)?).ok()?;
+            body.as_array()?.first()?["html_url"].as_str().map(str::to_owned)
+        }
+    }
+
+    fn external_publish_def() -> Value {
+        let exe = std::env::current_exe().unwrap();
+        v2def(json!([
+            task("spec", &[]),
+            {"key":"publish","kind":"gate","prompt":"Publish","depends_on":["spec"],
+             "artifact_input":"steps.spec",
+             "gate_policy":{"evaluator":"operator","when":"trust","route_back_to":["spec"],
+                "rule":{"kind":"auto_send","action_kinds":["external_publish"]}}},
+            {"key":"ship","kind":"script","command":exe,"depends_on":["publish"],
+             "external_effect":"external_publish","retry_limit":3}
+        ]))
+    }
+
+    fn start_external(s: &Store, dir: &tempfile::TempDir, def: &WorkflowRow, request: &str) -> WorkflowRunRow {
+        let workspace = dir.path().to_str().unwrap().to_owned();
+        s.start_workflow_run_checked(&def.id, &workspace, &json!({}), request, 10, |_, w| {
+            Ok(Some(json!({"revision": w.revision, "definition": w.definition, "workspace": workspace})))
+        })
+        .unwrap()
+    }
+
+    /// Claim + launch the ship script; the launch closure performs
+    /// the fixture write, exactly where dispatch_scripts spawns.
+    fn launch_ship(s: &Store, run: &str, fixture: &PrFixture) -> std::result::Result<String, String> {
+        let row_id = step(s, run, "ship")["id"].as_i64().unwrap();
+        assert!(s.claim_script(row_id).unwrap(), "ship script must be claimable");
+        let outcome = std::cell::RefCell::new(None);
+        s.launch_script(row_id, |_, _, _| {
+            *outcome.borrow_mut() = Some(fixture.create_pr());
+            Ok(())
+        })
+        .unwrap();
+        outcome.into_inner().unwrap()
+    }
+
+    #[test]
+    fn uncertain_external_write_pauses_for_verification_and_never_writes_twice() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant")).unwrap();
+        let ws = gh_workspace(&s, &dir);
+        let def = create_def(&s, external_publish_def());
+        s.create_trust_grant(&def.id, def.revision, ws, &[], true,
+            &["external_publish".to_string()], None, "operator").unwrap();
+        let fixture = pr_fixture(true);
+        let run = start_external(&s, &dir, &def, "req-uncertain");
+        settle(&s, &run.id, "spec", "Ready");
+        // Trust gate auto-sent; the external script is ready.
+        assert_eq!(step(&s, &run.id, "publish")["status"], "done");
+        assert_eq!(step(&s, &run.id, "ship")["status"], "ready");
+
+        // The write persists at the fixture, the response is lost,
+        // the script exits non-zero.
+        let lost = launch_ship(&s, &run.id, &fixture);
+        assert!(lost.is_err(), "first response must be lost: {lost:?}");
+        assert_eq!(fixture.creates(), 1);
+        let row_id = step(&s, &run.id, "ship")["id"].as_i64().unwrap();
+        s.finish_script(row_id,
+            &json!({"exit_code":1,"timed_out":false,"stdout":"","stderr":"response lost","output":Value::Null}),
+            "response lost", Some("Script exited with exit status: 1")).unwrap();
+
+        // Despite retry_limit 3: no retry, run blocked for
+        // verification, intent dispatched, explicit need card.
+        assert_eq!(step(&s, &run.id, "ship")["status"], "failed");
+        let blocked = s.workflow_run(&run.id).unwrap();
+        assert_eq!(blocked["status"], "blocked");
+        assert!(blocked["error"].as_str().unwrap().contains("Verify external effect"), "{}", blocked["error"]);
+        let intents = s.external_intents_for_run(&run.id).unwrap();
+        assert_eq!(intents.len(), 1);
+        assert_eq!(intents[0].status, "dispatched");
+        assert!(intents[0].no_lookup);
+        assert_eq!(intents[0].target, "external_publish");
+        let cards = s.workflow_gate_cards().unwrap();
+        let card = cards.iter().find(|c| c["kind"] == "intent_verification")
+            .expect("explicit verification card");
+        assert_eq!(card["intent_key"], intents[0].idempotency_key);
+        assert_eq!(audit_count(&s, "workflow.intent_verification_required", &run.id), 1);
+
+        // Plain resume and relaunch are both refused; still 1 write.
+        let err = s.resume_workflow_run(&run.id, 50).unwrap_err();
+        assert_eq!(err.code, "INTENT_VERIFICATION_REQUIRED");
+        assert_eq!(fixture.creates(), 1);
+
+        // Lookup finds the original PR; confirming with it
+        // reconciles intent + step and the run proceeds.
+        let original = fixture.lookup_pr().expect("original PR persisted");
+        assert_eq!(original, "https://fixture.invalid/pull/1");
+        let resolved = s.resolve_external_intent_verification(
+            &run.id, &intents[0].idempotency_key, "confirmed", Some(&original), "operator").unwrap();
+        assert_eq!(resolved["external_ref"], original);
+        assert_eq!(s.external_intent(&intents[0].idempotency_key).unwrap().unwrap().status, "confirmed");
+        assert_eq!(step(&s, &run.id, "ship")["status"], "done");
+        s.advance_workflow_runs(60).unwrap();
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "completed");
+        assert_eq!(fixture.creates(), 1, "exactly one write");
+    }
+
+    #[test]
+    fn interrupted_external_write_pauses_and_not_happened_allows_one_retry() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant")).unwrap();
+        let ws = gh_workspace(&s, &dir);
+        let def = create_def(&s, external_publish_def());
+        s.create_trust_grant(&def.id, def.revision, ws, &[], true,
+            &["external_publish".to_string()], None, "operator").unwrap();
+        let fixture = pr_fixture(false);
+        let run = start_external(&s, &dir, &def, "req-interrupted");
+        settle(&s, &run.id, "spec", "Ready");
+        // Desk dies after dispatch: restart interrupts the running
+        // script (dispatch_scripts' finish path).
+        let _ = launch_ship(&s, &run.id, &fixture);
+        assert_eq!(fixture.creates(), 1);
+        let row_id = step(&s, &run.id, "ship")["id"].as_i64().unwrap();
+        s.finish_script(row_id, &Value::Null, "", Some("Interrupted script attempt; not replayed")).unwrap();
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "blocked");
+        assert_eq!(s.resume_workflow_run(&run.id, 50).unwrap_err().code, "INTENT_VERIFICATION_REQUIRED");
+        assert_eq!(fixture.creates(), 1);
+
+        // Operator verifies it did NOT happen (fixture PR is
+        // discarded out of band): void, resume, one fresh write.
+        let intent = s.external_intents_for_run(&run.id).unwrap()[0].clone();
+        s.resolve_external_intent_verification(&run.id, &intent.idempotency_key, "not_happened", None, "operator").unwrap();
+        assert_eq!(s.external_intent(&intent.idempotency_key).unwrap().unwrap().status, "void");
+        let resumed = s.resume_workflow_run(&run.id, 60).unwrap();
+        assert_eq!(resumed.status, "running");
+        s.advance_workflow_runs(70).unwrap();
+        assert_eq!(step(&s, &run.id, "ship")["status"], "ready");
+        let url = launch_ship(&s, &run.id, &fixture).unwrap();
+        assert_eq!(fixture.creates(), 2, "second write only after explicit not-happened");
+        let row_id = step(&s, &run.id, "ship")["id"].as_i64().unwrap();
+        s.finish_script(row_id,
+            &json!({"exit_code":0,"timed_out":false,"stdout":"","stderr":"","output":{"summary":url}}),
+            "published", None).unwrap();
+        s.advance_workflow_runs(80).unwrap();
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "completed");
+    }
+
+    #[test]
+    fn invalid_approval_states_never_reach_the_write_endpoint() {
+        // Absent, expired, revoked, stale-revision and
+        // kind-not-named grants, plus an operator denial: the
+        // downstream external script never launches (0 writes).
+        // Positive control at the end writes exactly once.
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant")).unwrap();
+        let ws = gh_workspace(&s, &dir);
+        let fixture = pr_fixture(false);
+
+        let blocked_run = |def: &WorkflowRow, request: &str| {
+            let run = start_external(&s, &dir, def, request);
+            settle(&s, &run.id, "spec", "Ready");
+            assert_eq!(step(&s, &run.id, "publish")["status"], "gate", "{request}");
+            assert_ne!(step(&s, &run.id, "ship")["status"], "ready", "{request}");
+            assert!(s.script_attempts(true).unwrap().is_empty(), "{request}: nothing dispatchable");
+            run
+        };
+
+        // Absent grant + operator denial (send back).
+        let def = create_def(&s, external_publish_def());
+        let run = blocked_run(&def, "req-absent");
+        let decision = step(&s, &run.id, "publish")["decision_id"].as_str().unwrap().to_owned();
+        s.decide_workflow_gate(&run.id, "publish", &decision,
+            GateAction::SendBack { target_step: "spec".into(), note: Some("denied".into()), override_attempt_limit: false }, 40).unwrap();
+        assert_ne!(step(&s, &run.id, "ship")["status"], "ready");
+        assert_eq!(fixture.creates(), 0);
+
+        // Expired grant.
+        let def = create_def(&s, external_publish_def());
+        let grant = s.create_trust_grant(&def.id, def.revision, ws, &[], true,
+            &["external_publish".to_string()], Some(now_ms() + 3_600_000), "operator").unwrap();
+        s.db().execute("UPDATE workflow_trust_grants SET expires_at=?1 WHERE id=?2",
+            params![now_ms() - 1, grant.id]).unwrap();
+        blocked_run(&def, "req-expired");
+        assert_eq!(fixture.creates(), 0);
+
+        // Revoked grant.
+        let def = create_def(&s, external_publish_def());
+        s.create_trust_grant(&def.id, def.revision, ws, &[], true,
+            &["external_publish".to_string()], None, "operator").unwrap();
+        s.revoke_trust_grant(&def.id, def.revision, ws, "operator").unwrap();
+        blocked_run(&def, "req-revoked");
+        assert_eq!(fixture.creates(), 0);
+
+        // Kind not named by the grant.
+        let def = create_def(&s, external_publish_def());
+        s.create_trust_grant(&def.id, def.revision, ws, &[], true,
+            &["message".to_string()], None, "operator").unwrap();
+        blocked_run(&def, "req-kind");
+        assert_eq!(fixture.creates(), 0);
+
+        // Stale revision: grant pinned to the pre-edit revision.
+        let def = create_def(&s, external_publish_def());
+        s.create_trust_grant(&def.id, def.revision, ws, &[], true,
+            &["external_publish".to_string()], None, "operator").unwrap();
+        let mut definition = serde_json::to_value(&s.workflow(&def.id).unwrap().definition).unwrap();
+        definition["steps"][0]["brief"] = json!("Do it, revised");
+        let bumped = s.patch_workflow(&def.id, def.revision, &json!({"definition": definition}), 20).unwrap();
+        blocked_run(&bumped, "req-stale");
+        assert_eq!(fixture.creates(), 0);
+
+        // Positive control: current grant naming the kind writes once.
+        let def = create_def(&s, external_publish_def());
+        let expiry = now_ms() + 3_600_000;
+        let grant = s.create_trust_grant(&def.id, def.revision, ws, &[], true,
+            &["external_publish".to_string()], Some(expiry), "operator").unwrap();
+        // The grant record the trust dialog reads identifies the
+        // permitted action and the expiry.
+        assert_eq!(grant.auto_send_kinds, vec!["external_publish"]);
+        assert!(grant.expires_at.is_some());
+        let live = s.live_trust_grant(&def.id, def.revision, ws).unwrap().unwrap();
+        assert_eq!(live.auto_send_kinds, vec!["external_publish"]);
+        assert_eq!(live.expires_at, grant.expires_at);
+        let run = start_external(&s, &dir, &def, "req-approved");
+        settle(&s, &run.id, "spec", "Ready");
+        assert_eq!(step(&s, &run.id, "ship")["status"], "ready");
+        let url = launch_ship(&s, &run.id, &fixture).unwrap();
+        assert_eq!(fixture.creates(), 1);
+        let row_id = step(&s, &run.id, "ship")["id"].as_i64().unwrap();
+        s.finish_script(row_id,
+            &json!({"exit_code":0,"timed_out":false,"stdout":"","stderr":"","output":{"summary":url}}),
+            "published", None).unwrap();
+        s.advance_workflow_runs(60).unwrap();
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "completed");
+        assert_eq!(fixture.creates(), 1);
+    }
+
+    #[test]
+    fn external_effect_declaration_is_validated() {
+        let (s, _dir) = test_store();
+        let exe = std::env::current_exe().unwrap();
+        for bad_kind in ["message", "publish_everything", ""] {
+            let err = s.create_workflow(&json!({"name":"Bad","definition":{"steps":[
+                {"key":"ship","kind":"script","command":exe,"external_effect":bad_kind}]}}), 0)
+                .unwrap_err();
+            assert_eq!(err.status, 400, "{bad_kind}");
+        }
+        // Undeclared scripts keep byte-compatible definitions.
+        let def = s.create_workflow(&json!({"name":"Plain","definition":{"steps":[
+            {"key":"probe","kind":"script","command":exe}]}}), 0).unwrap();
+        let serialized = serde_json::to_value(&def.definition).unwrap();
+        assert!(serialized["steps"][0].get("external_effect").is_none());
     }
 
     #[test]

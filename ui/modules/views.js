@@ -181,7 +181,9 @@ export function workflowStartForm(w, source = null) {
     if (!grant) trustLine.textContent = `No trust grant for revision ${review.revision} in this project. A run with scripts or GitHub steps will be rejected until you grant trust for this revision.`;
     else {
       const ids = (grant.connection_ids || []).map(connectionSummary).join(', ') || 'none';
-      trustLine.textContent = `Trust grant for revision ${review.revision}: approved connections ${ids}; scripts ${grant.script_trust ? 'approved' : 'not approved'}.`;
+      const actions = (grant.auto_send_kinds || []).join(', ') || 'none (every gate asks you)';
+      const expiry = grant.expires_at ? `expires ${new Date(grant.expires_at).toLocaleString()}` : 'no expiry';
+      trustLine.textContent = `Trust grant for revision ${review.revision}: approved connections ${ids}; scripts ${grant.script_trust ? 'approved' : 'not approved'}; permitted automatic actions: ${actions}; ${expiry}.`;
     }
   };
   workspace.addEventListener('change', () => void paintGh());
