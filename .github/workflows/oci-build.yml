@@ -1,0 +1,90 @@
+# Krino #25/#29 build-only OCI path (MuseX lane, MuseD cross-review).
+# Builds amd64 + arm64 images with Buildx local OCI tar output and
+# uploads them as Actions artifacts with digests from build metadata.
+# NO registry login, NO push, NO tags, NO publishing: release.yml's
+# docker job remains the only publish path (tag push). This exists so
+# the #25 freeze and #29 arm64 acceptance can obtain candidate images
+# and digests without publishing. Neither Muse VM has Docker/Buildx;
+# GitHub-hosted runners do (arm64 job runs on a native arm64 runner,
+# no QEMU emulation).
+name: oci-build
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [staging]
+  push:
+    branches: [staging]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: oci-build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  oci:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build OCI image (local output, no push)
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          docker buildx build \
+            --platform "${{ matrix.platform }}" \
+            --tag "krino:build-only-${{ matrix.arch }}-${GITHUB_SHA::12}" \
+            --output "type=oci,dest=dist/krino-${{ matrix.arch }}.tar" \
+            --metadata-file "dist/metadata-${{ matrix.arch }}.json" \
+            --provenance=false \
+            --sbom=false \
+            --cache-from "type=gha,scope=oci-${{ matrix.arch }}" \
+            --cache-to "type=gha,mode=max,scope=oci-${{ matrix.arch }}" \
+            .
+
+      - name: Record digest and archive hash
+        run: |
+          set -euo pipefail
+          cd dist
+          digest="$(python3 -c "import json;print(json.load(open('metadata-${{ matrix.arch }}.json'))['containerimage.digest'])")"
+          sha256="$(sha256sum "krino-${{ matrix.arch }}.tar" | cut -d' ' -f1)"
+          size="$(stat -c%s "krino-${{ matrix.arch }}.tar")"
+          {
+            echo "arch: ${{ matrix.arch }}"
+            echo "platform: ${{ matrix.platform }}"
+            echo "runner: ${{ matrix.runner }} (native, no emulation)"
+            echo "source_sha: ${GITHUB_SHA}"
+            echo "oci_digest: ${digest}"
+            echo "tar_sha256: ${sha256}"
+            echo "tar_bytes: ${size}"
+            echo "published: NO (build-only, local OCI output)"
+          } | tee "digest-${{ matrix.arch }}.txt"
+          echo "### OCI ${{ matrix.arch }} (build-only, not published)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- digest: \`${digest}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- tar SHA-256: \`${sha256}\` (${size} bytes)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- source SHA: \`${GITHUB_SHA}\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: krino-oci-${{ matrix.arch }}-${{ github.sha }}
+          path: |
+            dist/krino-${{ matrix.arch }}.tar
+            dist/metadata-${{ matrix.arch }}.json
+            dist/digest-${{ matrix.arch }}.txt
+          if-no-files-found: error
+          retention-days: 90
