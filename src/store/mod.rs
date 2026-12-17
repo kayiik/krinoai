@@ -19,6 +19,7 @@ mod runtimes;
 mod schedules;
 mod sessions;
 mod tasks;
+mod usage;
 mod watches;
 mod workflow;
 mod workflow_runs;
@@ -46,6 +47,8 @@ pub use runtimes::*;
 pub use schedules::*;
 pub use sessions::*;
 pub use tasks::*;
+#[allow(unused_imports)]
+pub use usage::*;
 #[allow(unused_imports)]
 pub use workflow_runs::*;
 #[allow(unused_imports)]
@@ -377,6 +380,17 @@ CREATE TABLE IF NOT EXISTS task_attempts(
   ended_at INTEGER, result TEXT, error TEXT, status TEXT NOT NULL,
   UNIQUE(task_id,attempt_no));
 CREATE INDEX IF NOT EXISTS task_attempts_task ON task_attempts(task_id, attempt_no);
+-- #23: reported provider usage receipts. `event_id` is the
+-- provider/event identity: the PRIMARY KEY is the dedupe, so a
+-- repeated receipt contributes once. Token columns are nullable —
+-- missing provider figures stay missing, never zero. See usage.rs.
+CREATE TABLE IF NOT EXISTS usage_events(
+  event_id TEXT PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id),
+  run_id INTEGER, provider TEXT, model TEXT,
+  input_tokens INTEGER, output_tokens INTEGER, total_tokens INTEGER,
+  recorded_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS usage_events_task ON usage_events(task_id, recorded_at);
+CREATE INDEX IF NOT EXISTS usage_events_run ON usage_events(run_id);
 -- Slice 3.5: compensation records. A step that completed before its
 -- run failed declares how to undo its effects (compensation.action in
 -- the definition); the record is the declaration itself, not an
@@ -611,6 +625,18 @@ pub struct Settings {
     pub agent_seeding: String,
     #[serde(default = "default_onboarding_version")]
     pub onboarding_version: i64,
+    /// Known model rates for estimated cost (#23), keyed by exact
+    /// model name. Empty by default: an unlisted model has an unknown
+    /// rate and its cost displays as unknown, never zero.
+    #[serde(default)]
+    pub model_rates: std::collections::BTreeMap<String, ModelRate>,
+}
+
+/// A known model rate: micro-USD per million tokens, input and output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelRate {
+    pub input_micro_usd_per_million: i64,
+    pub output_micro_usd_per_million: i64,
 }
 
 pub const ONBOARDING_PENDING: &str = "pending";
@@ -659,6 +685,7 @@ impl Default for Settings {
             onboarding_state: default_onboarding_state(),
             agent_seeding: default_agent_seeding(),
             onboarding_version: default_onboarding_version(),
+            model_rates: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -1236,6 +1263,7 @@ impl Store {
                 [],
             )?;
         }
+        Self::backfill_usage_events_in(conn)?;
         conn.pragma_update(None, "user_version", 9)?;
         tx.commit()?;
         Ok(())
@@ -1427,6 +1455,14 @@ impl Store {
         }
         if let Some(tiers) = &s.model_tiers {
             tiers.validate()?;
+        }
+        for (model, rate) in &s.model_rates {
+            if model.trim().is_empty()
+                || rate.input_micro_usd_per_million < 0
+                || rate.output_micro_usd_per_million < 0
+            {
+                return Err(bad("Model rates need a model name and non-negative micro-USD per million tokens"));
+            }
         }
         // `runtime_tiers` is rebuilt from the runtimes table in `settings_in`; every key is a
         // runtime instance id (not a driver id), so only the tier values need validation here.
@@ -1642,6 +1678,11 @@ impl Store {
                 params![at, session, run, kind, event.to_string()],
             )?;
             let id = db.last_insert_rowid();
+            // #23: a run's reported usage becomes an idempotent usage
+            // event for its mission (see usage.rs).
+            if let Some(run) = run {
+                Self::record_run_usage_in(&db, run, &event, at)?;
+            }
             if id % 200 == 0 {
                 if let Some(s) = session {
                     db.execute(
