@@ -13811,6 +13811,127 @@ mod tests {
         assert_eq!(fixture.creates(), 1, "exactly one write");
     }
 
+    /// #24 integrated M4 acceptance on one staging revision: the
+    /// seams only integration can falsify, in one isolated desk.
+    /// Routine occurrence materializes exactly once (#21), the
+    /// mission's uncertain PR receipt pauses instead of retrying
+    /// into a duplicate write despite retry_limit 3 (#19/#22),
+    /// usage receipt dedupes and totals match hand-counted fixture
+    /// figures (#23), and a desk restart mid-scenario keeps the
+    /// same run/mission identity with zero lost missions, zero
+    /// duplicate actions and zero unauthorized writes (#20).
+    /// Honest label: the PR fixture proves reconciliation logic,
+    /// not real-GitHub behaviour; the fake zone proves scheduling
+    /// arithmetic/persistence, not OS zone-database correctness.
+    #[test]
+    fn recovery24_unattended_mission_survives_restart_with_one_write() {
+        use crate::clock::LocalZone;
+        struct UtcZone;
+        impl LocalZone for UtcZone {
+            fn local_at(&self, ms: i64) -> Result<time::PrimitiveDateTime> {
+                let dt = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
+                    .unwrap();
+                Ok(time::PrimitiveDateTime::new(dt.date(), dt.time()))
+            }
+            fn resolve(&self, local: time::PrimitiveDateTime) -> Result<Vec<i64>> {
+                Ok(vec![i64::try_from(
+                    local.assume_utc().unix_timestamp_nanos() / 1_000_000,
+                )
+                .unwrap()])
+            }
+            fn stamp(&self, _: time::Date, _: time::Date) -> Result<(String, String)> {
+                Ok(("UTC".into(), "fixed".into()))
+            }
+        }
+        // 2026-12-13T12:00Z (Sun), 2026-12-14T09:00Z / 09:30Z (Mon).
+        let created = 1_797_163_200_000i64;
+        let due = 1_797_240_600_000i64;
+
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant")).unwrap();
+        let ws = gh_workspace(&s, &dir);
+        let def = create_def(&s, external_publish_def());
+        s.create_trust_grant(&def.id, def.revision, ws, &[], true,
+            &["external_publish".to_string()], None, "operator").unwrap();
+
+        // #21: weekly UTC routine fires exactly once.
+        let routine = s.create_routine(&json!({
+            "name":"Unattended check", "workspace":dir.path().to_str().unwrap(),
+            "agent":"coder",
+            "mission":{"title":"Unattended check","brief":"Scheduled","done_when":"Done"},
+            "repeat":{"kind":"weekly","weekdays":[1],"time":"09:00","timezone":"UTC"}
+        }), created, &UtcZone).unwrap();
+        let runs = s.materialize_routines(due, &UtcZone).unwrap();
+        assert_eq!(runs.len(), 1, "exactly one scheduled occurrence");
+        assert_eq!(runs[0].routine_id, routine.id);
+        assert_eq!(runs[0].occurrence_key.as_deref(), Some("UTC:2026-12-14T09:00"));
+        assert!(s.materialize_routines(due, &UtcZone).unwrap().is_empty(),
+            "negative control: no second occurrence");
+
+        // Mission: spec settles, usage receipt recorded twice (#23).
+        let fixture = pr_fixture(true);
+        let run = start_external(&s, &dir, &def, "req-recovery24");
+        settle(&s, &run.id, "spec", "Ready");
+        let spec_task = step(&s, &run.id, "spec")["task_id"].as_i64().unwrap();
+        let receipt = UsageEventInput {
+            event_id: "recovery24-receipt-1".into(),
+            task_id: spec_task,
+            run_id: None,
+            provider: Some("fixture".into()),
+            model: Some("fixture-model".into()),
+            input_tokens: Some(1000),
+            output_tokens: Some(500),
+            total_tokens: None,
+        };
+        assert!(s.record_usage_event(&receipt).unwrap());
+        assert!(!s.record_usage_event(&receipt).unwrap(),
+            "negative control: repeated receipt contributes once");
+        assert_eq!(step(&s, &run.id, "ship")["status"], "ready");
+
+        // #19/#22: write persists, response lost, no retry duplicate.
+        let lost = launch_ship(&s, &run.id, &fixture);
+        assert!(lost.is_err(), "first response must be lost: {lost:?}");
+        assert_eq!(fixture.creates(), 1);
+        let row_id = step(&s, &run.id, "ship")["id"].as_i64().unwrap();
+        s.finish_script(row_id,
+            &json!({"exit_code":1,"timed_out":false,"stdout":"","stderr":"response lost","output":Value::Null}),
+            "response lost", Some("Script exited with exit status: 1")).unwrap();
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "blocked");
+        assert_eq!(s.resume_workflow_run(&run.id, 50).unwrap_err().code,
+            "INTENT_VERIFICATION_REQUIRED");
+        assert_eq!(fixture.creates(), 1, "zero duplicate/unauthorized writes");
+        let intent_key = s.external_intents_for_run(&run.id).unwrap()[0]
+            .idempotency_key.clone();
+
+        // #20: desk restart mid-scenario; same identity, nothing lost.
+        let root = s.root.clone();
+        drop(s);
+        let s = Store::open(&root).unwrap();
+        let after = s.workflow_run(&run.id).unwrap();
+        assert_eq!(after["status"], "blocked", "mission not lost across restart");
+        assert_eq!(step(&s, &run.id, "spec")["task_id"].as_i64().unwrap(), spec_task,
+            "stable mission identity across restart");
+        assert_eq!(s.external_intent(&intent_key).unwrap().unwrap().status, "dispatched");
+        assert!(s.materialize_routines(due, &UtcZone).unwrap().is_empty(),
+            "no re-fired occurrence after restart");
+        assert_eq!(s.routine_runs(&routine.id, 10).unwrap().len(), 1);
+        let usage = s.mission_usage(spec_task).unwrap();
+        assert_eq!(usage["tokens"]["input_tokens"], 1000);
+        assert_eq!(usage["tokens"]["output_tokens"], 500);
+        assert_eq!(usage["tokens"]["total_tokens"], 1500);
+        assert_eq!(fixture.creates(), 1);
+
+        // Reconcile with the original PR; run completes, one write.
+        let original = fixture.lookup_pr().expect("original PR persisted");
+        assert_eq!(original, "https://fixture.invalid/pull/1");
+        s.resolve_external_intent_verification(
+            &run.id, &intent_key, "confirmed", Some(&original), "operator").unwrap();
+        s.advance_workflow_runs(60).unwrap();
+        assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "completed");
+        assert_eq!(fixture.creates(), 1, "exactly one write end to end");
+        assert_eq!(s.mission_usage(spec_task).unwrap()["tokens"]["total_tokens"], 1500);
+    }
+
     #[test]
     fn interrupted_external_write_pauses_and_not_happened_allows_one_retry() {
         let (s, dir) = test_store();
