@@ -1488,6 +1488,39 @@ export function taskSection(label, kids) {
   return h('section', { class: 'task-sec' }, h('div', { class: 'lbl' }, label), kids);
 }
 
+// Per-mission usage (#23): recorded totals only. Missing provider
+// figures and unknown rates read as unknown, never zero; a limit hit
+// shows its reason with the mission totals.
+function missionUsageBlock(t) {
+  const u = t.usage;
+  if (!u) return null;
+  const unknown = 'unknown';
+  const tokens = u.tokens || {};
+  const tokenText = tokens.input_tokens != null && tokens.output_tokens != null
+    ? `${tokens.input_tokens} input / ${tokens.output_tokens} output`
+    : tokens.reported_input_tokens != null || tokens.reported_output_tokens != null
+      ? `${unknown} (${tokens.reported_input_tokens ?? unknown} input / ${tokens.reported_output_tokens ?? unknown} output reported, ${tokens.missing_events} receipt(s) missing figures)`
+      : unknown;
+  const cost = u.estimated_cost || {};
+  const costText = cost.amount_micro_usd != null
+    ? `$${(cost.amount_micro_usd / 1e6).toFixed(6)} estimated`
+    : cost.unknown_rate_models?.length
+      ? `${unknown} (no known rate for ${cost.unknown_rate_models.join(', ')})`
+      : unknown;
+  const rows = [
+    ['Attempts', `${u.attempts} (${u.retries} retries)`],
+    ['Elapsed', u.elapsed_ms != null ? `${(u.elapsed_ms / 1000).toFixed(1)} s` : unknown],
+    ['Model', u.models?.length ? u.models.join(', ') : unknown],
+    ['Tokens', tokenText],
+    ['Estimated cost', costText],
+    ['Automatic message wakes', `${u.messages.used} of ${u.messages.limit}`],
+  ];
+  const hits = (u.limit_hits || []).map((reason) => h('p', { class: 'hint hint-warn', role: 'status' }, reason));
+  return h('div', null,
+    h('ul', { class: 'step-facts' }, rows.map(([label, value]) => h('li', null, `${label}: `, h('strong', null, String(value))))),
+    hits.length ? hits : null);
+}
+
 // What a finished mission reported: its route and typed references, always as inert text. A mission
 // bound to a workflow step shows that step's refs, with the local preview only for its latest attempt.
 function boundStep(t) {
@@ -1643,6 +1676,8 @@ export function renderTaskDialog() {
   if (t.result) kids.push(taskSection('Result', expandable(md(t.result), `tresult:${t.id}`, isLong(t.result, 14, 1400))));
   const deliverables = missionDeliverables(t, bound);
   if (deliverables) kids.push(taskSection('Deliverables', deliverables));
+  const usage = missionUsageBlock(t);
+  if (usage) kids.push(taskSection('Usage', usage));
   if (branches.length) kids.push(taskSection(`Sub-missions (${branchCount(branches)})`, taskTree(branches)));
   const thread = h('div', { class: 'feed message-thread task-thread' });
   if (taskView.detail) renderMailFeed(thread, taskView.detail.messages || [], 'No direct messages in this mission’s team yet.', true);

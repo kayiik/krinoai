@@ -40,6 +40,12 @@ impl Store {
         }
         v["has_run"] = json!(self.task_has_run(t.id)?);
         v["message_budget"] = self.task_message_budget(t.id)?;
+        // #23: per-mission usage totals and limit state (unknowns stay
+        // unknown), attached at the mission root so desk-wide task
+        // lists do not re-aggregate every subtree.
+        if t.parent_id.is_none() {
+            v["usage"] = self.mission_usage(t.id)?;
+        }
         v["recovery_receipts"] = json!(self.task_recovery_receipts(t.id)?);
         // Slice 3.8: the latest verdict governs the mission; null
         // when no verdict has been recorded yet.

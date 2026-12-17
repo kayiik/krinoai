@@ -391,7 +391,7 @@ impl Store {
         }
     }
 
-    fn mail_budget_in(c: &Connection, scope: &str) -> Result<Value> {
+    pub(crate) fn mail_budget_in(c: &Connection, scope: &str) -> Result<Value> {
         let (used, limit) = c.query_row(
             "SELECT used,allowance FROM message_budgets WHERE scope=?1", [scope],
             |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
