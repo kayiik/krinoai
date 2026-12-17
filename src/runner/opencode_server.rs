@@ -2161,8 +2161,9 @@ mod tests {
         let prompt_reqs: Vec<_> = reqs.iter().filter(|r| r.contains("/prompt_async")).collect();
         assert_eq!(prompt_reqs.len(), 3);
         for req in &prompt_reqs {
-            assert!(req.contains("\"providerID\":\"opencode\"")
-                && req.contains("\"modelID\":\"free-model\""), "{req}");
+            let compact: String = req.chars().filter(|c| !c.is_whitespace()).collect();
+            assert!(compact.contains("\"providerID\":\"opencode\"")
+                && compact.contains("\"modelID\":\"free-model\""), "{req}");
         }
         assert!(!reqs.iter().any(|r| r.contains("paid")
                 || r.starts_with("POST /session/ses_p22/message")),
@@ -2255,8 +2256,9 @@ mod tests {
         let switch_reqs: Vec<_> = reqs.iter().filter(|r| r.contains("/model")).collect();
         assert_eq!(switch_reqs.len(), 3, "bounded at PROVIDER_MAX_ATTEMPTS total");
         for req in &switch_reqs {
-            assert!(req.contains("\"id\":\"free-model\"")
-                && req.contains("\"providerID\":\"opencode\""), "{req}");
+            let compact: String = req.chars().filter(|c| !c.is_whitespace()).collect();
+            assert!(compact.contains("\"id\":\"free-model\"")
+                && compact.contains("\"providerID\":\"opencode\""), "{req}");
         }
         assert!(!reqs.iter().any(|r| r.contains("paid")), "{reqs:?}");
     }
