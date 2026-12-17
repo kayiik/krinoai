@@ -163,7 +163,7 @@ CREATE TABLE IF NOT EXISTS message_receipts(
 CREATE TABLE IF NOT EXISTS external_intents(
   idempotency_key TEXT PRIMARY KEY, run_id TEXT NOT NULL, step_key TEXT NOT NULL,
   attempt INTEGER NOT NULL, target TEXT NOT NULL, payload_hash TEXT NOT NULL,
-  status TEXT NOT NULL CHECK(status IN ('prepared','dispatched','confirmed')),
+  status TEXT NOT NULL CHECK(status IN ('prepared','dispatched','confirmed','void')),
   external_ref TEXT, no_lookup INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS external_intents_run ON external_intents(run_id, step_key, attempt);
@@ -1191,6 +1191,32 @@ impl Store {
                    1,'',NULL,NULL FROM workflow_step_runs;
                  DROP TABLE workflow_step_runs;
                  ALTER TABLE workflow_step_runs_new RENAME TO workflow_step_runs;",
+            )?;
+        }
+        // #19: external intents gain a `void` status (operator
+        // verification declared the effect did not happen). A plain
+        // ALTER cannot change a CHECK, so databases whose table
+        // predates it get a rebuild (same columns, same rows).
+        let intent_sql: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='external_intents'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if intent_sql.is_some_and(|sql| !sql.contains("'void'")) {
+            conn.execute_batch(
+                "CREATE TABLE external_intents_new(
+                   idempotency_key TEXT PRIMARY KEY, run_id TEXT NOT NULL, step_key TEXT NOT NULL,
+                   attempt INTEGER NOT NULL, target TEXT NOT NULL, payload_hash TEXT NOT NULL,
+                   status TEXT NOT NULL CHECK(status IN ('prepared','dispatched','confirmed','void')),
+                   external_ref TEXT, no_lookup INTEGER NOT NULL DEFAULT 0,
+                   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+                 INSERT INTO external_intents_new SELECT * FROM external_intents;
+                 DROP TABLE external_intents;
+                 ALTER TABLE external_intents_new RENAME TO external_intents;
+                 CREATE INDEX IF NOT EXISTS external_intents_run ON external_intents(run_id, step_key, attempt);
+                 CREATE INDEX IF NOT EXISTS external_intents_dispatched ON external_intents(status) WHERE status='dispatched';",
             )?;
         }
         // 7 -> 8: the single pre-0.6 operator MCP key becomes a labelled row, so clients wired

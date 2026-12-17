@@ -454,6 +454,16 @@ pub enum StepKind {
         timeout_seconds: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cwd_subdir: Option<String>,
+        /// #19: declared external effect kind (one of the
+        /// irreversible auto-send kinds, e.g. `external_publish` for
+        /// creating a pull request). A declared effect is recorded
+        /// as a no-lookup external intent: if the script's outcome
+        /// is uncertain (failure or interruption after dispatch),
+        /// the run pauses for operator verification instead of
+        /// retrying and possibly writing twice. Absent: an ordinary
+        /// local script with the usual retry semantics.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        external_effect: Option<String>,
         #[serde(default)]
         routes: BTreeMap<String, Vec<String>>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1629,7 +1639,15 @@ fn normalize_steps(
         }
         step.depends_on.extend_from_slice(inherited);
         match &mut step.kind {
-            StepKind::Script { command, args, timeout_seconds, cwd_subdir, .. } => {
+            StepKind::Script { command, args, timeout_seconds, cwd_subdir, external_effect, .. } => {
+                if let Some(kind) = external_effect {
+                    if !super::connections::IRREVERSIBLE_AUTO_SEND_ACTION_KINDS.contains(&kind.as_str()) {
+                        return Err(bad(format!(
+                            "script external_effect must name an irreversible action kind ({}); got \"{kind}\"",
+                            super::connections::IRREVERSIBLE_AUTO_SEND_ACTION_KINDS.join(", ")
+                        )));
+                    }
+                }
                 if !local_absolute(Path::new(command)) || command.contains('\0')
                     || args.iter().any(|s| s.contains('\0')) {
                     return Err(bad("Scripts require an absolute local executable path and literal argv"));

@@ -7,7 +7,7 @@ import { activityText, automationAction, automationBusy, formValue, humanTaskFor
 
 // ---------- needs you ----------
 
-export const KIND_ORDER = { human_task: 0, approval: 0, workflow_gate: 0, blocked_mission: 0, watch_budget: 0, questions: 0, settled: 1, attention: 2, message_budget: 3, stalled: 4, review: 5 };
+export const KIND_ORDER = { human_task: 0, approval: 0, workflow_gate: 0, intent_verification: 0, blocked_mission: 0, watch_budget: 0, questions: 0, settled: 1, attention: 2, message_budget: 3, stalled: 4, review: 5 };
 
 export function needKind(n) {
   if (n.kind) return n.kind;
@@ -24,7 +24,7 @@ export const isLimit = (n) => ['message_budget', 'watch_budget'].includes(needKi
 export const INBOX_FILTERS = [
   { id: 'all', label: 'All', kinds: null },
   { id: 'questions', label: 'Questions', kinds: ['questions'] },
-  { id: 'decisions', label: 'Decisions', kinds: ['settled', 'workflow_gate', 'review', 'human_task'] }, // copy-lint: technical
+  { id: 'decisions', label: 'Decisions', kinds: ['settled', 'workflow_gate', 'intent_verification', 'review', 'human_task'] }, // copy-lint: technical
   { id: 'access', label: 'Access', kinds: ['approval'] },
   { id: 'problems', label: 'Problems', kinds: ['stalled', 'blocked_mission', 'routine_paused'] },
 ];
@@ -54,6 +54,7 @@ export function needKey(n) {
     case 'approval': return `approval:${n.approval_id || n.id}:${n.decision_id}`;
     case 'workflow_gate': return `workflow_gate:${n.run_id}:${n.step_key}:${n.decision_id}`; // copy-lint: technical
     case 'watch_budget': return `watch_budget:${n.session_id}:${n.decision_id}`; // copy-lint: technical
+    case 'intent_verification': return `intent_verification:${n.run_id}:${n.intent_key}`; // copy-lint: technical
     case 'blocked_mission': return `blocked_mission:${n.task_id}:${fingerprint(n.reason)}`;
     case 'human_task': return `human_task:${n.task_id}`; // copy-lint: technical
     case 'attention': return `attention:${n.session_id}:${n.attention_generation || ''}:${fingerprint(`${n.message || ''}\n${n.url || ''}`)}`;
@@ -161,6 +162,7 @@ function needCardBody(n, key, inSession) {
   switch (n.kind) {
     case 'approval': return approvalCard(n, key);
     case 'workflow_gate': return workflowGateCard(n, key);
+    case 'intent_verification': return intentVerificationCard(n, key);
     case 'blocked_mission': return blockedMissionCard(n, key);
     case 'human_task': return humanTaskCard(n, key); // copy-lint: technical
     case 'watch_budget': return watchBudgetCard(n, key);
@@ -172,6 +174,35 @@ function needCardBody(n, key, inSession) {
     case 'routine_paused': return routinePausedCard(n, key);
     default: return attentionCard(n, inSession, key);
   }
+}
+
+// #19: an external effect whose outcome was lost. The run stays
+// paused until the operator verifies it; nothing retries on its own.
+function intentVerificationCard(n, key) {
+  const card = h('article', { class: 'card need need-intent-verification', 'aria-label': `Verify external effect ${n.step_key}` },
+    needHead('alert', 'Verify external effect', n),
+    h('h3', null, `${n.workflow || n.workflow_id} / ${n.step_key}`),
+    h('a', { href: `#/workflow-run/${enc(n.run_id)}` }, 'Open workflow run'),
+    h('p', null, n.prompt),
+    technicalDetails('Technical details', [h('p', { class: 'mono' }, `${n.external_effect} · ${n.intent_key}`)])); // copy-lint: technical
+  if (ui.done.has(key)) { card.appendChild(doneNote(ui.done.get(key))); return card; }
+  const ref = h('input', { type: 'text', placeholder: 'External reference, e.g. the pull request URL', 'aria-label': 'External reference' });
+  const confirm = h('button', { type: 'button', class: 'btn btn-primary btn-sm' }, 'It happened — continue');
+  confirm.addEventListener('click', () => {
+    if (!ref.value.trim()) { toast('Add the external reference you verified first.', 'error'); ref.focus(); return; }
+    void act(confirm, () => api('POST', `/api/workflow-runs/${enc(n.run_id)}/intent-verification`,
+      { intent_key: n.intent_key, outcome: 'confirmed', external_ref: ref.value.trim() }),
+      'External effect verified. The run continues without repeating it.');
+    pollSoon();
+  });
+  const notHappened = confirmBtn({ key: `intent-void:${key}`, cls: 'btn btn-sm', label: 'It did not happen',
+    armedLabel: 'Confirm it did not happen',
+    run: (b) => { void act(b, () => api('POST', `/api/workflow-runs/${enc(n.run_id)}/intent-verification`,
+      { intent_key: n.intent_key, outcome: 'not_happened' }),
+      'Recorded as not happened. Resume the run to try the step again.'); pollSoon(); } });
+  card.appendChild(h('label', { class: 'field' }, h('span', null, 'Verified external reference'), ref));
+  card.appendChild(decisionRow({ primary: confirm, secondary: notHappened }));
+  return card;
 }
 
 function routinePausedCard(n, key) {

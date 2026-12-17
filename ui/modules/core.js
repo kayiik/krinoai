@@ -1006,6 +1006,7 @@ const NEED_TAG = {
   human_task: 'Your task', // copy-lint: technical
   review: 'Result',
   workflow_gate: 'Gate',
+  intent_verification: 'Verify external effect',
   routine_paused: 'Paused routine',
   message_budget: 'Wake limit',
   watch_budget: 'Check-in limit',

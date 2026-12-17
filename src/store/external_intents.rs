@@ -217,6 +217,57 @@ impl Store {
         Ok(confirmed)
     }
 
+    /// #19: operator verification declared the effect did not
+    /// happen. Voiding is the only path that lets a fresh attempt
+    /// write again; a dispatched intent is never silently dropped.
+    pub(crate) fn void_external_intent_in(c: &Connection, key: &str) -> Result<()> {
+        let n = c.execute(
+            "UPDATE external_intents SET status='void',updated_at=?2
+             WHERE idempotency_key=?1 AND status='dispatched'",
+            params![key, now_ms()],
+        )?;
+        if n == 0 {
+            return Err(conflict(
+                "INTENT_NOT_DISPATCHED",
+                "Only a dispatched external intent awaiting verification can be voided",
+            ));
+        }
+        Ok(())
+    }
+
+    /// #19: dispatched no-lookup intents for one run — effects whose
+    /// outcome is uncertain and which block resume until verified.
+    pub(crate) fn unresolved_verification_intents_in(
+        c: &Connection,
+        run_id: &str,
+    ) -> Result<Vec<ExternalIntent>> {
+        // Dispatched: outcome unknown. Confirmed but its current
+        // step row still failed: a lookup reconciled the intent
+        // before the step settled — resume must not rework it.
+        let mut st = c.prepare(&format!(
+            "SELECT {INTENT_COLS} FROM external_intents
+             WHERE run_id=?1 AND no_lookup=1 AND (
+               status='dispatched'
+               OR (status='confirmed' AND EXISTS(
+                 SELECT 1 FROM workflow_step_runs s
+                 WHERE s.run_id=external_intents.run_id
+                   AND s.step_key=external_intents.step_key
+                   AND s.attempt=external_intents.attempt
+                   AND s.status='failed'
+                   AND s.id=(SELECT MAX(id) FROM workflow_step_runs
+                             WHERE run_id=s.run_id AND step_key=s.step_key))))
+             ORDER BY created_at,idempotency_key"
+        ))?;
+        let rows = st
+            .query_map([run_id], intent_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn unresolved_verification_intents(&self, run_id: &str) -> Result<Vec<ExternalIntent>> {
+        Self::unresolved_verification_intents_in(&self.db(), run_id)
+    }
+
     pub(crate) fn dispatched_external_intents(&self) -> Result<Vec<ExternalIntent>> {
         let db = self.db();
         let mut st = db.prepare(&format!(
