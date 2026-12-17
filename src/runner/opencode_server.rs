@@ -189,6 +189,7 @@ pub struct ServerTurnRequest<'a> {
 }
 
 #[allow(dead_code)]
+#[derive(Debug)]
 pub struct ServerTurnOutcome {
     pub external_session_id: String,
     pub final_text: String,
