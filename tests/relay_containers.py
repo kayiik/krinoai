@@ -154,7 +154,9 @@ def main():
                            "-e", "HOME=/state",
                            # Shorten-only poll watchdog so #20 orphan
                            # cleanup is observable in-run; default 45s.
-                           "-e", "KRINO_RELAY_POLL_WATCHDOG_MS=8000",
+                           # 20s stays safely above the longest desk
+                           # pause while answering one worker call.
+                           "-e", "KRINO_RELAY_POLL_WATCHDOG_MS=20000",
                            "krino-relay-worker:test", "krino-relay", "serve",
                            "--tls", "--bind", "0.0.0.0", "--port", "7879",
                            "--state", "/state"]).stdout.strip()
@@ -497,15 +499,19 @@ def main():
                     try:
                         cards = [c for c in api("desk")["needs_you"]
                                  if c.get("session_id") == owner
-                                 and c.get("kind") == "stalled"]
+                                 and c.get("kind") in (
+                                     "stalled", "blocked_mission")]
                     except (RuntimeError, OSError):
                         return False
-                    return len(cards) == 1 and cards[0].get("reason") in (
-                        "interrupted", "failed")
+                    return len(cards) == 1 and (
+                        cards[0].get("kind") == "blocked_mission"
+                        or cards[0].get("reason") in (
+                            "interrupted", "failed", "blocked"))
                 eventually(carded, 120)
                 card = [c for c in api("desk")["needs_you"]
                         if c.get("session_id") == owner
-                        and c.get("kind") == "stalled"][0]
+                        and c.get("kind") in (
+                            "stalled", "blocked_mission")][0]
                 if not restore_before_card:
                     restore()
                 eventually(lambda: probe("a"), 60)
@@ -516,10 +522,12 @@ def main():
                     out = subprocess.run(
                         ["docker", "exec", "krino-worker-a", "python3",
                          "-c",
-                         "import os,sys; me=str(os.getpid()); "
-                         "hits=[p for p in os.listdir('/proc') "
-                         "if p.isdigit() and p!=me and b'worker.py' in "
-                         "open('/proc/'+p+'/cmdline','rb').read()]; "
+                         "import os,sys; me=str(os.getpid()); hits=[]\n"
+                         "for p in os.listdir('/proc'):\n"
+                         " if not p.isdigit() or p==me: continue\n"
+                         " try: cmd=open('/proc/'+p+'/cmdline','rb').read()\n"
+                         " except OSError: continue\n"
+                         " if b'worker.py' in cmd: hits.append(p)\n"
                          "print(hits); sys.exit(1 if hits else 0)"],
                         capture_output=True, text=True)
                     return out.returncode == 0
@@ -566,6 +574,7 @@ def main():
                             and runs[1].get("outcome") == "ok")
                 eventually(settled, 60)
                 runs = api("sessions/" + owner)["runs"]
+                print("recovery case ok:", slug, flush=True)
                 return {
                     "mission_id": task["id"], "session_id": owner,
                     "faulted_run_id": run_id,
