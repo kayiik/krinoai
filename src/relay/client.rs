@@ -186,7 +186,16 @@ fn build_url(endpoint: &RelayEndpoint, path: &str) -> String {
 }
 
 fn post_json(endpoint: &RelayEndpoint, path: &str, body: &Value) -> Result<Value> {
-    let agent = agent_for(Some(Duration::from_secs(60)), endpoint.tls_root_pem.as_deref())?;
+    post_json_timeout(endpoint, path, body, Duration::from_secs(60))
+}
+
+fn post_json_timeout(
+    endpoint: &RelayEndpoint,
+    path: &str,
+    body: &Value,
+    timeout: Duration,
+) -> Result<Value> {
+    let agent = agent_for(Some(timeout), endpoint.tls_root_pem.as_deref())?;
     let url = build_url(endpoint, path);
     let mut req = agent.post(&url);
     if let Some(h) = &endpoint.auth_header {
@@ -339,7 +348,17 @@ pub fn create_worktree(endpoint: &RelayEndpoint, repo: &str, branch: &str) -> Re
 /// after main abandons the run. Callers use this best-effort on every
 /// abandon path after a successful dispatch.
 pub fn abort_run(endpoint: &RelayEndpoint, relay_run_id: &str) -> Result<()> {
-    post_json(endpoint, &format!("/runs/{relay_run_id}/abort"), &json!({}))?;
+    // Best-effort and short (#20): abort is attempted precisely when
+    // the connection may be dead, and the caller finishes the run
+    // (surfacing the recovery card) only after this returns. A 60s
+    // hang here would delay that decision past usefulness; the
+    // relay poll watchdog clears the orphan regardless.
+    post_json_timeout(
+        endpoint,
+        &format!("/runs/{relay_run_id}/abort"),
+        &json!({}),
+        Duration::from_secs(5),
+    )?;
     Ok(())
 }
 

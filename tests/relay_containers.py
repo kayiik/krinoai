@@ -1,4 +1,4 @@
-"""Two isolated Linux relay worker containers paired to one desk (#13, #16, #17).
+"""Two isolated Linux relay worker containers paired to one desk (#13, #16, #17, #20).
 
 #13: pairing, restart identity, disconnect/reconnect, selective
 revocation. #17: A delegates/messages B and receives B's question and
@@ -7,7 +7,11 @@ with mission/session IDs and the scripted-free model receipt, direct
 dispatch separately, dispatch-only assignment rejected pre-launch.
 #16: two projects, granted in-project op, cross-project and operator-only denials with audit receipts,
 scoped worker context, grant expiry, revocation mid-run, and the
-unrelated pairing as positive control. Same-runner containers, not
+unrelated pairing as positive control. #20: desk restart,
+connection loss (paused worker) and worker termination mid-run
+each surface one actionable desk card, clear the orphan child
+(relay poll watchdog), and resume the same mission/session/run
+identity with no duplicate assignment. Same-runner containers, not
 two VMs; disposable pairings/grants, teardown verified.
 
 Desk runs on the runner host loopback. Each worker runs in its own
@@ -35,6 +39,14 @@ sys.path.insert(0, str(Path(__file__).parent))
 from relay_collaboration import (  # noqa: E402
     ARTIFACT, CHILD, SCRIPTED_MODEL,
     verify_direct_and_unsupported, verify_live_collaboration)
+
+
+STAGE = ["setup"]
+
+
+def stage(name):
+    STAGE[0] = name
+    print("stage:", name, flush=True)
 
 
 def check(value, message):
@@ -148,6 +160,11 @@ def main():
                            "-v", f"{state}:/state", "-v", f"{wdir}:/work-{label}",
                            "-v", f"{delivery}:/delivery",
                            "-e", "HOME=/state",
+                           # Shorten-only poll watchdog so #20 orphan
+                           # cleanup is observable in-run; default 45s.
+                           # 20s stays safely above the longest desk
+                           # pause while answering one worker call.
+                           "-e", "KRINO_RELAY_POLL_WATCHDOG_MS=20000",
                            "krino-relay-worker:test", "krino-relay", "serve",
                            "--tls", "--bind", "0.0.0.0", "--port", "7879",
                            "--state", "/state"]).stdout.strip()
@@ -219,6 +236,7 @@ def main():
             check(probe("a") and probe("b"), "initial probe failed")
             evidence["paired"] = True
 
+            stage("scope")
             # ---- #16 scope / expiry scenario, two projects ----
             proj_a = folder / "project-a-scope"; proj_a.mkdir()
             proj_b = folder / "project-b-scope"; proj_b.mkdir()
@@ -299,6 +317,7 @@ def main():
                 "ttl_ms": 60000, "run_outcome": expiry_run.get("outcome"),
                 "post_expiry_op_landed": False}
 
+            stage("collaboration17")
             # #17 scoped collaboration across the two containers: A
             # stays in one run for B's question and result; desk
             # sessions/replies/artifact and IDs are correlated, then
@@ -315,6 +334,7 @@ def main():
                 api, work, "box-b", "/usr/local/bin/worker.py"))
 
 
+            stage("delivery18")
             # ---- #18 live seeded-defect delivery workflow ----
             # A implements+commits in the shared repo, trusted script
             # verifies on the host, B read-only reviews exact commit,
@@ -457,6 +477,164 @@ def main():
                 "budget_run": "paused at gate after two rejected rounds",
                 "actionable_cards": len(cards)}
 
+            # ---- #20 fault recovery: desk restart, connection
+            # loss, worker termination, each mid-execution ----
+            # Every case: capture mission/session/run identity and
+            # the pre-fault note, inject the fault, require exactly
+            # one actionable desk card for that session, zero orphan
+            # worker processes, then resume and require the SAME
+            # mission/session to complete with exactly two runs
+            # (faulted + resumed) and one owner assignment.
+            def recovery_case(slug, title, fault, restore,
+                              restore_before_card=False):
+                stage("recovery-" + slug)
+                task = mission("implementer", title, proj_a,
+                               "Fault recovery " + slug)
+                wait_note(task["id"], slug + "-pre")
+                owner = live(task["id"])["task"]["owner_session"]
+                check(owner, slug + ": mission has no owner session")
+                runs_before = api("sessions/" + owner)["runs"]
+                check(len(runs_before) == 1
+                      and not runs_before[0].get("outcome"),
+                      slug + f": expected one live run, got {runs_before}")
+                run_id = runs_before[0]["id"]
+                started = time.monotonic()
+                fault()
+                if restore_before_card:
+                    # Desk restart: the card can only appear once the
+                    # desk is back on its persisted state. The relay
+                    # watchdog clears the orphan meanwhile (asserted
+                    # below before any resume).
+                    restore()
+                # One actionable recovery decision on the desk.
+                def carded():
+                    try:
+                        cards = [c for c in api("desk")["needs_you"]
+                                 if c.get("session_id") == owner
+                                 and c.get("kind") in (
+                                     "stalled", "blocked_mission")]
+                    except (RuntimeError, OSError):
+                        return False
+                    return len(cards) == 1 and (
+                        cards[0].get("kind") == "blocked_mission"
+                        or cards[0].get("reason") in (
+                            "interrupted", "failed", "blocked"))
+                eventually(carded, 120)
+                card = [c for c in api("desk")["needs_you"]
+                        if c.get("session_id") == owner
+                        and c.get("kind") in (
+                            "stalled", "blocked_mission")][0]
+                if not restore_before_card:
+                    restore()
+                eventually(lambda: probe("a"), 60)
+                # Zero orphan workers: no fake CLI process may remain
+                # in worker A before the resume launches a new one.
+                def no_orphan():
+                    # Slim image has no ps; scan /proc cmdlines.
+                    out = subprocess.run(
+                        ["docker", "exec", "krino-worker-a", "python3",
+                         "-c",
+                         "import os,sys; me=str(os.getpid()); hits=[]\n"
+                         "for p in os.listdir('/proc'):\n"
+                         " if not p.isdigit() or p==me: continue\n"
+                         " try: cmd=open('/proc/'+p+'/cmdline','rb').read()\n"
+                         " except OSError: continue\n"
+                         " if b'worker.py' in cmd: hits.append(p)\n"
+                         "print(hits); sys.exit(1 if hits else 0)"],
+                        capture_output=True, text=True)
+                    return out.returncode == 0
+                eventually(no_orphan, 60)
+                elapsed = time.monotonic() - started
+                check(elapsed < 300,
+                      slug + f": recovery decision took {elapsed:.0f}s")
+                # Identity + evidence survive the fault.
+                after = live(task["id"])["task"]
+                check(after["owner_session"] == owner
+                      and after.get("note") == slug + "-pre"
+                      and not after.get("result"),
+                      slug + ": mission identity/evidence changed")
+                runs = api("sessions/" + owner)["runs"]
+                check(len(runs) == 1 and runs[0]["id"] == run_id
+                      and runs[0].get("outcome") in (
+                          "interrupted", "failed", "stopped"),
+                      slug + f": faulted run record wrong: {runs}")
+                with sqlite3.connect(str(desk / "krino.db"),
+                                     timeout=10) as db:
+                    attempts = db.execute(
+                        "SELECT attempt_no,status,run_id FROM "
+                        "task_attempts WHERE task_id=? ORDER BY "
+                        "attempt_no", (task["id"],)).fetchall()
+                    owners = db.execute(
+                        "SELECT COUNT(*) FROM sessions WHERE task_id=?",
+                        (task["id"],)).fetchone()[0]
+                check(owners == 1,
+                      slug + f": duplicate assignment, {owners} sessions")
+                check(attempts and attempts[0][2] == run_id
+                      and attempts[0][1] in ("failed", "cancelled"),
+                      slug + f": attempt record wrong: {attempts}")
+                # Resume the recorded mission, not a new one.
+                api(f"sessions/{owner}/resume",
+                    {"text": "Resume after " + slug + " fault."})
+                done = wait_result(task["id"], slug + " recovered", 120)
+                check(done["task"]["owner_session"] == owner
+                      and done["task"].get("note") == slug + "-resumed",
+                      slug + ": resumed mission identity changed")
+                def settled():
+                    runs = api("sessions/" + owner)["runs"]
+                    return (len(runs) == 2
+                            and runs[0]["id"] == run_id
+                            and runs[1].get("outcome") == "ok")
+                eventually(settled, 60)
+                runs = api("sessions/" + owner)["runs"]
+                print("recovery case ok:", slug, flush=True)
+                return {
+                    "mission_id": task["id"], "session_id": owner,
+                    "faulted_run_id": run_id,
+                    "faulted_outcome": runs[0].get("outcome"),
+                    "resumed_run_id": runs[1]["id"],
+                    "card_reason": card.get("reason"),
+                    "actionable_cards": 1, "orphan_workers": 0,
+                    "sessions_for_mission": owners,
+                    "attempts_before_resume": [
+                        list(a) for a in attempts],
+                    "decision_seconds": round(elapsed, 1)}
+
+            def restart_desk():
+                desk_proc.kill()
+                desk_proc.wait(timeout=10)
+
+            def start_desk():
+                nonlocal desk_proc
+                desk_proc = subprocess.Popen(
+                    [str(main_bin), "serve", "--state", str(desk),
+                     "--port", str(desk_port)],
+                    env=env, cwd=folder, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL)
+                eventually(ready)
+
+            stage("recovery20")
+            recovery = {}
+            # Desk restart during execution: persisted mission state
+            # must surface interrupted; the relay watchdog clears
+            # the orphan child while the desk is down.
+            recovery["desk_restart"] = recovery_case(
+                "desk-restart", "Recovery desk-restart A",
+                restart_desk, start_desk, restore_before_card=True)
+            # Connection loss: pausing worker A freezes the relay
+            # (no packets either way) without terminating it.
+            recovery["connection_loss"] = recovery_case(
+                "connection-loss", "Recovery connection-loss A",
+                lambda: run(["docker", "pause", "krino-worker-a"]),
+                lambda: run(["docker", "unpause", "krino-worker-a"]))
+            # Worker termination: hard-kill the container mid-run,
+            # then start it again on the same state volume.
+            recovery["worker_termination"] = recovery_case(
+                "worker-kill", "Recovery worker-kill A",
+                lambda: run(["docker", "kill", "krino-worker-a"]),
+                lambda: run(["docker", "start", "krino-worker-a"]))
+            evidence["recovery_20"] = recovery
+
+            stage("restart-identity")
             # Restart each worker, state preserved, identity unchanged.
             for label in ("a", "b"):
                 run(["docker", "restart", "krino-worker-" + label])
@@ -468,6 +646,7 @@ def main():
                       "identity changed after restart: " + label)
             evidence["restart_identity_preserved"] = True
 
+            stage("disconnect")
             # Disconnect A; B stays usable; A recovers on reconnect.
             run(["docker", "stop", "krino-worker-a"])
             check(not probe("a"), "A probe should fail while stopped")
@@ -476,6 +655,7 @@ def main():
             eventually(lambda: probe("a"))
             evidence["disconnect_reconnect"] = True
 
+            stage("revoke")
             # Revoke A's pairing mid-run (#16): the live grant dies,
             # post-revocation op never lands, B is the positive control.
             revoke_task = mission("implementer", "Scope revoke A", proj_a,
@@ -521,7 +701,9 @@ def main():
             print(json.dumps(evidence, indent=2))
             print("PASS two isolated container relay workers paired, scoped, "
                   "same-run collaboration with desk artifact, direct "
-                  "dispatch, dispatch-only preflight, expired, restarted, "
+                  "dispatch, dispatch-only preflight, fault-recovered "
+                  "(desk restart, connection loss, worker kill), "
+                  "expired, restarted, "
                   "disconnected/reconnected, revoked selectively with "
                   "audit receipts")
             succeeded = True
@@ -550,4 +732,11 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as exc:
+        # Surface stage + cause as a check annotation so a red run
+        # is diagnosable without log access.
+        print(f"::error title=relay_containers stage={STAGE[0]}::"
+              f"{type(exc).__name__}: {exc}", flush=True)
+        raise
