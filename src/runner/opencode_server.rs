@@ -13,6 +13,18 @@
 //! `/api` is accepted and normalized away, so users do not have to guess the suffix. Detection
 //! never trusts a bare 200: v2's web UI serves its SPA shell (200 HTML) for unknown paths, so a
 //! probe only counts as success when the body is JSON with the expected shape.
+//!
+//! Provider failure policy (#22): the configured model is never
+//! silently swapped. Model selection (v2 session model switch) and
+//! prompt submission retry only explicit transient provider answers
+//! (rate limit / 502 / 503 / 504, plus transport errors on the
+//! idempotent model switch), bounded to `PROVIDER_MAX_ATTEMPTS`
+//! total attempts with the identical model every time. Permanent
+//! answers (unavailable model, exhausted quota, auth) and uncertain
+//! prompt submissions (transport timeout: the prompt may already
+//! have been accepted, so re-sending could duplicate the turn) stop
+//! immediately with an actionable error naming the model and the
+//! choices. No fallback or paid model is ever tried.
 use super::runtime::LiveControl;
 #[cfg(test)]
 use super::harness::ServerHarness;
@@ -185,6 +197,9 @@ pub struct ServerTurnOutcome {
     pub aborted: bool,
     /// Terminal provider/stream error that ended the turn, if any.
     pub error: Option<String>,
+    /// Exact provider attempts for prompt submission (first call
+    /// included, <= PROVIDER_MAX_ATTEMPTS).
+    pub provider_attempts: usize,
 }
 
 /// Host part of a URL (lowercased, brackets stripped), for proxy decisions.
@@ -428,6 +443,92 @@ fn post_json(endpoint: &OpenCodeEndpoint, path: &str, directory: Option<&str>, b
     raw.json()
         .map(Some)
         .ok_or_else(|| bad(format!("OpenCode server POST {path} returned invalid JSON")))
+}
+
+/// Total provider attempts (first call included) for one model
+/// selection or prompt submission (#22). Bounded, same model.
+pub const PROVIDER_MAX_ATTEMPTS: usize = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProviderFailure {
+    /// Explicit transient answer: the request was not accepted.
+    Transient,
+    /// Retrying the same model cannot succeed (unavailable model,
+    /// exhausted quota, auth, other 4xx).
+    Permanent,
+    /// No explicit answer: a prompt may already have been accepted,
+    /// so an automatic re-send could duplicate the turn.
+    Uncertain,
+}
+
+fn classify_provider_failure(status: Option<u16>, detail: &str, idempotent: bool) -> ProviderFailure {
+    let d = detail.to_ascii_lowercase();
+    if ["quota", "usage limit", "billing", "insufficient",
+        "model not found", "unknown model", "unavailable model",
+        "model is unavailable", "no such model"]
+        .iter().any(|needle| d.contains(needle)) {
+        return ProviderFailure::Permanent;
+    }
+    match status {
+        Some(429 | 502 | 503 | 504) => ProviderFailure::Transient,
+        Some(_) => ProviderFailure::Permanent,
+        None if idempotent => ProviderFailure::Transient,
+        None => ProviderFailure::Uncertain,
+    }
+}
+
+/// POST with the #22 provider policy. Returns the response and the
+/// exact attempt count. Every attempt sends the identical body, so
+/// the configured model in it (or selected by it) cannot drift.
+fn post_json_provider(
+    endpoint: &OpenCodeEndpoint,
+    path: &str,
+    directory: Option<&str>,
+    body: &Value,
+    model: Option<&str>,
+    idempotent: bool,
+) -> Result<(Option<Value>, usize)> {
+    let model_label = model.map(str::trim).filter(|m| !m.is_empty())
+        .unwrap_or("the configured model");
+    let mut attempt = 0usize;
+    loop {
+        attempt += 1;
+        let (failure, detail) = match request_raw(endpoint, "POST", path, directory, Some(body)) {
+            Ok(raw) if (200..300).contains(&raw.status) => {
+                let value = if raw.status == 204 || raw.body.trim().is_empty() {
+                    None
+                } else {
+                    match raw.json() {
+                        Some(v) => Some(v),
+                        None => return Err(bad(format!(
+                            "OpenCode server POST {path} returned invalid JSON"))),
+                    }
+                };
+                return Ok((value, attempt));
+            }
+            Ok(raw) => {
+                let err = status_error("POST", path, &raw);
+                (classify_provider_failure(Some(raw.status), &err.message, idempotent),
+                 err.message)
+            }
+            Err(e) => (classify_provider_failure(None, &e.message, idempotent), e.message),
+        };
+        match failure {
+            ProviderFailure::Transient if attempt < PROVIDER_MAX_ATTEMPTS => {
+                std::thread::sleep(Duration::from_millis(200 << (attempt - 1)));
+            }
+            ProviderFailure::Transient => return Err(bad(format!(
+                "Provider still failing after {attempt} attempts for model {model_label} ({detail}). \
+                 No other model was tried. Wait and resume, or explicitly choose another model."))),
+            ProviderFailure::Permanent => return Err(bad(format!(
+                "Provider cannot serve model {model_label} ({detail}). \
+                 No other model was tried. Choose an available model or fix the provider, then resume."))),
+            ProviderFailure::Uncertain => return Err(bad(format!(
+                "Provider submission for model {model_label} is uncertain ({detail}); \
+                 the prompt may already have been accepted, so it was not re-sent. \
+                 Check the session, then resume explicitly. No other model was tried."))),
+        }
+    }
 }
 
 fn put_json(endpoint: &OpenCodeEndpoint, path: &str, directory: Option<&str>, body: &Value) -> Result<Option<Value>> {
@@ -728,7 +829,7 @@ fn send_prompt(
     system: Option<&str>,
     model: Option<&str>,
     steer: bool,
-) -> Result<()> {
+) -> Result<usize> {
     match version {
         ApiVersion::V1 => {
             let mut body = json!({
@@ -740,11 +841,24 @@ fn send_prompt(
             if let Some(m) = parse_model(model) {
                 body["model"] = m;
             }
-            // Prefer prompt_async (returns 204 immediately while SSE streams live); fall back to /message.
-            if post_json(endpoint, &format!("/session/{ext_id}/prompt_async"), directory, &body).is_err() {
-                let _ = post_json(endpoint, &format!("/session/{ext_id}/message"), directory, &body)?;
+            // Prefer prompt_async (returns 204 immediately while SSE
+            // streams live). Fall back to /message only when the
+            // async route itself is missing (404): a provider answer
+            // (rate limit, quota, unavailable model) must not be
+            // re-submitted through a second route (#22).
+            match post_json_provider(
+                endpoint, &format!("/session/{ext_id}/prompt_async"),
+                directory, &body, model, false) {
+                Ok((_, attempts)) => Ok(attempts),
+                Err(e) if e.message.contains("returned HTTP 404")
+                    && !e.message.to_ascii_lowercase().contains("model") => {
+                    let (_, attempts) = post_json_provider(
+                        endpoint, &format!("/session/{ext_id}/message"),
+                        directory, &body, model, false)?;
+                    Ok(attempts)
+                }
+                Err(e) => Err(e),
             }
-            Ok(())
         }
         ApiVersion::V2 => {
             // v2 prompt body is {text, delivery?, resume?} — no model/system
@@ -754,14 +868,20 @@ fn send_prompt(
             if steer {
                 body["delivery"] = json!("steer");
             }
-            match post_json(endpoint, &format!("/api/session/{ext_id}/prompt"), None, &body) {
-                Ok(_) => Ok(()),
-                Err(e) if steer => {
+            match post_json_provider(
+                endpoint, &format!("/api/session/{ext_id}/prompt"),
+                None, &body, model, false) {
+                Ok((_, attempts)) => Ok(attempts),
+                Err(e) if steer && (e.message.contains("returned HTTP 400")
+                    || e.message.contains("returned HTTP 404")) => {
                     // Older 2.x may not know the steer delivery; a plain
-                    // prompt still lands in the session inbox.
-                    let _ = e;
-                    post_json(endpoint, &format!("/api/session/{ext_id}/prompt"), None, &json!({ "text": prompt }))?;
-                    Ok(())
+                    // prompt still lands in the session inbox. Only a
+                    // route/shape rejection falls back, never a
+                    // provider failure (#22).
+                    let (_, attempts) = post_json_provider(
+                        endpoint, &format!("/api/session/{ext_id}/prompt"),
+                        None, &json!({ "text": prompt }), model, false)?;
+                    Ok(attempts)
                 }
                 Err(e) => Err(e),
             }
@@ -955,14 +1075,20 @@ pub fn run_server_turn(
                 Some((provider, id)) => json!({"id": id, "providerID": provider}),
                 None => json!({"id": m}),
             };
-            // Best effort: a rejected model switch surfaces in the turn
-            // itself (execution.failed) rather than failing session setup.
-            let _ = post_json(
+            // Never best-effort (#22): if the configured model cannot
+            // be selected, proceeding would silently run the session
+            // default (possibly a paid model). The switch is
+            // idempotent, so transient answers retry bounded with
+            // the identical model; permanent answers stop the turn
+            // before any prompt is sent.
+            post_json_provider(
                 req.endpoint,
                 &format!("/api/session/{ext_id}/model"),
                 None,
                 &json!({"model": model_ref}),
-            );
+                Some(m),
+                true,
+            )?;
         }
         if let Some(sys) = req.system.map(str::trim).filter(|s| !s.is_empty()) {
             let attached = put_json(
@@ -1018,7 +1144,7 @@ pub fn run_server_turn(
     }
 
     // 3. Fire the prompt asynchronously.
-    send_prompt(req.endpoint, version, &ext_id, req.directory, &prompt_text, req.system, req.model, false)?;
+    let provider_attempts = send_prompt(req.endpoint, version, &ext_id, req.directory, &prompt_text, req.system, req.model, false)?;
 
     // 4. Stream SSE until session.idle / session.error / abort / EOF.
     let msg_id = new_uuid();
@@ -1294,6 +1420,15 @@ pub fn run_server_turn(
     };
 
     if let Some(err) = run_error {
+        // In-stream provider failure (#22): the prompt was already
+        // accepted, so no automatic re-send (it could duplicate
+        // tool side effects) and no model swap. Terminal, with the
+        // configured model and the operator's choices named.
+        let model_label = req.model.map(str::trim).filter(|m| !m.is_empty())
+            .unwrap_or("the configured model");
+        let err = format!(
+            "{err} (model {model_label}; no other model was tried and the prompt was not re-sent. \
+             Fix the provider or explicitly choose another model, then resume.)");
         sink(vec![json!({"type": "RUN_ERROR", "message": err})], Some("Failed".into()));
         return Ok(ServerTurnOutcome {
             external_session_id: ext_id,
@@ -1302,6 +1437,7 @@ pub fn run_server_turn(
             exit_code: Some(1),
             aborted: was_aborted,
             error: Some(err),
+            provider_attempts,
         });
     }
 
@@ -1316,6 +1452,7 @@ pub fn run_server_turn(
         exit_code: Some(0),
         aborted: was_aborted,
         error: None,
+        provider_attempts,
     })
 }
 
@@ -1950,5 +2087,193 @@ mod tests {
         let reqs = seen.lock().unwrap().join("\n---\n");
         assert!(reqs.contains("\"delivery\"") && reqs.contains("\"steer\""), "{reqs}");
         assert!(reqs.contains("/api/session/ses_v2_1/interrupt"), "{reqs}");
+    }
+
+    // ---- #22 provider recovery: bounded retries, model preserved ----
+
+    fn provider_turn(port: u16, model: &str) -> Result<ServerTurnOutcome> {
+        run_server_turn(
+            ServerTurnRequest {
+                endpoint: &endpoint(port),
+                krino_session: "s-provider",
+                run_id: 22,
+                title: "Provider recovery",
+                directory: None,
+                system: None,
+                prompt: "Do the work",
+                model: Some(model),
+                existing_external_id: None,
+            },
+            |_| {},
+            |_| {},
+            |_, _| {},
+        )
+    }
+
+    #[test]
+    fn recovery22_classification_bounds_transient_permanent_uncertain() {
+        use ProviderFailure::*;
+        assert_eq!(classify_provider_failure(Some(429), "rate limited", false), Transient);
+        assert_eq!(classify_provider_failure(Some(503), "unavailable", false), Transient);
+        assert_eq!(classify_provider_failure(Some(504), "gateway timeout", false), Transient);
+        assert_eq!(classify_provider_failure(Some(429), "quota exhausted", false), Permanent);
+        assert_eq!(classify_provider_failure(Some(404), "model not found", true), Permanent);
+        assert_eq!(classify_provider_failure(Some(401), "auth", false), Permanent);
+        assert_eq!(classify_provider_failure(None, "timed out", false), Uncertain);
+        assert_eq!(classify_provider_failure(None, "timed out", true), Transient);
+        assert_eq!(PROVIDER_MAX_ATTEMPTS, 3);
+    }
+
+    #[test]
+    fn recovery22_transient_prompt_retries_bounded_same_model_then_succeeds() {
+        let mut prompts = 0usize;
+        let (port, seen, handle) = mock_server(9, move |first, _| {
+            if first.starts_with("GET /api/info") {
+                (404, "application/json", "{}".into())
+            } else if first.starts_with("GET /global/health") {
+                (200, "application/json", r#"{"healthy":true,"version":"1.0.0"}"#.into())
+            } else if first.starts_with("POST /session ") || first.starts_with("POST /session?") {
+                (200, "application/json", r#"{"id":"ses_p22"}"#.into())
+            } else if first.starts_with("GET /event") {
+                (200, "text/event-stream",
+                 "data: {\"type\":\"session.idle\",\"properties\":{\"sessionID\":\"ses_p22\"}}\n\n".into())
+            } else if first.contains("/prompt_async") {
+                prompts += 1;
+                match prompts {
+                    1 => (429, "application/json", r#"{"message":"rate limited, retry"}"#.into()),
+                    2 => (503, "application/json", r#"{"message":"provider unavailable"}"#.into()),
+                    _ => (204, "application/json", String::new()),
+                }
+            } else if first.starts_with("GET /session/ses_p22/message") {
+                (200, "application/json", r#"[{"role":"assistant","parts":[{"type":"text","text":"done"}]}]"#.into())
+            } else if first.contains("/diff") {
+                (200, "application/json", "[]".into())
+            } else {
+                (404, "application/json", "{}".into())
+            }
+        });
+        let outcome = provider_turn(port, "opencode/free-model").unwrap();
+        let _ = handle.join();
+        assert_eq!(outcome.exit_code, Some(0));
+        assert_eq!(outcome.provider_attempts, 3, "first call + 2 bounded retries");
+        let reqs = seen.lock().unwrap();
+        let prompt_reqs: Vec<_> = reqs.iter().filter(|r| r.contains("/prompt_async")).collect();
+        assert_eq!(prompt_reqs.len(), 3);
+        for req in &prompt_reqs {
+            assert!(req.contains("\"providerID\":\"opencode\"")
+                && req.contains("\"modelID\":\"free-model\""), "{req}");
+        }
+        assert!(!reqs.iter().any(|r| r.contains("paid")
+                || r.starts_with("POST /session/ses_p22/message")),
+            "no fallback route or paid model: {reqs:?}");
+    }
+
+    #[test]
+    fn recovery22_exhausted_quota_is_terminal_one_attempt_no_fallback() {
+        let (port, seen, handle) = mock_server(5, |first, _| {
+            if first.starts_with("GET /api/info") {
+                (404, "application/json", "{}".into())
+            } else if first.starts_with("GET /global/health") {
+                (200, "application/json", r#"{"healthy":true,"version":"1.0.0"}"#.into())
+            } else if first.starts_with("POST /session ") || first.starts_with("POST /session?") {
+                (200, "application/json", r#"{"id":"ses_p22"}"#.into())
+            } else if first.starts_with("GET /event") {
+                (200, "text/event-stream", String::new())
+            } else if first.contains("/prompt_async") {
+                (429, "application/json", r#"{"message":"quota exhausted for this account"}"#.into())
+            } else {
+                (404, "application/json", "{}".into())
+            }
+        });
+        let err = provider_turn(port, "opencode/free-model").unwrap_err();
+        let _ = handle.join();
+        assert!(err.message.contains("opencode/free-model"), "{}", err.message);
+        assert!(err.message.contains("No other model was tried"), "{}", err.message);
+        assert!(err.message.contains("Choose an available model"), "{}", err.message);
+        let reqs = seen.lock().unwrap();
+        assert_eq!(reqs.iter().filter(|r| r.contains("/prompt_async")).count(), 1);
+        assert!(!reqs.iter().any(|r| r.contains("paid")), "{reqs:?}");
+    }
+
+    #[test]
+    fn recovery22_unavailable_v2_model_stops_before_any_prompt() {
+        let (port, seen, handle) = mock_server(3, |first, _| {
+            if first.starts_with("GET /api/info") {
+                (200, "application/json", r#"{"version":"2.4.5"}"#.into())
+            } else if first.starts_with("POST /api/session ") || first.starts_with("POST /api/session?") {
+                (200, "application/json", r#"{"data":{"id":"ses_v2_p22"}}"#.into())
+            } else if first.contains("/model") {
+                (404, "application/json", r#"{"message":"model not found: free-model"}"#.into())
+            } else {
+                (404, "application/json", "{}".into())
+            }
+        });
+        let err = provider_turn(port, "opencode/free-model").unwrap_err();
+        let _ = handle.join();
+        assert!(err.message.contains("opencode/free-model"), "{}", err.message);
+        assert!(err.message.contains("No other model was tried"), "{}", err.message);
+        let reqs = seen.lock().unwrap();
+        assert_eq!(reqs.iter().filter(|r| r.contains("/model")).count(), 1);
+        assert!(!reqs.iter().any(|r| r.contains("/prompt")),
+            "prompt must not run on the session default model: {reqs:?}");
+    }
+
+    #[test]
+    fn recovery22_transient_v2_model_switch_retries_identical_model() {
+        let mut switches = 0usize;
+        let (port, seen, handle) = mock_server(9, move |first, _| {
+            if first.starts_with("GET /api/info") {
+                (200, "application/json", r#"{"version":"2.4.5"}"#.into())
+            } else if first.starts_with("POST /api/session ") || first.starts_with("POST /api/session?") {
+                (200, "application/json", r#"{"data":{"id":"ses_v2_p22"}}"#.into())
+            } else if first.contains("/model") {
+                switches += 1;
+                if switches < 3 {
+                    (503, "application/json", r#"{"message":"provider unavailable"}"#.into())
+                } else {
+                    (200, "application/json", r#"{"data":{}}"#.into())
+                }
+            } else if first.starts_with("GET /api/event") {
+                (200, "text/event-stream",
+                 "data: {\"type\":\"session.idle\",\"properties\":{\"sessionID\":\"ses_v2_p22\"}}\n\n".into())
+            } else if first.contains("/prompt") {
+                (200, "application/json", r#"{"data":{"id":"inbox_1"}}"#.into())
+            } else if first.contains("/message") {
+                (200, "application/json", r#"[{"role":"assistant","parts":[{"type":"text","text":"done"}]}]"#.into())
+            } else if first.contains("/diff") {
+                (200, "application/json", "[]".into())
+            } else {
+                (404, "application/json", "{}".into())
+            }
+        });
+        let outcome = provider_turn(port, "opencode/free-model").unwrap();
+        let _ = handle.join();
+        assert_eq!(outcome.exit_code, Some(0));
+        assert_eq!(outcome.provider_attempts, 1, "prompt itself needed one attempt");
+        let reqs = seen.lock().unwrap();
+        let switch_reqs: Vec<_> = reqs.iter().filter(|r| r.contains("/model")).collect();
+        assert_eq!(switch_reqs.len(), 3, "bounded at PROVIDER_MAX_ATTEMPTS total");
+        for req in &switch_reqs {
+            assert!(req.contains("\"id\":\"free-model\"")
+                && req.contains("\"providerID\":\"opencode\""), "{req}");
+        }
+        assert!(!reqs.iter().any(|r| r.contains("paid")), "{reqs:?}");
+    }
+
+    #[test]
+    fn recovery22_uncertain_prompt_submission_is_not_resent() {
+        // Dead endpoint: no explicit provider answer, so a prompt
+        // submission is uncertain and must stop after one attempt
+        // rather than risk duplicating an accepted turn.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let err = post_json_provider(
+            &endpoint(port), "/api/session/ses/prompt", None,
+            &json!({"text": "hi"}), Some("opencode/free-model"), false)
+            .unwrap_err();
+        assert!(err.message.contains("uncertain"), "{}", err.message);
+        assert!(err.message.contains("not re-sent"), "{}", err.message);
+        assert!(err.message.contains("No other model was tried"), "{}", err.message);
     }
 }
