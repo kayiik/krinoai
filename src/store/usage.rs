@@ -139,6 +139,9 @@ impl Store {
         if !task_exists {
             return Ok(());
         }
+        // A negative figure is invalid provider data, not a count:
+        // treat it as missing (unknown), never store it and never let
+        // it fail event recording or the backfill at Store::open.
         let count = |names: &[&str]| -> Option<i64> {
             usage.iter().find_map(|(k, v)| {
                 let normalized = k
@@ -150,6 +153,7 @@ impl Store {
                     .contains(&normalized.as_str())
                     .then(|| v.as_i64())
                     .flatten()
+                    .filter(|n| *n >= 0)
             })
         };
         let input = UsageEventInput {
@@ -569,14 +573,20 @@ impl Store {
 
 /// Per-step retry limits from a stored definition JSON, walking
 /// parallel children and loop bodies like the engine's step map.
+/// Only a configured limit is collected: an absent `retry_limit`
+/// means no configured limit to report, so it must not surface as a
+/// 0/0 hit for every executed step. An explicitly configured 0 is
+/// a real limit (no retries allowed) and is reported.
 fn collect_retry_limits(definition: &Value, out: &mut BTreeMap<String, i64>) {
     fn walk(steps: Option<&Vec<Value>>, out: &mut BTreeMap<String, i64>) {
         for step in steps.into_iter().flatten() {
-            if let Some(key) = step.get("key").and_then(Value::as_str) {
-                out.insert(
-                    key.to_owned(),
-                    step.get("retry_limit").and_then(Value::as_i64).unwrap_or(0),
-                );
+            if let (Some(key), Some(limit)) = (
+                step.get("key").and_then(Value::as_str),
+                step.get("retry_limit")
+                    .and_then(Value::as_i64)
+                    .filter(|limit| *limit >= 0),
+            ) {
+                out.insert(key.to_owned(), limit);
             }
             walk(step.get("steps").and_then(Value::as_array), out);
             walk(step.get("body_steps").and_then(Value::as_array), out);
@@ -842,6 +852,137 @@ mod tests {
             assert!(hit.contains("2 attempts, 1 retries"), "{hit}");
             assert!(hit.contains("100 input / 50 output tokens"), "{hit}");
         }
+    }
+
+    #[test]
+    fn unconfigured_retry_limit_is_not_a_hit() {
+        let (s, _dir) = test_store();
+        let (mission, child) = fixture(&s);
+        {
+            let db = s.db();
+            // Executed step (child: 2 attempts, 1 retry) with no
+            // retry_limit configured, and a send-back budget it is
+            // well inside: no limit may report a hit.
+            db.execute(
+                "INSERT INTO workflow_runs(id,workflow_id,definition_revision,definition,workspace_id,status,created_at,updated_at,mission_id)
+                 VALUES('run-1','wf',1,?1,1,'succeeded',0,0,?2)",
+                params![
+                    json!({"max_attempts":5,"steps":[{"key":"a","kind":"mission"}]}).to_string(),
+                    mission
+                ],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO workflow_step_runs(run_id,step_key,kind,generation,attempt,status,task_id,created_at,updated_at)
+                 VALUES('run-1','a','mission',1,2,'succeeded',?1,0,0)",
+                [child],
+            )
+            .unwrap();
+        }
+        let usage = s.mission_usage(mission).unwrap();
+        assert!(
+            usage["limits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|l| l["kind"] != "retry"),
+            "unconfigured retry limit must not be reported: {usage}"
+        );
+        assert_eq!(usage["limit_hits"], json!([]), "{usage}");
+
+        // An explicitly configured 0 is a real limit and does hit.
+        {
+            let db = s.db();
+            db.execute(
+                "UPDATE workflow_runs SET definition=?1 WHERE id='run-1'",
+                [json!({"max_attempts":5,"steps":[{"key":"a","kind":"mission","retry_limit":0}]})
+                    .to_string()],
+            )
+            .unwrap();
+        }
+        let usage = s.mission_usage(mission).unwrap();
+        let retry: Vec<&Value> = usage["limits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|l| l["kind"] == "retry")
+            .collect();
+        assert_eq!(retry.len(), 1, "{usage}");
+        assert_eq!(retry[0]["limit"], 0);
+        assert_eq!(retry[0]["hit"], true, "{usage}");
+    }
+
+    #[test]
+    fn negative_token_figures_are_missing_not_stored_or_fatal() {
+        let (s, _dir) = test_store();
+        let (mission, _child) = fixture(&s);
+        let finished = |usage: Value| json!({"type":"RUN_FINISHED","result":{"usage":usage}});
+        // No receipt identity: negative input is missing, not stored
+        // as a negative total; the valid output figure still counts.
+        s.add_event(
+            Some("s1"),
+            Some(1),
+            finished(json!({"inputTokens":-100,"outputTokens":50})),
+        )
+        .unwrap();
+        let usage = s.mission_usage(mission).unwrap();
+        assert_eq!(usage["tokens"]["events"], 1, "{usage}");
+        assert_eq!(usage["tokens"]["input_tokens"], Value::Null, "{usage}");
+        assert_eq!(usage["tokens"]["reported_input_tokens"], Value::Null);
+        assert_eq!(usage["tokens"]["reported_output_tokens"], 50);
+        assert_eq!(usage["estimated_cost"]["amount_micro_usd"], Value::Null);
+
+        // Explicit receipt identity: recording must not fail, and the
+        // receipt supersedes the run-scoped row with input missing.
+        s.add_event(
+            Some("s1"),
+            Some(1),
+            finished(json!({"receipt_id":"rcpt-neg","inputTokens":-200,"outputTokens":60})),
+        )
+        .unwrap();
+        let usage = s.mission_usage(mission).unwrap();
+        assert_eq!(usage["tokens"]["events"], 1, "{usage}");
+        assert_eq!(usage["tokens"]["input_tokens"], Value::Null, "{usage}");
+        assert_eq!(usage["tokens"]["reported_output_tokens"], 60);
+
+        // All figures negative: nothing is recorded, nothing fails.
+        s.add_event(
+            Some("s1"),
+            Some(1),
+            finished(json!({"receipt_id":"rcpt-all-neg","inputTokens":-1,"outputTokens":-2})),
+        )
+        .unwrap();
+        let usage = s.mission_usage(mission).unwrap();
+        assert_eq!(usage["tokens"]["events"], 1, "{usage}");
+        assert_eq!(usage["tokens"]["reported_output_tokens"], 60);
+    }
+
+    #[test]
+    fn negative_token_backfill_does_not_break_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("state");
+        let mission = {
+            let s = Store::open(&root).unwrap();
+            let (mission, _child) = fixture(&s);
+            // A stored pre-table RUN_FINISHED with a receipt identity
+            // and a negative figure, as backfill finds it at open.
+            let db = s.db();
+            db.execute(
+                "INSERT INTO events(at,session_id,run_id,type,data) VALUES(25000,'s1',1,'RUN_FINISHED',?1)",
+                [json!({"type":"RUN_FINISHED","result":{"usage":{
+                    "receipt_id":"rcpt-old","inputTokens":-100,"outputTokens":50}}})
+                .to_string()],
+            )
+            .unwrap();
+            mission
+        };
+        // Backfill at Store::open must succeed and treat the
+        // negative figure as missing.
+        let s = Store::open(&root).unwrap();
+        let usage = s.mission_usage(mission).unwrap();
+        assert_eq!(usage["tokens"]["events"], 1, "{usage}");
+        assert_eq!(usage["tokens"]["input_tokens"], Value::Null, "{usage}");
+        assert_eq!(usage["tokens"]["reported_output_tokens"], 50);
     }
 
     #[test]
