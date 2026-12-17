@@ -354,7 +354,7 @@ impl Store {
             "settled" => 1,
             "approval" => 2,
             "human_task" => 1,
-            "workflow_gate" | "watch_budget" | "message_budget" => 3,
+            "workflow_gate" | "intent_verification" | "watch_budget" | "message_budget" => 3,
             "attention" => 4,
             "stalled" | "blocked_mission" => 5,
             "review" => 9,
@@ -445,6 +445,11 @@ impl Store {
                 text("step"),
                 text("workflow")
             ),
+            "intent_verification" => format!(
+                "Verify the external effect at step {} in {} before it can continue",
+                text("step"),
+                text("workflow")
+            ),
             "watch_budget" => format!(
                 "{} paused after {} check-ins and a further matching change",
                 text("assistant"),
@@ -480,6 +485,7 @@ impl Store {
             "human_task" => format!("Your task · {}", text("title")),
             "review" => format!("Review · {}", text("title")),
             "workflow_gate" => format!("Gate · {} · {}", text("workflow"),text("step")),
+            "intent_verification" => format!("Verify external effect · {} · {}", text("workflow"),text("step")),
             "watch_budget" => format!("Watch budget · {} check-ins", text("assistant")),
             "message_budget" => format!("Message budget · {}", person()),
             "routine_paused" => format!("Routine · {}", text("name")),

@@ -17,6 +17,7 @@ pub(super) fn routes() -> Router<Shared> {
         .route("/api/workflow-runs/{id}/gates/{step}", post(gate))
         .route("/api/workflow-runs/{id}/pause", post(pause_workflow_run))
         .route("/api/workflow-runs/{id}/resume", post(resume_workflow_run))
+        .route("/api/workflow-runs/{id}/intent-verification", post(resolve_intent_verification))
         .route("/api/workflow-runs/{id}/cancel", post(cancel_workflow_run))
         .route("/api/workflow-runs/{id}/bindings", post(rebind_workflow_role))
         .route("/api/events", post(emit_event))
@@ -412,6 +413,29 @@ async fn resume_workflow_run(
     blocking(move || {
         let run = app.store.resume_workflow_run(&id, now_ms())?;
         Ok(Json(json!({"run":app.store.workflow_run(&run.id)?})))
+    })
+    .await
+}
+
+/// #19: operator verification of an uncertain external effect.
+/// Confirming requires the verified external reference; declaring
+/// it did not happen voids the intent so a fresh attempt may write.
+async fn resolve_intent_verification(
+    State(app): State<Shared>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    bytes: Bytes,
+) -> ApiResult {
+    let actor = operator(&app, &h)?;
+    let input = body(&bytes, &["intent_key", "outcome", "external_ref"])?;
+    let intent_key = req_str(&input, "intent_key")?.to_owned();
+    let outcome = req_str(&input, "outcome")?.to_owned();
+    let external_ref = input.get("external_ref").and_then(Value::as_str).map(str::to_owned);
+    blocking(move || {
+        let result = app.store.resolve_external_intent_verification(
+            &id, &intent_key, &outcome, external_ref.as_deref(), &actor,
+        )?;
+        Ok(Json(json!({"verification": result, "run": app.store.workflow_run(&id)?})))
     })
     .await
 }

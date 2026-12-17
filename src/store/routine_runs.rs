@@ -1680,6 +1680,261 @@ mod tests {
         assert!(s.materialize_routines(900_000, &ZONE).unwrap().is_empty());
     }
 
+    // Issue #21: routine scheduling across time zones and downtime.
+    // Fixture inputs/expected instants below are the saved comparison
+    // set for the Windows run in #27; Linux completes this check.
+    // Honest label: zones are injected fakes (fixed UTC-6 for Mexico
+    // City, which has had no DST since 2022, and a US-Eastern-style
+    // seasonal zone for the fold), so this proves occurrence
+    // arithmetic, persistence and exactly-once materialization, not
+    // OS zone-database correctness on a real host.
+
+    fn utc_ms(y: i32, m: u8, d: u8, h: u8, min: u8) -> i64 {
+        let dt = Date::from_calendar_date(y, time::Month::try_from(m).unwrap(), d)
+            .unwrap()
+            .with_hms(h, min, 0)
+            .unwrap();
+        i64::try_from(dt.assume_utc().unix_timestamp_nanos() / 1_000_000).unwrap()
+    }
+
+    const MEXICO_CITY: Zone = Zone {
+        offset: -6,
+        identity: "America/Mexico_City",
+        unavailable: false,
+    };
+
+    /// Seasonal zone with a repeated fall-back hour (2026-11-01,
+    /// 01:00-02:00 occurs at UTC-4 then UTC-5) and a spring gap.
+    struct Seasonal;
+
+    impl LocalZone for Seasonal {
+        fn local_at(&self, ms: i64) -> Result<PrimitiveDateTime> {
+            let dst = ms >= utc_ms(2026, 3, 8, 7, 0) && ms < utc_ms(2026, 11, 1, 6, 0);
+            let dt = OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
+                .unwrap();
+            Ok(PrimitiveDateTime::new(dt.date(), dt.time())
+                - Duration::hours(if dst { 4 } else { 5 }))
+        }
+
+        fn resolve(&self, local: PrimitiveDateTime) -> Result<Vec<i64>> {
+            let mut candidates = Vec::new();
+            for offset in [4, 5] {
+                let ms = i64::try_from(
+                    (local + Duration::hours(offset))
+                        .assume_utc()
+                        .unix_timestamp_nanos()
+                        / 1_000_000,
+                )
+                .unwrap();
+                if self.local_at(ms)? == local {
+                    candidates.push(ms);
+                }
+            }
+            Ok(candidates)
+        }
+
+        fn stamp(&self, _: Date, _: Date) -> Result<(String, String)> {
+            Ok(("Seasonal".into(), "2026".into()))
+        }
+    }
+
+    fn weekly_routine(
+        s: &Store,
+        dir: &tempfile::TempDir,
+        name: &str,
+        weekdays: &[u8],
+        at: &str,
+        timezone: &str,
+        now_ms: i64,
+        zone: &dyn LocalZone,
+    ) -> routines::RoutineRow {
+        s.create_routine(
+            &json!({
+                "name":name, "workspace":dir.path().to_str().unwrap(), "agent":"coder",
+                "mission":{"title":name,"brief":"Scheduled check","done_when":"Done"},
+                "repeat":{"kind":"weekly","weekdays":weekdays,"time":at,"timezone":timezone}
+            }),
+            now_ms,
+            zone,
+        )
+        .unwrap()
+    }
+
+    fn scheduling_store() -> (Db, tempfile::TempDir) {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant"))
+            .unwrap();
+        (s, dir)
+    }
+
+    #[test]
+    fn m3_occurrence_mexico_city_local_and_utc_weekly_exactly_once_across_restart() {
+        let (s, dir) = scheduling_store();
+        // Created Sunday 2026-12-13 12:00Z; both routines Mondays 09:00.
+        let created = utc_ms(2026, 12, 13, 12, 0);
+        let local = weekly_routine(&s, &dir, "Local", &[1], "09:00", "local", created, &MEXICO_CITY);
+        let utc = weekly_routine(&s, &dir, "UTC", &[1], "09:00", "UTC", created, &MEXICO_CITY);
+        // 09:00 in Mexico City (UTC-6) is 15:00Z; 09:00 UTC is 09:00Z.
+        assert_eq!(local.next_run_at, Some(utc_ms(2026, 12, 14, 15, 0)));
+        assert_eq!(
+            local.next_slot.as_ref().unwrap().key,
+            "local:2026-12-14T09:00"
+        );
+        assert_eq!(utc.next_run_at, Some(utc_ms(2026, 12, 14, 9, 0)));
+        assert_eq!(utc.next_slot.as_ref().unwrap().key, "UTC:2026-12-14T09:00");
+
+        // Monday 09:30Z: only the UTC occurrence is due.
+        let runs = s
+            .materialize_routines(utc_ms(2026, 12, 14, 9, 30), &MEXICO_CITY)
+            .unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].routine_id, utc.id);
+        assert_eq!(runs[0].scheduled_for, Some(utc_ms(2026, 12, 14, 9, 0)));
+        assert_eq!(
+            runs[0].occurrence_key.as_deref(),
+            Some("UTC:2026-12-14T09:00")
+        );
+
+        // Monday 15:30Z: the Mexico City occurrence is due.
+        let runs = s
+            .materialize_routines(utc_ms(2026, 12, 14, 15, 30), &MEXICO_CITY)
+            .unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].routine_id, local.id);
+        assert_eq!(runs[0].scheduled_for, Some(utc_ms(2026, 12, 14, 15, 0)));
+        assert_eq!(
+            runs[0].occurrence_key.as_deref(),
+            Some("local:2026-12-14T09:00")
+        );
+
+        // Restart: reopening the database and re-running due selection
+        // at the same instant creates no second occurrence or mission.
+        let root = s.root.clone();
+        drop(s);
+        let s = Store::open(&root).unwrap();
+        assert!(s
+            .materialize_routines(utc_ms(2026, 12, 14, 15, 30), &MEXICO_CITY)
+            .unwrap()
+            .is_empty());
+        assert_eq!(counts(&s).0, 2);
+        assert_eq!(counts(&s).1, 2);
+        assert_eq!(s.routine_runs(&local.id, 10).unwrap().len(), 1);
+        assert_eq!(s.routine_runs(&utc.id, 10).unwrap().len(), 1);
+        // Next occurrences are the following Monday at the same instants.
+        assert_eq!(
+            s.routine(&local.id).unwrap().next_run_at,
+            Some(utc_ms(2026, 12, 21, 15, 0))
+        );
+        assert_eq!(
+            s.routine(&utc.id).unwrap().next_run_at,
+            Some(utc_ms(2026, 12, 21, 9, 0))
+        );
+    }
+
+    #[test]
+    fn m3_occurrence_weekly_downtime_records_missed_and_fires_latest_only() {
+        let (s, dir) = scheduling_store();
+        let row = weekly_routine(
+            &s,
+            &dir,
+            "UTC",
+            &[1],
+            "09:00",
+            "UTC",
+            utc_ms(2026, 12, 13, 12, 0),
+            &MEXICO_CITY,
+        );
+        // Desk down across the Dec 14, 21 and 28 slots; back Dec 30.
+        // Exactly the latest occurrence fires once — no burst replay —
+        // and the missed slots are recorded in the retired watermark.
+        let runs = s
+            .materialize_routines(utc_ms(2026, 12, 30, 12, 0), &MEXICO_CITY)
+            .unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].scheduled_for, Some(utc_ms(2026, 12, 28, 9, 0)));
+        assert_eq!(
+            runs[0].occurrence_key.as_deref(),
+            Some("UTC:2026-12-28T09:00")
+        );
+        let saved = s.routine(&row.id).unwrap();
+        assert_eq!(saved.retired_slots.utc.as_deref(), Some("2026-12-28T09:00"));
+        assert_eq!(saved.next_run_at, Some(utc_ms(2027, 1, 4, 9, 0)));
+
+        // Restart after downtime catch-up does not re-fire anything.
+        let root = s.root.clone();
+        drop(s);
+        let s = Store::open(&root).unwrap();
+        assert!(s
+            .materialize_routines(utc_ms(2026, 12, 30, 12, 0), &MEXICO_CITY)
+            .unwrap()
+            .is_empty());
+        assert_eq!(counts(&s).0, 1);
+        assert_eq!(s.routine_runs(&row.id, 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn m3_occurrence_repeated_fall_back_hour_runs_once_at_earlier_fold_across_restart() {
+        let (s, dir) = scheduling_store();
+        // Sundays 01:30 local; 2026-11-01 01:30 repeats (UTC-4, then UTC-5).
+        let row = weekly_routine(
+            &s,
+            &dir,
+            "Fold",
+            &[7],
+            "01:30",
+            "local",
+            utc_ms(2026, 10, 31, 12, 0),
+            &Seasonal,
+        );
+        // Earlier fold: 01:30 at UTC-4 is 05:30Z.
+        assert_eq!(row.next_run_at, Some(utc_ms(2026, 11, 1, 5, 30)));
+        assert_eq!(
+            row.next_slot.as_ref().unwrap().key,
+            "local:2026-11-01T01:30"
+        );
+
+        let runs = s
+            .materialize_routines(utc_ms(2026, 11, 1, 5, 45), &Seasonal)
+            .unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].scheduled_for, Some(utc_ms(2026, 11, 1, 5, 30)));
+        assert_eq!(
+            runs[0].occurrence_key.as_deref(),
+            Some("local:2026-11-01T01:30")
+        );
+        // Following Sunday is unambiguous standard time: 01:30 at UTC-5.
+        assert_eq!(
+            s.routine(&row.id).unwrap().next_run_at,
+            Some(utc_ms(2026, 11, 8, 6, 30))
+        );
+
+        // Restart, then due selection during and after the repeated
+        // hour (06:45Z is 01:45 at UTC-5) creates no second occurrence.
+        let root = s.root.clone();
+        drop(s);
+        let s = Store::open(&root).unwrap();
+        for now in [utc_ms(2026, 11, 1, 6, 45), utc_ms(2026, 11, 1, 7, 30)] {
+            assert!(s.materialize_routines(now, &Seasonal).unwrap().is_empty());
+        }
+        assert_eq!(counts(&s).0, 1);
+        assert_eq!(s.routine_runs(&row.id, 10).unwrap().len(), 1);
+
+        // One-open rule: with that mission still open, the next due
+        // slot creates no second open occurrence; it is retired
+        // without backlog and the cursor advances a week.
+        assert!(s
+            .materialize_routines(utc_ms(2026, 11, 8, 7, 0), &Seasonal)
+            .unwrap()
+            .is_empty());
+        let saved = s.routine(&row.id).unwrap();
+        assert_eq!(
+            saved.retired_slots.local.as_deref(),
+            Some("2026-11-08T01:30")
+        );
+        assert_eq!(saved.next_run_at, Some(utc_ms(2026, 11, 15, 6, 30)));
+        assert_eq!(s.routine_runs(&row.id, 10).unwrap().len(), 1);
+    }
+
     /// Slice 3.3: mission completion reads attempts. An open attempt
     /// keeps a finished task unfinished, and a failed native run that a
     /// later attempt has superseded is not a mission failure while the
