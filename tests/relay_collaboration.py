@@ -214,6 +214,23 @@ elif title == "Scope probe A":
     for name, args in attempts:
         denied(name, **args)
     tool("report",result="scope probe complete denied="+str(len(attempts)))
+elif title.startswith("Recovery "):
+    # #20 fault recovery: first run records its pid + a pre-fault
+    # note, then sleeps until the fault kills/interrupts it. The
+    # resumed run (same mission/session, count file in the mounted
+    # workspace) reports completion. A duplicate assignment would
+    # show as a second session or a third run desk-side.
+    slug = title.split()[1]
+    count_file = Path.cwd()/("recovery-count-" + slug)
+    round_no = int(count_file.read_text())+1 if count_file.exists() else 1
+    count_file.write_text(str(round_no))
+    if round_no == 1:
+        Path.cwd().joinpath("recovery-" + slug + ".pid").write_text(str(os.getpid()))
+        tool("update",note=slug+"-pre")
+        time.sleep(180)
+        raise RuntimeError("recovery first run was not interrupted")
+    tool("update",note=slug+"-resumed")
+    tool("report",result=slug+" recovered")
 elif title in ("Delivery implement", "Delivery review"):
     # #18 seeded-defect delivery: A commits calc.py (defect first,
     # corrected on the repair round; always defect in budget mode),

@@ -15,6 +15,14 @@
 //! with CREATE_NO_WINDOW and abort uses `taskkill /T /F` (a job
 //! object is the follow-up; see the module note in `runner`).
 //!
+//! Desk-loss watchdog (#20): the desk polls `/runs/{id}/events`
+//! every ~250ms for the whole turn, so that poll is the heartbeat.
+//! If it stops (desk restart, connection loss) the child would
+//! otherwise keep running as an orphan and a later resume could
+//! duplicate the assignment. A run whose events have not been
+//! polled within the watchdog window is aborted here, on the
+//! relay, without needing the desk to come back first.
+//!
 //! The GitHub token from a lease lives in process memory only
 //! (`RelayRunInner::github_token`), is injected into the child env,
 //! and is dropped when the run ends. It is never written to a file,
@@ -37,7 +45,35 @@ use std::{
     path::PathBuf,
     process::{ChildStdin, Command, Stdio},
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
+
+/// Default desk-poll watchdog window. The desk polls events every
+/// ~250ms and only pauses polling while it answers one worker call,
+/// so 45s of silence means the desk is gone, not busy. Well inside
+/// the #20 five-minute recovery bound.
+pub const POLL_WATCHDOG_MS: u64 = 45_000;
+/// Relay-side override that may only shorten the watchdog window
+/// (disposable verification runs prove orphan cleanup without
+/// waiting out the default); invalid values fall back to it.
+pub const POLL_WATCHDOG_ENV: &str = "KRINO_RELAY_POLL_WATCHDOG_MS";
+
+pub(crate) fn parse_poll_watchdog_ms(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(1_000, POLL_WATCHDOG_MS))
+        .unwrap_or(POLL_WATCHDOG_MS)
+}
+
+fn poll_watchdog() -> Duration {
+    Duration::from_millis(parse_poll_watchdog_ms(
+        std::env::var(POLL_WATCHDOG_ENV).ok().as_deref(),
+    ))
+}
+
+/// Pure stale decision for the watchdog thread (unit-testable).
+pub(crate) fn poll_is_stale(last_poll: Instant, now: Instant, window: Duration) -> bool {
+    now.duration_since(last_poll) >= window
+}
 
 pub struct RelayRunInner {
     worker: Option<worker::Bridge>,
@@ -50,6 +86,8 @@ pub struct RelayRunInner {
     pub github_token: Option<String>,
     pub stdin: Option<ChildStdin>,
     pub pid: Option<u32>,
+    /// Last desk event poll for this run (the #20 heartbeat).
+    pub last_poll: Instant,
 }
 
 pub struct RelayRunState {
@@ -182,6 +220,7 @@ async fn create_run(
             github_token: req.lease.as_ref().map(|l| l.github_token.clone()),
             stdin: None,
             pid: None,
+            last_poll: Instant::now(),
         }),
     });
 
@@ -281,6 +320,32 @@ async fn create_run(
         let mut inner = run_state.inner.lock().unwrap();
         inner.stdin = stdin;
         inner.pid = Some(pid);
+    }
+
+    // #20 watchdog: abort the child if the desk stops polling its
+    // events (desk restart / connection loss), so no orphan worker
+    // survives to duplicate a resumed assignment. Exits on its own
+    // once the run leaves `running`.
+    {
+        let run_for_watchdog = run_state.clone();
+        let window = poll_watchdog();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(250));
+            let stale = {
+                let inner = run_for_watchdog.inner.lock().unwrap();
+                if inner.status != "running" {
+                    return;
+                }
+                poll_is_stale(inner.last_poll, Instant::now(), window)
+            };
+            if stale {
+                abort_child_with(
+                    &run_for_watchdog,
+                    "aborted: desk connection lost (no event poll within the watchdog window)",
+                );
+                return;
+            }
+        });
     }
 
     let run_for_thread = run_state.clone();
@@ -384,7 +449,8 @@ async fn get_run(State(state): State<Arc<RelayState>>, headers: HeaderMap, Path(
 
 async fn get_events(State(state): State<Arc<RelayState>>, headers: HeaderMap, Path(id): Path<String>) -> ApiResult {
     let run = get_run_state(&state, &headers, &id)?;
-    let inner = run.inner.lock().unwrap();
+    let mut inner = run.inner.lock().unwrap();
+    inner.last_poll = Instant::now();
     let mut sse = String::new();
     for ev in &inner.events {
         sse.push_str("data: ");
@@ -436,6 +502,10 @@ async fn abort_run(State(state): State<Arc<RelayState>>, headers: HeaderMap, Pat
 }
 
 fn abort_child(run: &RelayRunState) {
+    abort_child_with(run, "aborted");
+}
+
+fn abort_child_with(run: &RelayRunState, reason: &str) {
     let pid = {
         let mut inner = run.inner.lock().unwrap();
         if inner.status != "running" {
@@ -445,7 +515,7 @@ fn abort_child(run: &RelayRunState) {
         inner.stdin = None;
         inner.github_token = None;
         inner.worker = None;
-        inner.events.push(json!({"type": "run.error", "message": "aborted"}));
+        inner.events.push(json!({"type": "run.error", "message": reason}));
         inner.pid
     };
     if let Some(pid) = pid {
@@ -617,4 +687,22 @@ pub async fn serve_relay_tls_on(listener: crate::tls::TlsListener, state: Arc<Re
 pub async fn serve_relay_on(listener: tokio::net::TcpListener, state: Arc<RelayState>) -> Result<()> {
     axum::serve(listener, router(state)).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod watchdog_tests {
+    use super::*;
+
+    #[test]
+    fn recovery20_watchdog_window_only_shortens_and_stale_decision_is_exact() {
+        assert_eq!(parse_poll_watchdog_ms(None), POLL_WATCHDOG_MS);
+        assert_eq!(parse_poll_watchdog_ms(Some("8000")), 8_000);
+        assert_eq!(parse_poll_watchdog_ms(Some("999999")), POLL_WATCHDOG_MS);
+        assert_eq!(parse_poll_watchdog_ms(Some("1")), 1_000);
+        assert_eq!(parse_poll_watchdog_ms(Some("junk")), POLL_WATCHDOG_MS);
+        let t0 = Instant::now();
+        let window = Duration::from_millis(8_000);
+        assert!(!poll_is_stale(t0, t0 + Duration::from_millis(7_999), window));
+        assert!(poll_is_stale(t0, t0 + window, window));
+    }
 }
