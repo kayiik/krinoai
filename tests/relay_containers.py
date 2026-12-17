@@ -41,6 +41,14 @@ from relay_collaboration import (  # noqa: E402
     verify_direct_and_unsupported, verify_live_collaboration)
 
 
+STAGE = ["setup"]
+
+
+def stage(name):
+    STAGE[0] = name
+    print("stage:", name, flush=True)
+
+
 def check(value, message):
     if not value:
         raise RuntimeError(message)
@@ -228,6 +236,7 @@ def main():
             check(probe("a") and probe("b"), "initial probe failed")
             evidence["paired"] = True
 
+            stage("scope")
             # ---- #16 scope / expiry scenario, two projects ----
             proj_a = folder / "project-a-scope"; proj_a.mkdir()
             proj_b = folder / "project-b-scope"; proj_b.mkdir()
@@ -308,6 +317,7 @@ def main():
                 "ttl_ms": 60000, "run_outcome": expiry_run.get("outcome"),
                 "post_expiry_op_landed": False}
 
+            stage("collaboration17")
             # #17 scoped collaboration across the two containers: A
             # stays in one run for B's question and result; desk
             # sessions/replies/artifact and IDs are correlated, then
@@ -324,6 +334,7 @@ def main():
                 api, work, "box-b", "/usr/local/bin/worker.py"))
 
 
+            stage("delivery18")
             # ---- #18 live seeded-defect delivery workflow ----
             # A implements+commits in the shared repo, trusted script
             # verifies on the host, B read-only reviews exact commit,
@@ -476,6 +487,7 @@ def main():
             # (faulted + resumed) and one owner assignment.
             def recovery_case(slug, title, fault, restore,
                               restore_before_card=False):
+                stage("recovery-" + slug)
                 task = mission("implementer", title, proj_a,
                                "Fault recovery " + slug)
                 wait_note(task["id"], slug + "-pre")
@@ -600,6 +612,7 @@ def main():
                     stderr=subprocess.DEVNULL)
                 eventually(ready)
 
+            stage("recovery20")
             recovery = {}
             # Desk restart during execution: persisted mission state
             # must surface interrupted; the relay watchdog clears
@@ -621,6 +634,7 @@ def main():
                 lambda: run(["docker", "start", "krino-worker-a"]))
             evidence["recovery_20"] = recovery
 
+            stage("restart-identity")
             # Restart each worker, state preserved, identity unchanged.
             for label in ("a", "b"):
                 run(["docker", "restart", "krino-worker-" + label])
@@ -632,6 +646,7 @@ def main():
                       "identity changed after restart: " + label)
             evidence["restart_identity_preserved"] = True
 
+            stage("disconnect")
             # Disconnect A; B stays usable; A recovers on reconnect.
             run(["docker", "stop", "krino-worker-a"])
             check(not probe("a"), "A probe should fail while stopped")
@@ -640,6 +655,7 @@ def main():
             eventually(lambda: probe("a"))
             evidence["disconnect_reconnect"] = True
 
+            stage("revoke")
             # Revoke A's pairing mid-run (#16): the live grant dies,
             # post-revocation op never lands, B is the positive control.
             revoke_task = mission("implementer", "Scope revoke A", proj_a,
@@ -716,4 +732,11 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as exc:
+        # Surface stage + cause as a check annotation so a red run
+        # is diagnosable without log access.
+        print(f"::error title=relay_containers stage={STAGE[0]}::"
+              f"{type(exc).__name__}: {exc}", flush=True)
+        raise
