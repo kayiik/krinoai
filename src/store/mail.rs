@@ -1020,6 +1020,11 @@ mod tests {
         assert!(s.record_usage_event(&receipt).unwrap());
         assert!(!s.record_usage_event(&receipt).unwrap(), "a repeated receipt contributes once");
 
+        // A wake is eligible only after a successful turn on an idle session.
+        let initial = s.start_run(&target.id, "initial", "Work", "guarded", "", None).unwrap();
+        s.end_run(initial, Some(0), "ok").unwrap();
+        s.set_state(&target.id, "idle", None).unwrap();
+
         // Ten wakes, each charged by queue_mail_wake itself.
         for i in 0..10 {
             s.send_mail(None, Some(&sender.id), Some(&code(task)), "Clarification", "One detail").unwrap();

@@ -10143,9 +10143,13 @@ mod tests {
         assert_eq!(usage["tokens"]["total_tokens"], 1500, "{usage}");
         assert_eq!(usage["tokens"]["events"], 1, "{usage}");
         let hits = usage["limit_hits"].as_array().unwrap();
-        assert_eq!(hits.len(), 1, "{usage}");
-        let reason = hits[0].as_str().unwrap();
-        assert!(reason.starts_with("Send-back limit reached for step spec (2/2); "), "{usage}");
+        // Rework advances downstream generations too. Match the exact step
+        // we sent back and require a single receipt for its boundary.
+        let spec_hits: Vec<_> = hits.iter().filter_map(Value::as_str)
+            .filter(|r| r.starts_with("Send-back limit reached for step spec (2/2); "))
+            .collect();
+        assert_eq!(spec_hits.len(), 1, "{usage}");
+        let reason = spec_hits[0];
         assert!(reason.contains("mission totals: "), "{usage}");
         assert!(reason.contains("1000 input / 500 output tokens"), "{usage}");
     }

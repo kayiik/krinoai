@@ -489,7 +489,8 @@ impl Store {
                         Some(task) => Self::task_attempt_count_in(c, task)?,
                         None => 0,
                     };
-                    let retries_used = attempts_used.saturating_sub(1);
+                    // This is a signed count. Before the first attempt no retry is used.
+                    let retries_used = (attempts_used - 1).max(0);
                     // The next retry is disallowed once retries used
                     // reaches the limit (apply_step_failure_in).
                     let hit = attempts_used > 0 && retries_used >= *retry_limit;
