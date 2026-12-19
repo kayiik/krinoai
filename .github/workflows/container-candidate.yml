@@ -1,0 +1,116 @@
+# Krino #29: frozen-candidate verification (MuseX lane, MuseD cross-review).
+# Loads the EXACT OCI tars frozen by #25 (run 50345111925, candidate
+# 147e4cc28b96e9fa571f49fd1db049558a1b8b31) on NATIVE amd64/arm64 runners,
+# asserts tar hash + OCI digest before running anything, then runs a
+# controlled mission and volume-backed recreation via
+# tests/container_candidate.py. Build-only: pushes nothing, no secrets,
+# contents:read (+ actions:read to download the frozen run's artifacts).
+name: container-candidate
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  candidate:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+            runner_arch: x86_64
+            platform: linux/amd64
+            tar_sha256: 492337257c2f67628172b37618626a356171a33be1d57b6674a29b84258e4662
+            oci_digest: sha256:1a6a645278e48c4ad858b8c737ff56499eddaffd3187b81f66affbfb9afa9874
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            runner_arch: aarch64
+            platform: linux/arm64
+            tar_sha256: a244df0757d4e3286b791fa18463c1579ce5ddbffb1ee1d2aa2095c1e8e6198c
+            oci_digest: sha256:ef660836e854c66713a04914f6a01c5625715ad5a16aedd09dc88d159c1f3225
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    env:
+      CANDIDATE_SHA: 147e4cc28b96e9fa571f49fd1db049558a1b8b31
+      FROZEN_RUN_ID: "50345111925"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Assert source tree is the frozen candidate plus this harness
+        run: |
+          set -euo pipefail
+          # All tracked source must match the candidate; only the #29
+          # harness files may differ.
+          git fetch origin "$CANDIDATE_SHA" --depth 1
+          diffs="$(git diff --name-only "$CANDIDATE_SHA" -- . \
+            ':(exclude).github/workflows/container-candidate.yml' \
+            ':(exclude)tests/container_candidate.py' \
+            ':(exclude)tests/container_candidate_negative.py')"
+          if [ -n "$diffs" ]; then echo "unexpected diffs vs candidate:"; echo "$diffs"; exit 1; fi
+          echo "source == candidate $CANDIDATE_SHA (harness files excluded)"
+
+      - name: Download frozen OCI artifact from run ${{ env.FROZEN_RUN_ID }}
+        uses: actions/download-artifact@v4
+        with:
+          name: krino-oci-${{ matrix.arch }}-${{ env.CANDIDATE_SHA }}
+          run-id: ${{ env.FROZEN_RUN_ID }}
+          github-token: ${{ github.token }}
+          path: frozen
+
+      - name: Verify frozen tar hash and OCI digest, then load
+        run: |
+          set -euo pipefail
+          cd frozen
+          echo "${{ matrix.tar_sha256 }}  krino-${{ matrix.arch }}.tar" | sha256sum -c -
+          grep -q "oci_digest: ${{ matrix.oci_digest }}" "digest-${{ matrix.arch }}.txt"
+          grep -q "source_sha: $CANDIDATE_SHA" "digest-${{ matrix.arch }}.txt"
+          cat "digest-${{ matrix.arch }}.txt"
+          # `docker load` cannot import a buildx OCI-archive tar (it looks
+          # for docker-format manifest.json); skopeo's oci-archive ->
+          # docker-daemon copy is the lossless equivalent and preserves
+          # the exact frozen layers/config whose digest was just asserted.
+          if ! command -v skopeo >/dev/null; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq skopeo
+          fi
+          skopeo copy "oci-archive:krino-${{ matrix.arch }}.tar" docker-daemon:krino:candidate
+          docker image inspect krino:candidate --format 'arch={{.Architecture}} os={{.Os}} id={{.Id}}'
+          # Runner and image architectures must both match this matrix lane.
+          test "$(uname -m)" = "${{ matrix.runner_arch }}"
+          test "$(docker image inspect krino:candidate --format '{{.Architecture}}')" = "${{ matrix.arch }}"
+          echo "arch match: runner $(uname -m), image ${{ matrix.arch }}"
+
+      - name: Build the offline fake agent inside bookworm (candidate image's glibc)
+        # A runner-built binary links the runner's newer glibc and cannot
+        # exec in the bookworm-based candidate image; building in the same
+        # bookworm environment the candidate itself was built in avoids that.
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src rust:1.100-bookworm \
+            cargo build --locked --example fake_agent
+
+      - name: Derived test image (adds ONLY fake_agent to the frozen image)
+        run: |
+          set -euo pipefail
+          printf 'FROM krino:candidate\nCOPY fake_agent /usr/local/bin/fake_agent\n' > Dockerfile.candidate-test
+          cp target/debug/examples/fake_agent ./fake_agent
+          docker build -f Dockerfile.candidate-test -t krino:candidate-test .
+
+      - name: Negative tests (reproduced false passes must fail)
+        run: python3 tests/container_candidate_negative.py
+
+      - name: Mission + persisted-state recreation proof
+        run: |
+          set -euo pipefail
+          python3 tests/container_candidate.py --arch "${{ matrix.arch }}" \
+            | tee "candidate-evidence-${{ matrix.arch }}.json"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: krino29-evidence-${{ matrix.arch }}-${{ github.sha }}
+          path: candidate-evidence-${{ matrix.arch }}.json
+          if-no-files-found: warn
+          retention-days: 90
