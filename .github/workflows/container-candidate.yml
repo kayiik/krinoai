@@ -24,11 +24,13 @@ jobs:
         include:
           - arch: amd64
             runner: ubuntu-24.04
+            runner_arch: x86_64
             platform: linux/amd64
             tar_sha256: 492337257c2f67628172b37618626a356171a33be1d57b6674a29b84258e4662
             oci_digest: sha256:1a6a645278e48c4ad858b8c737ff56499eddaffd3187b81f66affbfb9afa9874
           - arch: arm64
             runner: ubuntu-24.04-arm
+            runner_arch: aarch64
             platform: linux/arm64
             tar_sha256: a244df0757d4e3286b791fa18463c1579ce5ddbffb1ee1d2aa2095c1e8e6198c
             oci_digest: sha256:ef660836e854c66713a04914f6a01c5625715ad5a16aedd09dc88d159c1f3225
@@ -45,10 +47,11 @@ jobs:
           set -euo pipefail
           # All tracked source must match the candidate; only the #29
           # harness files may differ.
-          git fetch origin "$CANDIDATE_SHA" --depth 1 || true
+          git fetch origin "$CANDIDATE_SHA" --depth 1
           diffs="$(git diff --name-only "$CANDIDATE_SHA" -- . \
             ':(exclude).github/workflows/container-candidate.yml' \
-            ':(exclude)tests/container_candidate.py' || true)"
+            ':(exclude)tests/container_candidate.py' \
+            ':(exclude)tests/container_candidate_negative.py')"
           if [ -n "$diffs" ]; then echo "unexpected diffs vs candidate:"; echo "$diffs"; exit 1; fi
           echo "source == candidate $CANDIDATE_SHA (harness files excluded)"
 
@@ -77,6 +80,10 @@ jobs:
           fi
           skopeo copy "oci-archive:krino-${{ matrix.arch }}.tar" docker-daemon:krino:candidate
           docker image inspect krino:candidate --format 'arch={{.Architecture}} os={{.Os}} id={{.Id}}'
+          # Runner and image architectures must both match this matrix lane.
+          test "$(uname -m)" = "${{ matrix.runner_arch }}"
+          test "$(docker image inspect krino:candidate --format '{{.Architecture}}')" = "${{ matrix.arch }}"
+          echo "arch match: runner $(uname -m), image ${{ matrix.arch }}"
 
       - name: Build the offline fake agent inside bookworm (candidate image's glibc)
         # A runner-built binary links the runner's newer glibc and cannot
@@ -92,6 +99,9 @@ jobs:
           printf 'FROM krino:candidate\nCOPY fake_agent /usr/local/bin/fake_agent\n' > Dockerfile.candidate-test
           cp target/debug/examples/fake_agent ./fake_agent
           docker build -f Dockerfile.candidate-test -t krino:candidate-test .
+
+      - name: Negative tests (reproduced false passes must fail)
+        run: python3 tests/container_candidate_negative.py
 
       - name: Mission + persisted-state recreation proof
         run: |
