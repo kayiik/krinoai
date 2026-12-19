@@ -1307,8 +1307,8 @@ mod tests {
         let first = s.start_run(&row.id, "start", "Earlier turn", "guarded", "", None).unwrap();
         s.add_event(Some(&row.id), Some(first), json!({"type": "RUN_ERROR",
             "message": "OpenCode server GET /api/info failed: io: Connection refused (os error 111)"})).unwrap();
-        s.end_run(first, Some(1), "failed").unwrap();
-        // Model the operator resolving the first failed hold before a later turn.
+        // The earlier turn completed. Its delayed error event must stay bound to it.
+        s.end_run(first, Some(0), "ok").unwrap();
         s.set_state(&row.id, "idle", None).unwrap();
         let second = s.start_run(&row.id, "resume", "Later turn", "guarded", "", None).unwrap();
         assert!(second > first, "the second run is the latest run");
