@@ -164,6 +164,10 @@ pub fn spawn_suspended(cmd: &mut Command, new_console: bool, kill_on_close: bool
             // Validate the program up front so a pre-start executable
             // failure still fails here, before any run is recorded.
             validate_executable(suspended_program(cmd))?;
+            // PR_SET_PDEATHSIG is Linux-only; on other Unix (macOS) there is
+            // no equivalent, so the child simply does not ask for it — the
+            // same gating src/relay/server.rs already uses.
+            #[cfg(target_os = "linux")]
             unsafe {
                 cmd.pre_exec(|| {
                     if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
