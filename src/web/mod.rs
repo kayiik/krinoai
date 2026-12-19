@@ -5121,6 +5121,112 @@ mod admission_tests {
         assert_eq!(router_with_bind(app, true).oneshot(evil_req).await.unwrap().status(), StatusCode::FORBIDDEN);
     }
 
+    /// #1 acceptance: the normal web/runtime path — POST /api/runtimes,
+    /// POST /api/sessions, one real dispatcher tick, then GET /api/desk
+    /// through the actual router — must show the constant safe cause and the
+    /// way out for a genuinely unreachable OpenCode server, while the
+    /// configured address never reaches the failure card or checklist.
+    #[tokio::test]
+    async fn recovery2_issue1_real_runtime_unreachable_failure_is_safe_and_bound_to_latest_run() {
+        let (app, dir) = app();
+        app.store.ensure_builtins("copilot", &dir.path().join("assistant")).unwrap();
+
+        // An unused loopback port: the real turn cannot connect.
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let address = format!("127.0.0.1:{port}");
+        let (status, body) = m3_api_request(&app, "POST", "/api/runtimes", json!({
+            "name": "Unreachable OpenCode",
+            "driver": "opencode-server",
+            "config": {"url": format!("https://{address}"), "auth_kind": "none"},
+            "auto_test": false
+        })).await;
+        assert_eq!(status, 200, "{body}");
+        let rt_id = body["runtime"]["id"].as_str().expect("runtime id").to_owned();
+        let rt = app.store.launch_runtime(&rt_id).unwrap();
+        assert_eq!(rt.driver, "opencode-server", "the created runtime drives this session's turn");
+
+        let (status, body) = m3_api_request(&app, "POST", "/api/sessions", json!({
+            "prompt": "Do the work",
+            "workspace": dir.path().to_str().unwrap(),
+            "tool": rt_id
+        })).await;
+        assert_eq!(status, 200, "{body}");
+        let sid = body["session"]["id"].as_str().expect("session id").to_owned();
+        assert_eq!(app.store.session(&sid).unwrap().tool, rt_id, "the session runs on that runtime");
+
+        // The real dispatcher launches the queued start; the turn fails to
+        // reach the server and the production finish path records it.
+        app.runner.tick().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let ended = app.store.runs(&sid).unwrap().iter().any(|r| r.ended_at.is_some());
+                // settle_run ends the run first and records RUN_ERROR immediately
+                // afterwards; wait for both sides of that production sequence.
+                let has_error: bool = app.store.db().query_row(
+                    "SELECT EXISTS(SELECT 1 FROM events WHERE session_id=?1 AND type='RUN_ERROR')",
+                    [&sid], |r| r.get(0),
+                ).unwrap();
+                if ended && has_error {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.expect("the unreachable turn and its RUN_ERROR must settle");
+        let ended = app.store.runs(&sid).unwrap().into_iter()
+            .find(|r| r.ended_at.is_some()).expect("the ended run");
+        assert_eq!(ended.exit_code, Some(1), "the connection failure settles as a failed turn");
+
+        // A genuine RUN_ERROR, bound to the exact latest run of this session.
+        // Keep the SQLite guard inside this block: the desk handler acquires
+        // the same mutex and must never be called while the guard is alive.
+        let (message, run_id, latest) = {
+            let db = app.store.db();
+            let cause: Option<(Option<String>, Option<i64>)> = db.query_row(
+                "SELECT json_extract(data,'$.message'), run_id FROM events
+                  WHERE session_id=?1 AND type='RUN_ERROR' ORDER BY id DESC LIMIT 1",
+                [&sid], |r| Ok((r.get(0)?, r.get(1)?)),
+            ).ok();
+            let (message, run_id) = cause.expect("a genuine RUN_ERROR from the real turn");
+            let message = message.expect("RUN_ERROR carries the transport text");
+            let latest: i64 = db.query_row("SELECT MAX(id) FROM runs WHERE session_id=?1",
+                [&sid], |r| r.get(0)).unwrap();
+            (message, run_id, latest)
+        };
+        assert!(message.contains("Connection refused"), "real connection refusal: {message}");
+        assert_eq!(run_id, Some(latest), "the cause belongs to the exact latest run");
+
+        // The desk as the operator's browser receives it.
+        let (status, desk) = m3_api_request(&app, "GET", "/api/desk", Value::Null).await;
+        assert_eq!(status, 200, "{desk}");
+        let expected = "OpenCode server could not be reached: connection refused. Start the \
+            OpenCode server, or check its configured address in Settings → Runtimes, then \
+            resume this session.";
+        let card = desk["needs_you"].as_array().unwrap().iter()
+            .find(|n| n["session_id"] == sid.as_str()).cloned()
+            .expect("the failed session has a stalled card");
+        assert_eq!(card["kind"], "stalled");
+        assert_eq!(card["reason"], "failed");
+        assert_eq!(card["detail"], expected, "exact constant safe detail, never the exit code");
+
+        let label = desk["grouped_needs"].as_array().unwrap().iter()
+            .flat_map(|g| g["checklist"].as_array().unwrap().iter())
+            .find(|item| item["ref"] == sid.as_str())
+            .map(|item| item["label"].as_str().unwrap().to_owned())
+            .expect("checklist entry for the stalled session");
+        assert!(label.starts_with("Resolve the problem: "), "{label}");
+        assert_eq!(label, format!("Resolve the problem: {expected}"), "{label}");
+        assert!(!card["detail"].as_str().unwrap().contains(&address),
+            "failure card leaked the configured address: {card}");
+        assert!(!label.contains(&address), "checklist leaked the configured address: {label}");
+        assert!(!card["detail"].as_str().unwrap().contains("Exited with code"),
+            "generic exit code won on the failure card: {card}");
+        assert!(!label.contains("Exited with code"),
+            "generic exit code won in the checklist: {label}");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn operator_mcp_key_allows_external_agent_steering_over_mcp() {
         let (app, _dir) = app();

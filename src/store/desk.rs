@@ -82,10 +82,81 @@ impl Store {
             .and_then(|step| step.output_schema.clone()))
     }
 
+    /// The failure reason recorded by the production finish path for the run
+    /// that is failing now: a `RUN_ERROR` bound to this session's latest run.
+    /// Timestamps are not enough — a delayed error written for an older run
+    /// must not be blamed on this one — and a launch failure is recorded
+    /// without a run id, so it keeps using its own `activity` below.
+    fn last_failure_cause(&self, session: &str) -> Result<Option<String>> {
+        let c = self.db();
+        Ok(c.query_row(
+            "SELECT json_extract(data,'$.message') FROM events
+              WHERE session_id=?1 AND type='RUN_ERROR'
+                AND run_id=(SELECT MAX(id) FROM runs WHERE session_id=?1)
+              ORDER BY id DESC LIMIT 1",
+            [session],
+            |r| r.get::<_, Option<String>>(0),
+        ).optional()?.flatten())
+    }
+
+    /// #1 deferred re-review: an `opencode-server` turn whose server is
+    /// unreachable shows a safe cause and the way out, instead of the bare
+    /// exit code the failure path writes over `activity`. Only causes we can
+    /// confirm are mapped, and only onto constant operator words: nothing the
+    /// transport or the provider sent is copied here, so addresses,
+    /// credentials and tokens stay in the session timeline where they were
+    /// recorded. The text is constant — the configured runtime name is not
+    /// interpolated either.
+    fn unreachable_failure(cause: &str) -> Option<String> {
+        let lower = cause.to_lowercase();
+        // Only Krino's own HTTP transport failures are evidence that the
+        // OpenCode server itself is unreachable. Provider/agent payloads may
+        // contain the same phrases (for example a database connection
+        // refusal) and must keep the generic failure path.
+        if !lower.starts_with("opencode server ") || !lower.contains(" failed: ") {
+            return None;
+        }
+        let reason = if lower.contains("connection refused") {
+            "could not be reached: connection refused"
+        } else if lower.contains("connection reset") || lower.contains("broken pipe") {
+            "could not be reached: the connection dropped"
+        } else if lower.contains("failed to lookup address") || lower.contains("name or service not known")
+            || lower.contains("no such host") || lower.contains("temporary failure in name resolution") {
+            "could not be reached: that address does not resolve"
+        } else if lower.contains("no route to host") || lower.contains("network is unreachable") {
+            "could not be reached: there is no route to that address"
+        } else {
+            // Unknown cause: fall back to the recorded activity and the exit
+            // code below. An unrecognised failure is never re-worded.
+            return None;
+        };
+        // Constant, operator-safe text: no provider wording, no configured
+        // runtime name, no address.
+        Some(format!(
+            "OpenCode server {reason}. Start the OpenCode server, or check its configured \
+             address in Settings → Runtimes, then resume this session."
+        ))
+    }
+
     fn stalled_detail(&self, s: &SessionRow) -> Result<String> {
         Ok(match s.waiting.as_deref() {
             Some("failed") => {
-                // The failure path records its reason in `activity` (for
+                // #1 deferred re-review: `finish_run` overwrites `activity`
+                // with a bare exit code, so the recorded cause ("Connection
+                // refused") never reached Inbox — the card read "Exited with
+                // code 1" while the timeline held the real reason. Only an
+                // `opencode-server` turn classified from its own run's
+                // recorded cause maps to the constant safe text; any other
+                // driver, a launch failure and an unknown cause keep the
+                // paths below exactly as they were.
+                if self.launch_runtime(&s.tool).is_ok_and(|rt| rt.driver == "opencode-server") {
+                    if let Some(cause) = self.last_failure_cause(&s.id)? {
+                        if let Some(detail) = Self::unreachable_failure(&cause) {
+                            return Ok(detail);
+                        }
+                    }
+                }
+                // The failure path also records its reason in `activity` (for
                 // example the missing-runtime launch error naming the
                 // install step). Surface that actionable reason on the
                 // inbox card instead of discarding it for a generic exit
@@ -1076,6 +1147,227 @@ mod tests {
         row.waiting = Some("failed".into());
         row.activity = Some("OpenCode CLI not found for runtime \"OpenCode (local ACP)\". Install OpenCode (>= 0.15.0) or set its executable path in Settings → Runtimes.".into());
         assert_eq!(s.stalled_detail(&row).unwrap(), row.activity.clone().unwrap());
+    }
+
+    /// The #1 re-review case, end to end: the production finish path records
+    /// the cause and then writes the generic exit code over `activity`, so the
+    /// card used to read "Exited with code 1" while the timeline said
+    /// connection refused. Both the card detail and the checklist the
+    /// operator reads must show the safe cause and the way out.
+    #[test]
+    fn recovery2_issue1_unreachable_run_failure_shows_safe_cause_and_way_out_on_card_and_checklist() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant")).unwrap();
+        let rt = s.create_runtime(&json!({"name": "Loopback OpenCode", "driver": "opencode-server",
+            "config": {"url": "http://127.0.0.1:4097/api", "auth_kind": "none"}}), "operator").unwrap();
+        let row = s.create_session(NewSession {
+            name: "Writer".into(), workspace: dir.path().to_string_lossy().into(),
+            origin: "launched", tool: rt.id.clone(), permissions: "guarded".into(),
+            ..Default::default()
+        }).unwrap();
+        let run = s.start_run(&row.id, "start", "Do the work", "guarded", "", None).unwrap();
+        s.add_event(Some(&row.id), Some(run), json!({"type": "RUN_ERROR",
+            "message": "OpenCode server GET /api/info failed: io: Connection refused (os error 111)"})).unwrap();
+        // `finish_run` (src/store/sessions.rs) ends the run with exit code 1
+        // and writes this generic text over `activity` — the defect. The test
+        // reproduces that exact end state with `end_run` + `set_activity`.
+        s.end_run(run, Some(1), "failed").unwrap();
+        s.set_activity(&row.id, "Exited with code 1").unwrap();
+        s.set_state(&row.id, "needs_you", Some("failed")).unwrap();
+
+        let desk = s.desk().unwrap();
+        let card = desk["needs_you"].as_array().unwrap().iter()
+            .find(|n| n["session_id"] == row.id).cloned()
+            .expect("exactly one stalled card for the failed session");
+        assert_eq!(card["kind"], "stalled");
+        assert_eq!(card["reason"], "failed");
+        let detail = card["detail"].as_str().unwrap();
+        assert!(detail.contains("connection refused"), "safe cause: {detail}");
+        assert!(detail.contains("OpenCode server"), "which runtime failed: {detail}");
+        assert!(!detail.contains("Loopback OpenCode"), "constant text, never the configured name: {detail}");
+        assert!(detail.contains("Settings → Runtimes"), "concrete next step: {detail}");
+        assert!(detail.contains("resume this session"), "concrete next step: {detail}");
+        assert!(!detail.contains("Exited with code"), "generic exit code must not win: {detail}");
+        assert!(!detail.contains("os error 111") && !detail.contains("127.0.0.1"),
+            "raw transport text stays in the timeline: {detail}");
+
+        let label = desk["grouped_needs"].as_array().unwrap().iter()
+            .flat_map(|g| g["checklist"].as_array().unwrap().iter())
+            .find(|item| item["ref"] == row.id)
+            .map(|item| item["label"].as_str().unwrap().to_owned())
+            .expect("checklist entry for the stalled session");
+        assert!(label.starts_with("Resolve the problem: "), "{label}");
+        assert!(label.contains("connection refused"), "{label}");
+        assert!(!label.contains("Exited with code"), "{label}");
+    }
+
+    /// The card is operator-facing: a cause that carries the address,
+    /// credentials or a token must never be copied into detail or checklist.
+    #[test]
+    fn recovery2_issue1_unreachable_failure_keeps_connection_secrets_out_of_card_and_checklist() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant")).unwrap();
+        let rt = s.create_runtime(&json!({"name": "Remote OpenCode", "driver": "opencode-server",
+            "config": {"url": "https://v2.example.com/api/", "auth_kind": "basic"}}), "operator").unwrap();
+        let row = s.create_session(NewSession {
+            name: "Writer".into(), workspace: dir.path().to_string_lossy().into(),
+            origin: "launched", tool: rt.id.clone(), permissions: "guarded".into(),
+            ..Default::default()
+        }).unwrap();
+        let run = s.start_run(&row.id, "start", "Do the work", "guarded", "", None).unwrap();
+        s.add_event(Some(&row.id), Some(run), json!({"type": "RUN_ERROR",
+            "message": "OpenCode server GET https://operator:supersecret@10.1.2.3:4096/api/info?token=ghp_redactedvalue failed: io: Connection refused (os error 111)"})).unwrap();
+        s.end_run(run, Some(1), "failed").unwrap();
+        s.set_activity(&row.id, "Exited with code 1").unwrap();
+        s.set_state(&row.id, "needs_you", Some("failed")).unwrap();
+
+        let desk = s.desk().unwrap();
+        let card = desk["needs_you"].as_array().unwrap().iter()
+            .find(|n| n["session_id"] == row.id).cloned().expect("stalled card");
+        let detail = card["detail"].as_str().unwrap().to_owned();
+        let label = desk["grouped_needs"].as_array().unwrap().iter()
+            .flat_map(|g| g["checklist"].as_array().unwrap().iter())
+            .find(|item| item["ref"] == row.id)
+            .map(|item| item["label"].as_str().unwrap().to_owned()).expect("checklist entry");
+        for secret in ["supersecret", "ghp_redactedvalue", "10.1.2.3", "operator:", "token="] {
+            assert!(!detail.contains(secret), "detail leaked {secret}: {detail}");
+            assert!(!label.contains(secret), "checklist leaked {secret}: {label}");
+        }
+        assert!(detail.contains("connection refused"), "{detail}");
+    }
+
+    /// An unrecognised cause is not re-worded: the card falls back to the
+    /// exit code it already showed, and the raw text stays in the timeline.
+    #[test]
+    fn recovery2_issue1_unclassified_failure_cause_falls_back_to_the_exit_code_text() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant")).unwrap();
+        let rt = s.create_runtime(&json!({"name": "Loopback OpenCode", "driver": "opencode-server",
+            "config": {"url": "http://127.0.0.1:4097/api", "auth_kind": "none"}}), "operator").unwrap();
+        let row = s.create_session(NewSession {
+            name: "Writer".into(), workspace: dir.path().to_string_lossy().into(),
+            origin: "launched", tool: rt.id.clone(), permissions: "guarded".into(),
+            ..Default::default()
+        }).unwrap();
+        let run = s.start_run(&row.id, "start", "Do the work", "guarded", "", None).unwrap();
+        s.end_run(run, Some(1), "failed").unwrap();
+        s.add_event(Some(&row.id), Some(run), json!({"type": "RUN_ERROR",
+            "message": "the provider answered HTTP 418 with a body nobody recognises"})).unwrap();
+        s.set_activity(&row.id, "Exited with code 1").unwrap();
+        s.set_state(&row.id, "needs_you", Some("failed")).unwrap();
+        let desk = s.desk().unwrap();
+        let card = desk["needs_you"].as_array().unwrap().iter()
+            .find(|n| n["session_id"] == row.id).cloned().expect("stalled card");
+        assert_eq!(card["detail"], "Exited with code 1");
+        assert!(!card["detail"].as_str().unwrap().contains("418"), "raw cause stays in the timeline");
+
+        // Provider/agent text can contain a transport-looking phrase without
+        // proving that the OpenCode server itself is unreachable.
+        s.add_event(Some(&row.id), Some(run), json!({"type": "RUN_ERROR",
+            "message": "provider payload: downstream database connection refused"})).unwrap();
+        let desk = s.desk().unwrap();
+        let card = desk["needs_you"].as_array().unwrap().iter()
+            .find(|n| n["session_id"] == row.id).cloned().expect("stalled card");
+        assert_eq!(card["detail"], "Exited with code 1",
+            "provider text must not be reclassified as an unreachable OpenCode server");
+
+        // No recorded activity at all: the exit code itself is the fallback.
+        s.set_activity(&row.id, "").unwrap();
+        assert_eq!(s.session(&row.id).unwrap().activity.as_deref(), Some(""));
+        let detail = s.stalled_detail(&s.session(&row.id).unwrap()).unwrap();
+        assert_eq!(detail, "The agent exited with code 1.");
+    }
+
+    /// Only the unreachable mapping changes. Timeouts and the other holds
+    /// keep their own copy, and a timeout cause is never re-worded.
+    #[test]
+    fn recovery2_issue1_timeout_and_other_holds_are_not_remapped_as_unreachable() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant")).unwrap();
+        let rt = s.create_runtime(&json!({"name": "Loopback OpenCode", "driver": "opencode-server",
+            "config": {"url": "http://127.0.0.1:4097/api", "auth_kind": "none"}}), "operator").unwrap();
+        let row = s.create_session(NewSession {
+            name: "Writer".into(), workspace: dir.path().to_string_lossy().into(),
+            origin: "launched", tool: rt.id.clone(), permissions: "guarded".into(),
+            ..Default::default()
+        }).unwrap();
+        let run = s.start_run(&row.id, "start", "Do the work", "guarded", "", None).unwrap();
+        s.add_event(Some(&row.id), Some(run), json!({"type": "RUN_ERROR",
+            "message": "the run timed out waiting for the provider to answer"})).unwrap();
+        s.set_activity(&row.id, "Stopped: the run exceeded its time limit").unwrap();
+        s.set_state(&row.id, "needs_you", Some("failed")).unwrap();
+        let failed = s.stalled_detail(&s.session(&row.id).unwrap()).unwrap();
+        assert_eq!(failed, "Stopped: the run exceeded its time limit", "a timeout keeps its own text");
+
+        for (hold, phrase) in [("ended", "ended its turn"), ("interrupted", "not restarted"),
+            ("blocked", "no reason given"), ("approval_context", "situation changed")] {
+            s.set_state(&row.id, "needs_you", Some(hold)).unwrap();
+            let detail = s.stalled_detail(&s.session(&row.id).unwrap()).unwrap();
+            assert!(detail.contains(phrase), "{hold}: {detail}");
+            assert!(!detail.contains("connection refused"), "{hold}: {detail}");
+        }
+    }
+
+    /// A delayed `RUN_ERROR` written for an older run must not be blamed on
+    /// the run that is failing now: the cause joins on the exact latest run.
+    #[test]
+    fn recovery2_issue1_stale_error_from_an_older_run_is_not_blamed_on_the_current_failure() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant")).unwrap();
+        let rt = s.create_runtime(&json!({"name": "Loopback OpenCode", "driver": "opencode-server",
+            "config": {"url": "http://127.0.0.1:4097/api", "auth_kind": "none"}}), "operator").unwrap();
+        let row = s.create_session(NewSession {
+            name: "Writer".into(), workspace: dir.path().to_string_lossy().into(),
+            origin: "launched", tool: rt.id.clone(), permissions: "guarded".into(),
+            ..Default::default()
+        }).unwrap();
+        let first = s.start_run(&row.id, "start", "Earlier turn", "guarded", "", None).unwrap();
+        s.add_event(Some(&row.id), Some(first), json!({"type": "RUN_ERROR",
+            "message": "OpenCode server GET /api/info failed: io: Connection refused (os error 111)"})).unwrap();
+        // The earlier turn completed. Its delayed error event must stay bound to it.
+        s.end_run(first, Some(0), "ok").unwrap();
+        s.set_state(&row.id, "idle", None).unwrap();
+        let second = s.start_run(&row.id, "resume", "Later turn", "guarded", "", None).unwrap();
+        assert!(second > first, "the second run is the latest run");
+        s.end_run(second, Some(1), "failed").unwrap();
+        // The current failure recorded no cause of its own.
+        s.set_activity(&row.id, "Exited with code 1").unwrap();
+        s.set_state(&row.id, "needs_you", Some("failed")).unwrap();
+
+        let desk = s.desk().unwrap();
+        let card = desk["needs_you"].as_array().unwrap().iter()
+            .find(|n| n["session_id"] == row.id).cloned().expect("stalled card");
+        let detail = card["detail"].as_str().unwrap();
+        assert!(!detail.contains("connection refused"),
+            "a stale cause must not be blamed on the current run: {detail}");
+        assert!(detail.contains("code 1"), "exit-code fallback: {detail}");
+    }
+
+    /// The mapping is for `opencode-server` turns only: another driver's
+    /// connection refusal keeps the exit-code card it already had.
+    #[test]
+    fn recovery2_issue1_connection_refused_on_an_unrelated_driver_is_not_remapped() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant")).unwrap();
+        let rt = s.create_runtime(&json!({"name": "Copilot Work", "driver": "copilot"}), "operator").unwrap();
+        let row = s.create_session(NewSession {
+            name: "Writer".into(), workspace: dir.path().to_string_lossy().into(),
+            origin: "launched", tool: rt.id.clone(), permissions: "guarded".into(),
+            ..Default::default()
+        }).unwrap();
+        let run = s.start_run(&row.id, "start", "Do the work", "guarded", "", None).unwrap();
+        s.end_run(run, Some(1), "failed").unwrap();
+        s.add_event(Some(&row.id), Some(run), json!({"type": "RUN_ERROR",
+            "message": "copilot: connection refused while dialing the agent service"})).unwrap();
+        s.set_activity(&row.id, "Exited with code 1").unwrap();
+        s.set_state(&row.id, "needs_you", Some("failed")).unwrap();
+
+        let desk = s.desk().unwrap();
+        let card = desk["needs_you"].as_array().unwrap().iter()
+            .find(|n| n["session_id"] == row.id).cloned().expect("stalled card");
+        let detail = card["detail"].as_str().unwrap();
+        assert_eq!(detail, "Exited with code 1", "an unrelated driver keeps its own card");
+        assert!(!detail.contains("OpenCode server"), "{detail}");
     }
 
     #[test]
