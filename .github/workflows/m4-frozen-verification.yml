@@ -1,0 +1,71 @@
+name: Frozen M4 verification
+on:
+  pull_request:
+    branches: [staging]
+    paths: ['.github/workflows/m4-frozen-verification.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'test/m4-frozen-verification-dec18'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      EXPECTED: 147e4cc28b96e9fa571f49fd1db049558a1b8b31
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 147e4cc28b96e9fa571f49fd1db049558a1b8b31
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify frozen source and run full deterministic gate
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          git diff --exit-code
+          bash gate/run_gate.sh --full-deterministic
+      - name: Require named passing M4 tests
+        if: always()
+        run: |
+          set -euo pipefail
+          log=gate/.state/full-cargo-test.log
+          test -s "$log"
+          grep -E '(test result: |^test .* (FAILED|ignored)|^error)' "$log" || true
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          log = Path("gate/.state/full-cargo-test.log").read_text()
+          passes = {n.split("::")[-1] for n in re.findall(r"^test (\S+) \.\.\. ok$", log, re.M)}
+          required = """
+          uncertain_external_write_pauses_for_verification_and_never_writes_twice
+          interrupted_external_write_pauses_and_not_happened_allows_one_retry
+          invalid_approval_states_never_reach_the_write_endpoint
+          recovery20_watchdog_window_only_shortens_and_stale_decision_is_exact
+          m3_occurrence_mexico_city_local_and_utc_weekly_exactly_once_across_restart
+          m3_occurrence_weekly_downtime_records_missed_and_fires_latest_only
+          m3_occurrence_repeated_fall_back_hour_runs_once_at_earlier_fold_across_restart
+          recovery22_classification_bounds_transient_permanent_uncertain
+          recovery22_transient_prompt_retries_bounded_same_model_then_succeeds
+          recovery22_exhausted_quota_is_terminal_one_attempt_no_fallback
+          recovery22_unavailable_v2_model_stops_before_any_prompt
+          recovery22_transient_v2_model_switch_retries_identical_model
+          recovery22_uncertain_prompt_submission_is_not_resent
+          usage_totals_dedupe_missing_unknown_and_known_rate
+          unknown_rate_and_true_zero_are_distinguishable
+          limit_hits_report_reason_with_mission_totals
+          usage_totals_survive_reopen
+          m3_settlement_unread_direct_mail_before_tick_preserves_original_wake_allowance
+          retry_limit_exhaustion_fails_the_run
+          m5_route_send_back_is_bounded_by_max_attempts_and_ignores_stale_refs
+          delivery_gate_checks_actual_commit_independence_and_positive_test_count
+          recovery24_unattended_mission_survives_restart_with_one_write
+          """.split()
+          for test in required:
+              print("PASS" if test in passes else "MISSING", test)
+          if set(required) - passes:
+              raise SystemExit("Required cases missing or failed")
+          PY
