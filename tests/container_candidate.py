@@ -119,7 +119,16 @@ def main():
                     done = t
             if done: break
             time.sleep(3)
-        assert done, f"mission {mid} did not reach done; last desk task state unknown"
+        if not done:
+            s, detail = api(base, code, "GET", f"/api/missions/{mid}")
+            print(f"DIAG mission detail -> {s}: {json.dumps(detail)[:2000]}")
+            logs = run("docker", "logs", name, check=False)
+            print("DIAG container logs (tail):\n" + "\n".join((logs.stdout + logs.stderr).splitlines()[-60:]))
+            exec_out = run("docker", "exec", name, "sh", "-c",
+                           "ls -la /data; ls /data/run 2>/dev/null; /usr/local/bin/fake_agent --help 2>&1 | head -3; echo fake-exit=$?",
+                           check=False)
+            print("DIAG in-container checks:\n" + exec_out.stdout + exec_out.stderr)
+        assert done, f"mission {mid} did not reach done"
         s, detail = api(base, code, "GET", f"/api/missions/{mid}")
         assert s == 200, f"mission read -> {s}"
         before = detail["task"]

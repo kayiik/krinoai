@@ -78,10 +78,13 @@ jobs:
           skopeo copy "oci-archive:krino-${{ matrix.arch }}.tar" docker-daemon:krino:candidate
           docker image inspect krino:candidate --format 'arch={{.Architecture}} os={{.Os}} id={{.Id}}'
 
-      - uses: dtolnay/rust-toolchain@stable
-
-      - name: Build the offline fake agent (test harness only, from candidate source)
-        run: cargo build --locked --example fake_agent
+      - name: Build the offline fake agent inside bookworm (candidate image's glibc)
+        # A runner-built binary links the runner's newer glibc and cannot
+        # exec in the bookworm-based candidate image; building in the same
+        # bookworm environment the candidate itself was built in avoids that.
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src rust:1.100-bookworm \
+            cargo build --locked --example fake_agent
 
       - name: Derived test image (adds ONLY fake_agent to the frozen image)
         run: |
