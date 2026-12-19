@@ -1148,7 +1148,7 @@ mod tests {
     /// connection refused. Both the card detail and the checklist the
     /// operator reads must show the safe cause and the way out.
     #[test]
-    fn unreachable_run_failure_shows_safe_cause_and_way_out_on_card_and_checklist() {
+    fn recovery2_issue1_unreachable_run_failure_shows_safe_cause_and_way_out_on_card_and_checklist() {
         let (s, dir) = test_store();
         s.ensure_builtins("copilot", &dir.path().join("assistant")).unwrap();
         let rt = s.create_runtime(&json!({"name": "Loopback OpenCode", "driver": "opencode-server",
@@ -1197,7 +1197,7 @@ mod tests {
     /// The card is operator-facing: a cause that carries the address,
     /// credentials or a token must never be copied into detail or checklist.
     #[test]
-    fn unreachable_failure_keeps_connection_secrets_out_of_card_and_checklist() {
+    fn recovery2_issue1_unreachable_failure_keeps_connection_secrets_out_of_card_and_checklist() {
         let (s, dir) = test_store();
         s.ensure_builtins("copilot", &dir.path().join("assistant")).unwrap();
         let rt = s.create_runtime(&json!({"name": "Remote OpenCode", "driver": "opencode-server",
@@ -1232,7 +1232,7 @@ mod tests {
     /// An unrecognised cause is not re-worded: the card falls back to the
     /// exit code it already showed, and the raw text stays in the timeline.
     #[test]
-    fn unclassified_failure_cause_falls_back_to_the_exit_code_text() {
+    fn recovery2_issue1_unclassified_failure_cause_falls_back_to_the_exit_code_text() {
         let (s, dir) = test_store();
         s.ensure_builtins("copilot", &dir.path().join("assistant")).unwrap();
         let rt = s.create_runtime(&json!({"name": "Loopback OpenCode", "driver": "opencode-server",
@@ -1264,7 +1264,7 @@ mod tests {
     /// Only the unreachable mapping changes. Timeouts and the other holds
     /// keep their own copy, and a timeout cause is never re-worded.
     #[test]
-    fn timeout_and_other_holds_are_not_remapped_as_unreachable() {
+    fn recovery2_issue1_timeout_and_other_holds_are_not_remapped_as_unreachable() {
         let (s, dir) = test_store();
         s.ensure_builtins("copilot", &dir.path().join("assistant")).unwrap();
         let rt = s.create_runtime(&json!({"name": "Loopback OpenCode", "driver": "opencode-server",
@@ -1294,7 +1294,7 @@ mod tests {
     /// A delayed `RUN_ERROR` written for an older run must not be blamed on
     /// the run that is failing now: the cause joins on the exact latest run.
     #[test]
-    fn stale_error_from_an_older_run_is_not_blamed_on_the_current_failure() {
+    fn recovery2_issue1_stale_error_from_an_older_run_is_not_blamed_on_the_current_failure() {
         let (s, dir) = test_store();
         s.ensure_builtins("copilot", &dir.path().join("assistant")).unwrap();
         let rt = s.create_runtime(&json!({"name": "Loopback OpenCode", "driver": "opencode-server",
@@ -1327,7 +1327,7 @@ mod tests {
     /// The mapping is for `opencode-server` turns only: another driver's
     /// connection refusal keeps the exit-code card it already had.
     #[test]
-    fn connection_refused_on_an_unrelated_driver_is_not_remapped() {
+    fn recovery2_issue1_connection_refused_on_an_unrelated_driver_is_not_remapped() {
         let (s, dir) = test_store();
         s.ensure_builtins("copilot", &dir.path().join("assistant")).unwrap();
         let rt = s.create_runtime(&json!({"name": "Copilot Work", "driver": "copilot"}), "operator").unwrap();
