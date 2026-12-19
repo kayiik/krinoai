@@ -9,8 +9,6 @@ name: container-candidate
 
 on:
   workflow_dispatch:
-  pull_request:
-    branches: [staging]
 
 permissions:
   contents: read
