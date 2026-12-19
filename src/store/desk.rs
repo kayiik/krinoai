@@ -109,6 +109,13 @@ impl Store {
     /// interpolated either.
     fn unreachable_failure(cause: &str) -> Option<String> {
         let lower = cause.to_lowercase();
+        // Only Krino's own HTTP transport failures are evidence that the
+        // OpenCode server itself is unreachable. Provider/agent payloads may
+        // contain the same phrases (for example a database connection
+        // refusal) and must keep the generic failure path.
+        if !lower.starts_with("opencode server ") || !lower.contains(" failed: ") {
+            return None;
+        }
         let reason = if lower.contains("connection refused") {
             "could not be reached: connection refused"
         } else if lower.contains("connection reset") || lower.contains("broken pipe") {
@@ -1253,6 +1260,16 @@ mod tests {
             .find(|n| n["session_id"] == row.id).cloned().expect("stalled card");
         assert_eq!(card["detail"], "Exited with code 1");
         assert!(!card["detail"].as_str().unwrap().contains("418"), "raw cause stays in the timeline");
+
+        // Provider/agent text can contain a transport-looking phrase without
+        // proving that the OpenCode server itself is unreachable.
+        s.add_event(Some(&row.id), Some(run), json!({"type": "RUN_ERROR",
+            "message": "provider payload: downstream database connection refused"})).unwrap();
+        let desk = s.desk().unwrap();
+        let card = desk["needs_you"].as_array().unwrap().iter()
+            .find(|n| n["session_id"] == row.id).cloned().expect("stalled card");
+        assert_eq!(card["detail"], "Exited with code 1",
+            "provider text must not be reclassified as an unreachable OpenCode server");
 
         // No recorded activity at all: the exit code itself is the fallback.
         s.set_activity(&row.id, "").unwrap();

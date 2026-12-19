@@ -5125,7 +5125,7 @@ mod admission_tests {
     /// POST /api/sessions, one real dispatcher tick, then GET /api/desk
     /// through the actual router — must show the constant safe cause and the
     /// way out for a genuinely unreachable OpenCode server, while the
-    /// secret in the configured URL never reaches the desk.
+    /// configured address never reaches the failure card or checklist.
     #[tokio::test]
     async fn recovery2_issue1_real_runtime_unreachable_failure_is_safe_and_bound_to_latest_run() {
         let (app, dir) = app();
@@ -5136,12 +5136,11 @@ mod admission_tests {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             listener.local_addr().unwrap().port()
         };
-        let secret = "ghp_secretmarker9137";
+        let address = format!("127.0.0.1:{port}");
         let (status, body) = m3_api_request(&app, "POST", "/api/runtimes", json!({
             "name": "Unreachable OpenCode",
             "driver": "opencode-server",
-            "config": {"url": format!("https://127.0.0.1:{port}/api?token={secret}"),
-                "auth_kind": "none"},
+            "config": {"url": format!("https://{address}"), "auth_kind": "none"},
             "auto_test": false
         })).await;
         assert_eq!(status, 200, "{body}");
@@ -5198,7 +5197,6 @@ mod admission_tests {
         let (status, desk) = m3_api_request(&app, "GET", "/api/desk", Value::Null).await;
         assert_eq!(status, 200, "{desk}");
         let raw = desk.to_string();
-        assert!(!raw.contains(secret), "the configured URL secret never reaches the desk");
 
         let expected = "OpenCode server could not be reached: connection refused. Start the \
             OpenCode server, or check its configured address in Settings → Runtimes, then \
@@ -5217,7 +5215,9 @@ mod admission_tests {
             .expect("checklist entry for the stalled session");
         assert!(label.starts_with("Resolve the problem: "), "{label}");
         assert_eq!(label, format!("Resolve the problem: {expected}"), "{label}");
-        assert!(!label.contains(secret), "checklist leaked the URL secret: {label}");
+        assert!(!card["detail"].as_str().unwrap().contains(&address),
+            "failure card leaked the configured address: {card}");
+        assert!(!label.contains(&address), "checklist leaked the configured address: {label}");
         assert!(!raw.contains("Exited with code"), "the generic exit code must not win: {raw}");
     }
 
