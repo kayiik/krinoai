@@ -5180,17 +5180,22 @@ mod admission_tests {
         assert_eq!(ended.exit_code, Some(1), "the connection failure settles as a failed turn");
 
         // A genuine RUN_ERROR, bound to the exact latest run of this session.
-        let db = app.store.db();
-        let cause: Option<(Option<String>, Option<i64>)> = db.query_row(
-            "SELECT json_extract(data,'$.message'), run_id FROM events
-              WHERE session_id=?1 AND type='RUN_ERROR' ORDER BY id DESC LIMIT 1",
-            [&sid], |r| Ok((r.get(0)?, r.get(1)?)),
-        ).ok();
-        let (message, run_id) = cause.expect("a genuine RUN_ERROR from the real turn");
-        let message = message.expect("RUN_ERROR carries the transport text");
+        // Keep the SQLite guard inside this block: the desk handler acquires
+        // the same mutex and must never be called while the guard is alive.
+        let (message, run_id, latest) = {
+            let db = app.store.db();
+            let cause: Option<(Option<String>, Option<i64>)> = db.query_row(
+                "SELECT json_extract(data,'$.message'), run_id FROM events
+                  WHERE session_id=?1 AND type='RUN_ERROR' ORDER BY id DESC LIMIT 1",
+                [&sid], |r| Ok((r.get(0)?, r.get(1)?)),
+            ).ok();
+            let (message, run_id) = cause.expect("a genuine RUN_ERROR from the real turn");
+            let message = message.expect("RUN_ERROR carries the transport text");
+            let latest: i64 = db.query_row("SELECT MAX(id) FROM runs WHERE session_id=?1",
+                [&sid], |r| r.get(0)).unwrap();
+            (message, run_id, latest)
+        };
         assert!(message.contains("Connection refused"), "real connection refusal: {message}");
-        let latest: i64 = db.query_row("SELECT MAX(id) FROM runs WHERE session_id=?1",
-            [&sid], |r| r.get(0)).unwrap();
         assert_eq!(run_id, Some(latest), "the cause belongs to the exact latest run");
 
         // The desk as the operator's browser receives it.
