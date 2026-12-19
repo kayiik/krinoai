@@ -68,8 +68,14 @@ jobs:
           grep -q "oci_digest: ${{ matrix.oci_digest }}" "digest-${{ matrix.arch }}.txt"
           grep -q "source_sha: $CANDIDATE_SHA" "digest-${{ matrix.arch }}.txt"
           cat "digest-${{ matrix.arch }}.txt"
-          docker load -i "krino-${{ matrix.arch }}.tar"
-          docker tag "krino:build-only-${{ matrix.arch }}-${CANDIDATE_SHA::12}" krino:candidate
+          # `docker load` cannot import a buildx OCI-archive tar (it looks
+          # for docker-format manifest.json); skopeo's oci-archive ->
+          # docker-daemon copy is the lossless equivalent and preserves
+          # the exact frozen layers/config whose digest was just asserted.
+          if ! command -v skopeo >/dev/null; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq skopeo
+          fi
+          skopeo copy "oci-archive:krino-${{ matrix.arch }}.tar" docker-daemon:krino:candidate
           docker image inspect krino:candidate --format 'arch={{.Architecture}} os={{.Os}} id={{.Id}}'
 
       - uses: dtolnay/rust-toolchain@stable
