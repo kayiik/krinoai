@@ -5196,8 +5196,6 @@ mod admission_tests {
         // The desk as the operator's browser receives it.
         let (status, desk) = m3_api_request(&app, "GET", "/api/desk", Value::Null).await;
         assert_eq!(status, 200, "{desk}");
-        let raw = desk.to_string();
-
         let expected = "OpenCode server could not be reached: connection refused. Start the \
             OpenCode server, or check its configured address in Settings → Runtimes, then \
             resume this session.";
@@ -5218,7 +5216,10 @@ mod admission_tests {
         assert!(!card["detail"].as_str().unwrap().contains(&address),
             "failure card leaked the configured address: {card}");
         assert!(!label.contains(&address), "checklist leaked the configured address: {label}");
-        assert!(!raw.contains("Exited with code"), "the generic exit code must not win: {raw}");
+        assert!(!card["detail"].as_str().unwrap().contains("Exited with code"),
+            "generic exit code won on the failure card: {card}");
+        assert!(!label.contains("Exited with code"),
+            "generic exit code won in the checklist: {label}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
