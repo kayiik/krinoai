@@ -1000,6 +1000,75 @@ mod tests {
         assert_eq!(s.unread_mail(&target, true).unwrap()[0]["to_task"], b, "the mail that caused B's wake has delivery priority");
     }
 
+    /// #23 bridge: reach the message allowance through the normal wake
+    /// path only (no preloaded budget rows, no fabricated state), then
+    /// assert the boundary `mission_usage` reports on that same mission
+    /// and that the next wake is refused with nothing queued.
+    #[test]
+    fn recovery23_message_wake_allowance_boundary_is_reported_on_the_same_mission() {
+        let (s, d) = test_store();
+        s.ensure_builtins("copilot", &d.path().join("assistant")).unwrap();
+        let folder = d.path().to_string_lossy().to_string();
+        let task = mission(&s, &folder, "writer");
+        let target = conversation(&s, &folder, "writer", Some(task));
+        let sender = conversation(&s, &folder, "analyst", None);
+        let receipt = UsageEventInput {
+            event_id: "usage-boundary-message".into(), task_id: task, run_id: None,
+            provider: Some("fixture".into()), model: Some("fixture-model".into()),
+            input_tokens: Some(1000), output_tokens: Some(500), total_tokens: None,
+        };
+        assert!(s.record_usage_event(&receipt).unwrap());
+        assert!(!s.record_usage_event(&receipt).unwrap(), "a repeated receipt contributes once");
+
+        // A wake is eligible only after a successful turn on an idle session.
+        let initial = s.start_run(&target.id, "initial", "Work", "guarded", "", None).unwrap();
+        s.end_run(initial, Some(0), "ok").unwrap();
+        s.set_state(&target.id, "idle", None).unwrap();
+
+        // Ten wakes, each charged by queue_mail_wake itself.
+        for i in 0..10 {
+            s.send_mail(None, Some(&sender.id), Some(&code(task)), "Clarification", "One detail").unwrap();
+            assert!(s.queue_mail_wake(&target.id).unwrap(), "wake {i} must still be allowed");
+            let pending = s.peek_pending(&target.id).unwrap().unwrap();
+            let run = s.start_run(&target.id, "agent_message", &pending.prompt, "guarded", "", Some(&pending)).unwrap();
+            s.end_run(run, Some(0), "ok").unwrap();
+            s.set_state(&target.id, "idle", None).unwrap();
+            assert_eq!(s.task_message_budget(task).unwrap()["used"], i + 1, "wake {i}");
+        }
+        assert_eq!(s.task_message_budget(task).unwrap(), json!({"used":10,"limit":10,"remaining":0}));
+
+        let usage = s.mission_usage(task).unwrap();
+        assert_eq!(usage["limits"].as_array().unwrap().len(), 1, "{usage}");
+        assert_eq!(usage["limits"][0]["kind"].as_str(), Some("message"), "{usage}");
+        assert_eq!(usage["limits"][0]["hit"], true, "{usage}");
+        assert_eq!(usage["limits"][0]["used"], 10, "{usage}");
+        assert_eq!(usage["limits"][0]["limit"], 10, "{usage}");
+        assert_eq!(usage["limits"][0]["remaining"], 0, "{usage}");
+        assert_eq!(usage["tokens"]["input_tokens"], 1000, "{usage}");
+        assert_eq!(usage["tokens"]["output_tokens"], 500, "{usage}");
+        assert_eq!(usage["tokens"]["total_tokens"], 1500, "{usage}");
+        assert_eq!(usage["tokens"]["events"], 1, "{usage}");
+        assert_eq!(usage["tokens"]["complete"], true, "{usage}");
+        let hits = usage["limit_hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 1, "{usage}");
+        let reason = hits[0].as_str().unwrap();
+        assert!(reason.starts_with("Automatic message wake limit reached (10/10); "), "{usage}");
+        assert!(reason.contains("mission totals: "), "{usage}");
+        assert!(reason.contains("1000 input / 500 output tokens"), "{usage}");
+        assert!(reason.contains("10 automatic message wakes"), "{usage}");
+
+        // The eleventh wake is refused: nothing queued, nothing charged.
+        s.send_mail(None, Some(&sender.id), Some(&code(task)), "One more", "Past the allowance").unwrap();
+        assert!(!s.queue_mail_wake(&target.id).unwrap(), "the eleventh wake must be refused");
+        assert_eq!(s.session(&target.id).unwrap().waiting.as_deref(), Some("message_budget"));
+        assert!(s.peek_pending(&target.id).unwrap().is_none(), "no extra operation is queued");
+        assert_eq!(s.task_message_budget(task).unwrap()["used"], 10, "no eleventh charge");
+        let after = s.mission_usage(task).unwrap();
+        assert_eq!(after["limits"], usage["limits"], "{after}");
+        assert_eq!(after["limit_hits"], usage["limit_hits"], "{after}");
+        assert_eq!(after["tokens"], usage["tokens"], "{after}");
+    }
+
     #[test]
     fn dismissing_one_mission_does_not_consume_another_missions_mail() {
         let (s, d) = test_store();

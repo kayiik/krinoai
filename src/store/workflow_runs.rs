@@ -10094,6 +10094,66 @@ mod tests {
         assert_eq!(step(&s, &run.id, "spec")["generation"], 3);
     }
 
+    /// #23 bridge: the send-back budget reached through the real gate
+    /// entry point is the boundary `mission_usage` reports on that same
+    /// mission, and the refused action records and starts nothing.
+    #[test]
+    fn recovery23_usage_reports_send_back_limit_at_the_exhausted_boundary() {
+        let (s, dir) = route_store();
+        let def = routed(&s, json!({"max_attempts":2,"steps":[mission("spec", &[]),
+            gate("gate1", &["spec"], &["spec"]), mission("next", &["gate1"])]}));
+        let run = start(&s, dir.path(), &def);
+        report(&s, &run.id, "spec", "First", Value::Null, None);
+        let first = step(&s, &run.id, "spec")["task_id"].as_i64().unwrap();
+        let budget = |u: &Value| -> (bool, i64, i64) {
+            u["limits"].as_array().unwrap().iter()
+                .filter(|l| l["kind"] == "send_back" && l["step_key"] == "spec")
+                .map(|l| (l["hit"] == true, l["used"].as_i64().unwrap(), l["limit"].as_i64().unwrap()))
+                .next()
+                .expect("the spec send-back budget")
+        };
+        assert_eq!(budget(&s.mission_usage(first).unwrap()), (false, 1, 2), "one send-back is still allowed");
+
+        let decision = step(&s, &run.id, "gate1")["decision_id"].as_str().unwrap().to_owned();
+        s.decide_workflow_gate(&run.id, "gate1", &decision,
+            GateAction::SendBack { target_step: "spec".into(), note: None, override_attempt_limit: false }, 40).unwrap();
+        report(&s, &run.id, "spec", "Second", Value::Null, None);
+        let second = step(&s, &run.id, "spec")["task_id"].as_i64().unwrap();
+        assert_ne!(second, first);
+        let receipt = UsageEventInput {
+            event_id: "usage-boundary-send-back".into(), task_id: second, run_id: None,
+            provider: Some("fixture".into()), model: Some("fixture-model".into()),
+            input_tokens: Some(1000), output_tokens: Some(500), total_tokens: None,
+        };
+        assert!(s.record_usage_event(&receipt).unwrap());
+        assert!(!s.record_usage_event(&receipt).unwrap(), "a repeated receipt contributes once");
+
+        let decision = step(&s, &run.id, "gate1")["decision_id"].as_str().unwrap().to_owned();
+        let err = s.decide_workflow_gate(&run.id, "gate1", &decision,
+            GateAction::SendBack { target_step: "spec".into(), note: None, override_attempt_limit: false }, 50).unwrap_err();
+        assert_eq!((err.status, err.code.as_str()), (409, "ATTEMPT_LIMIT_REACHED"));
+        assert_eq!(step(&s, &run.id, "spec")["generation"], 2, "no extra attempt past the boundary");
+        assert_eq!(step(&s, &run.id, "gate1")["decision_id"], decision.as_str(),
+            "the refused action records no decision");
+
+        let usage = s.mission_usage(second).unwrap();
+        assert_eq!(budget(&usage), (true, 2, 2), "{usage}");
+        assert_eq!(usage["tokens"]["input_tokens"], 1000, "{usage}");
+        assert_eq!(usage["tokens"]["output_tokens"], 500, "{usage}");
+        assert_eq!(usage["tokens"]["total_tokens"], 1500, "{usage}");
+        assert_eq!(usage["tokens"]["events"], 1, "{usage}");
+        let hits = usage["limit_hits"].as_array().unwrap();
+        // Rework advances downstream generations too. Match the exact step
+        // we sent back and require a single receipt for its boundary.
+        let spec_hits: Vec<_> = hits.iter().filter_map(Value::as_str)
+            .filter(|r| r.starts_with("Send-back limit reached for step spec (2/2); "))
+            .collect();
+        assert_eq!(spec_hits.len(), 1, "{usage}");
+        let reason = spec_hits[0];
+        assert!(reason.contains("mission totals: "), "{usage}");
+        assert!(reason.contains("1000 input / 500 output tokens"), "{usage}");
+    }
+
     #[test]
     fn m5_route_definitions_validate_routes_defaults_and_attempt_bounds() {
         let (s, _dir) = route_store();
@@ -10738,6 +10798,61 @@ mod tests {
         assert_eq!(s.workflow_run(&run.id).unwrap()["status"], "failed");
         // A settled step never dispatches as a zombie.
         assert!(s.dispatch_candidate(task).unwrap().is_none());
+    }
+
+    /// #23 bridge: the retry boundary reached through the real dispatch
+    /// and failure path is the boundary `mission_usage` reports on that
+    /// same mission, with the reason and the mission totals.
+    #[test]
+    fn recovery23_usage_reports_retry_limit_at_the_exhausted_boundary() {
+        let (s, dir) = test_store();
+        s.ensure_builtins("copilot", &dir.path().join("assistant")).unwrap();
+        let mut a = mission("a", &[]);
+        a["retry_limit"] = json!(1);
+        let def = s
+            .create_workflow(&json!({"name":"Retry usage","definition":{"steps":[a]}}), 1)
+            .unwrap();
+        let run = start(&s, dir.path(), &def);
+        let task = step(&s, &run.id, "a")["task_id"].as_i64().unwrap();
+        let receipt = UsageEventInput {
+            event_id: "usage-boundary-retry".into(), task_id: task, run_id: None,
+            provider: Some("fixture".into()), model: Some("fixture-model".into()),
+            input_tokens: Some(1000), output_tokens: Some(500), total_tokens: None,
+        };
+        assert!(s.record_usage_event(&receipt).unwrap());
+        assert!(!s.record_usage_event(&receipt).unwrap(), "a repeated receipt contributes once");
+        let retry = |u: &Value| -> (bool, i64, i64) {
+            u["limits"].as_array().unwrap().iter()
+                .filter(|l| l["kind"] == "retry")
+                .map(|l| (l["hit"] == true, l["used"].as_i64().unwrap(), l["limit"].as_i64().unwrap()))
+                .next()
+                .expect("a retry limit entry")
+        };
+        assert_eq!(retry(&s.mission_usage(task).unwrap()), (false, 0, 1));
+
+        fail_native(&s, &run.id, "a");
+        assert_eq!(attempt_count(&s, task), 1);
+        assert_eq!(retry(&s.mission_usage(task).unwrap()), (false, 0, 1), "one failure is not the limit");
+
+        expire_backoff(&s, task);
+        fail_native(&s, &run.id, "a");
+        assert_eq!(attempt_count(&s, task), 2);
+        assert!(s.dispatch_candidate(task).unwrap().is_none(), "no extra dispatch past the boundary");
+
+        let usage = s.mission_usage(task).unwrap();
+        assert_eq!(retry(&usage), (true, 1, 1), "{usage}");
+        assert_eq!(usage["attempts"], 2, "{usage}");
+        assert_eq!(usage["retries"], 1, "{usage}");
+        assert_eq!(usage["tokens"]["input_tokens"], 1000, "{usage}");
+        assert_eq!(usage["tokens"]["output_tokens"], 500, "{usage}");
+        assert_eq!(usage["tokens"]["total_tokens"], 1500, "{usage}");
+        assert_eq!(usage["tokens"]["events"], 1, "{usage}");
+        let hits = usage["limit_hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 1, "{usage}");
+        let reason = hits[0].as_str().unwrap();
+        assert!(reason.starts_with("Retry limit reached for step a (1/1 retries); "), "{usage}");
+        assert!(reason.contains("mission totals: 2 attempts, 1 retries"), "{usage}");
+        assert!(reason.contains("1000 input / 500 output tokens"), "{usage}");
     }
 
     #[test]
