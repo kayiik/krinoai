@@ -5163,12 +5163,19 @@ mod admission_tests {
         app.runner.tick().unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
-                if app.store.runs(&sid).unwrap().iter().any(|r| r.ended_at.is_some()) {
+                let ended = app.store.runs(&sid).unwrap().iter().any(|r| r.ended_at.is_some());
+                // settle_run ends the run first and records RUN_ERROR immediately
+                // afterwards; wait for both sides of that production sequence.
+                let has_error: bool = app.store.db().query_row(
+                    "SELECT EXISTS(SELECT 1 FROM events WHERE session_id=?1 AND type='RUN_ERROR')",
+                    [&sid], |r| r.get(0),
+                ).unwrap();
+                if ended && has_error {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-        }).await.expect("the unreachable turn must end");
+        }).await.expect("the unreachable turn and its RUN_ERROR must settle");
         let ended = app.store.runs(&sid).unwrap().into_iter()
             .find(|r| r.ended_at.is_some()).expect("the ended run");
         assert_eq!(ended.exit_code, Some(1), "the connection failure settles as a failed turn");
