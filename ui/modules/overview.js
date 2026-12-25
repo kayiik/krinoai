@@ -18,7 +18,7 @@ import { statusPill } from './components.js';
 //                   marked their own item in progress, or a reviewed workflow run is running
 //   Planned         everything else still open: blocked, queued, unassigned or not started
 export const SECTIONS = [
-  { id: 'active', title: STATUS.working, empty: 'Nothing is underway right now.' },
+  { id: 'active', title: 'In progress', empty: 'Nothing is underway right now.' },
   { id: 'planned', title: 'Planned', empty: 'Nothing is planned.' },
   { id: 'review', title: 'Ready for review', empty: 'Nothing is waiting for your review.' },
   { id: 'accepted', title: 'Accepted', empty: 'Nothing has been accepted yet.' },
@@ -117,12 +117,11 @@ export function statusKindFor(t, item) {
     if (!isHumanTask(t) && own?.state === 'needs_you') return 'needs';
     return 'working';
   }
+  // Needs you means an action by the current manager: an open item of theirs, never another person's assignment.
+  if (t.status === 'open' && isHumanTask(t) && !t.assigned_to && item?.planned !== 'blocked') return 'needs';
   return PLANNED_KIND[item?.planned] || 'planned';
 }
-export function taskStatusKind(t) {
-  if (t.status === 'open' && isHumanTask(t)) return 'needs';
-  return statusKindFor(t, taskItem(t));
-}
+export const taskStatusKind = (t) => statusKindFor(t, taskItem(t));
 
 const SECTION_KIND = { active: 'working', review: 'review', accepted: 'accepted', planned: 'planned' };
 const itemKind = (item) => (item.task ? statusKindFor(item.task, item) : item.planned ? PLANNED_KIND[item.planned] || 'planned' : SECTION_KIND[item.section]);
@@ -276,6 +275,12 @@ function section(def, items, project, earlier = 0) {
 // Open missions come from the same rows the overview lists: everything not currently accepted, a result
 // waiting for review included.
 export const openMissionCount = (missions) => overviewItems(missions).items.filter((i) => i.section !== 'accepted').length;
+
+// The header counts and the overview groups come from the same projection, so they cannot disagree.
+export function inProgressCount(project, missions) {
+  const runs = (desk().workflow_runs || []).filter((r) => r.workspace_id === project.id);
+  return overviewItems(missions, runs).items.filter((i) => i.section === 'active').length;
+}
 
 export function renderProjectOverview(box, project, missions) {
   const { items, cancelled, finished } = overviewItems(missions, (desk().workflow_runs || []).filter((r) => r.workspace_id === project.id));

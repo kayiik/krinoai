@@ -4000,6 +4000,38 @@ class ProjectOverviewTests(WorkbenchHarness):
         expect(self.overview().locator(".ov-needs")).to_contain_text("1 mission waiting for you")
         expect(self.overview().locator(".ov-needs")).not_to_contain_text("Nothing needs you")
 
+    def serve_item(self, task):
+        self.api_get[f"/api/tasks/{task['id']}"] = (200, {"task": task, "subtasks": [], "messages": [], "evidence": []})
+        self.api_get[f"/api/tasks/{task['id']}/attempts"] = (200, {"task_id": task["id"], "attempt_count": 0, "history": [], "latest_attempt": None, "attempts": []})
+
+    def test_header_counts_match_the_overview_groups(self):
+        self.open("#/projects/1")
+        expect(self.overview().locator("[data-ov-count]").first).to_be_attached()
+        counts = {g: int(self.overview().locator(f'[data-ov-count="{g}"]').inner_text()) for g in ("active", "planned", "review")}
+        head = self.page.locator("#project-head .project-counts")
+        # T-16 waits on the manager and sits in the first group, so that group is "In progress", not "Working".
+        expect(self.overview().locator('[data-ov-section="active"][data-ov-item="task:16"]')).to_have_count(1)
+        expect(self.overview().locator("details.ov-section").first).to_contain_text("In progress")
+        expect(head).to_contain_text(f"{counts['active']} in progress")
+        expect(head).to_contain_text(f"{sum(counts.values())} open missions")
+
+    def test_another_persons_assignment_never_needs_you_but_the_managers_own_does(self):
+        theirs = self.task(12, "open", owner_kind="person", assigned_to="Ada", agent_id=None, agent_name=None)
+        mine = self.task(44, "open", owner_kind="person", assigned_to=None, agent_id=None, agent_name=None)
+        self.desk["tasks"] = [theirs, mine]
+        self.api_get["/api/projects/1"] = (200, {"project": self.project, "missions": [theirs, mine]})
+        self.serve_item(theirs)
+        self.serve_item(mine)
+        self.open("#/projects/1")
+        self.page.locator("#project-tabs [role=tab]", has_text="Missions").first.click()
+        rows = self.page.locator("#project-missions .mini-row")
+        expect(rows.filter(has_text="T-12").locator(".pill")).to_have_text("Planned")
+        expect(rows.filter(has_text="T-44").locator(".pill")).to_have_text("Needs you")
+        self.open("#/item/12")
+        expect(self.page.locator('[data-item="status"]')).to_have_text("Planned")
+        self.open("#/item/44")
+        expect(self.page.locator('[data-item="status"]')).to_have_text("Needs you")
+
     def test_a_finished_mission_is_accepted_only_when_the_server_says_so(self):
         done = self.task(40, "done", result="Report", reviewed=False)
         self.assertFalse(done["acceptance"]["accepted"])

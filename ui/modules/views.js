@@ -4,7 +4,7 @@ import { talkToAssistant } from './session.js';
 import { statusPill } from './components.js';
 import { COPY } from './copy.js';
 import { renderNav, updateTitle } from './shell.js';
-import { openMissionCount, renderProjectOverview, taskStatusKind } from './overview.js';
+import { inProgressCount, openMissionCount, renderProjectOverview, taskStatusKind } from './overview.js';
 import { createProject, loadProjectIdentities, objectiveEl, objectiveOf, onProjectsChanged, openProject, projectEntry, projectHref, projectIdentities, renameControl } from './projects.js';
 import { runtimeDestination } from './composer.js';
 import { automationAction, callout, formValue, isQueued, knowledgeItem, missionRows, reviewedLead, reviewedRunLink, reviewedStage, boardStatus, WORK_COLS, modelText, newWorkBtn, openEditMission, openNewWork, openTask, paintTabs, projectRoutines, queueItem, renderAgentQueues, renderMailFeed, renderProjectConversations, staleConversationDirectory, renderRoutineList, renderSchedules, renderWatches, routineEditor, taskStatusLabel, taskView, toolText, wireTablist, workflows } from './work.js';
@@ -1012,7 +1012,7 @@ export function projectCard(project) {
     logical ? renameControl({ ws: project.id }, name, loadProjects) : null,
     project.about ? h('p', { class: 'project-about' }, truncate(firstLine(project.about), 240))
       : logical && objectiveOf({ ws: project.id }) ? null : h('p', { class: 'project-about' }, 'No description yet.'),
-    h('div', { class: 'project-counts' }, h('span', null, plural(Math.max(count(project.missions_open), openMissionCount((desk().tasks || []).filter((t) => normPath(t.workspace) === normPath(project.path)))), 'open mission')), h('span', null, `${count(project.working)} working`)),
+    h('div', { class: 'project-counts' }, h('span', null, plural(Math.max(count(project.missions_open), openMissionCount((desk().tasks || []).filter((t) => normPath(t.workspace) === normPath(project.path)))), 'open mission')), h('span', null, `${inProgressCount(project, (desk().tasks || []).filter((t) => normPath(t.workspace) === normPath(project.path)))} in progress`)),
     // The folder is a technical detail: it stays one click away instead of leading the card.
     logical ? null : h('details', { class: 'project-tech' }, h('summary', null, 'Folder'), h('p', { class: 'project-folder mono' }, project.path)));
 }
@@ -1149,8 +1149,9 @@ export function renderProject() {
     if (project.managed) loadProjectIdentities();
     const objective = project.managed ? objectiveOf({ ws: project.id }) : '';
     const openCount = openMissionCount(data.missions);
-    if (head.dataset.sig !== sigOf(project, objective, openCount) && !busy(head)) {
-      head.dataset.sig = sigOf(project, objective, openCount);
+    const underway = inProgressCount(project, data.missions);
+    if (head.dataset.sig !== sigOf(project, objective, openCount, underway) && !busy(head)) {
+      head.dataset.sig = sigOf(project, objective, openCount, underway);
       head.replaceChildren(h('div', { class: 'card project-head' },
         h('div', { class: 'page-head' },
           h('div', { class: 'grow' }, h('h1', null, projectPage.title),
@@ -1159,7 +1160,7 @@ export function renderProject() {
             project.managed ? renameControl({ ws: project.id }, projectPage.title, loadProject) : null),
           h('button', { type: 'button', class: 'btn btn-sm', onclick: () => openNewWork(project.path) }, icon('plus'), 'New mission')),
         project.about ? md(project.about) : objective ? null : h('p', { class: 'muted' }, 'No description yet.'),
-        h('div', { class: 'project-counts' }, h('span', null, plural(openCount, 'open mission')), h('span', null, `${count(project.working)} working`)),
+        h('div', { class: 'project-counts' }, h('span', null, plural(openCount, 'open mission')), h('span', null, `${underway} in progress`)),
         h('div', { class: 'project-tech-row' }, project.managed ? null : h('details', { class: 'project-tech' }, h('summary', null, 'Folder'),
           h('p', { class: 'project-folder mono' }, project.path)), projectDirsEditor(project))));
     }
