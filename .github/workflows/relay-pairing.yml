@@ -1,0 +1,31 @@
+# Krino relay pairing and scope/revocation.
+# Two isolated worker containers on one GitHub runner paired to a
+# loopback desk: two-project scope denials with audit receipts,
+# grant expiry, restart, disconnect/reconnect, mid-run revocation
+# with the unrelated pairing as positive control.
+# Disposable credentials local to the run, never printed; pushes
+# nothing, needs no secrets, contents:read.
+name: relay-pairing
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [staging]
+  push:
+    branches: [staging]
+
+permissions:
+  contents: read
+
+jobs:
+  pair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build krino and krino-relay from this SHA
+        run: cargo build --locked --bins --examples
+
+      - name: Pair two isolated container workers; verify scope, expiry, revocation
+        run: python3 tests/relay_containers.py

@@ -1,0 +1,9 @@
+/target/
+/dist/
+*.sqlite*
+/.krino-test/
+/ui/dev/screens/
+__pycache__/
+*.pyc
+gate/.state/
+gate/gate_results*.json

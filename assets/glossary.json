@@ -1,0 +1,92 @@
+[
+  {
+    "term": "Assistant",
+    "meaning": "Your built-in assistant. Its name can be changed.",
+    "avoid": "Krino assistant"
+  },
+  {
+    "term": "Agent",
+    "meaning": "A reusable teammate: role, CLI, model, add-ons and permissions",
+    "avoid": ""
+  },
+  {
+    "term": "Mission",
+    "meaning": "An outcome with \"Done when\", owned by one agent",
+    "avoid": "task"
+  },
+  {
+    "term": "Conversation",
+    "meaning": "One CLI conversation with an agent",
+    "avoid": "session, native conversation"
+  },
+  {
+    "term": "Turn",
+    "meaning": "One run of the CLI inside a conversation",
+    "avoid": "\"Run 22\" for a CLI turn"
+  },
+  {
+    "term": "Workflow · Workflow run",
+    "meaning": "A saved graph of steps · one execution of it",
+    "avoid": ""
+  },
+  {
+    "term": "Step · Attempt",
+    "meaning": "A node in a workflow · one try at it",
+    "avoid": "step run"
+  },
+  {
+    "term": "Gate",
+    "meaning": "A step where you decide: Accept, Send back or Stop",
+    "avoid": "Approve (for gates)"
+  },
+  {
+    "term": "Approval",
+    "meaning": "An agent's request for access: Approve or Deny",
+    "avoid": "raw scope kinds"
+  },
+  {
+    "term": "Result",
+    "meaning": "What a mission reports back: Accept or Send back",
+    "avoid": "Follow up"
+  },
+  {
+    "term": "Progress",
+    "meaning": "What an agent reports about its own plan",
+    "avoid": "\"workflow\" for agent progress"
+  },
+  {
+    "term": "Project",
+    "meaning": "A folder Krino knows about",
+    "avoid": "workspace, execution folder"
+  },
+  {
+    "term": "Channel",
+    "meaning": "Posts everyone in a project sees. They never wake agents.",
+    "avoid": "board (for posts), mail"
+  },
+  {
+    "term": "Board",
+    "meaning": "The missions board",
+    "avoid": ""
+  },
+  {
+    "term": "Routine",
+    "meaning": "Recurring work. Each time it runs, it becomes a mission.",
+    "avoid": "schedule, \"Up next\""
+  },
+  {
+    "term": "Inbox · Needs you",
+    "meaning": "Everything waiting on you",
+    "avoid": "Action Required"
+  },
+  {
+    "term": "CLI",
+    "meaning": "The program that runs an agent",
+    "avoid": "harness"
+  },
+  {
+    "term": "Send next · Interrupt and send",
+    "meaning": "Move a waiting message to the front · stop the current turn and send it now",
+    "avoid": "Steer now, Interrupt & steer"
+  }
+]

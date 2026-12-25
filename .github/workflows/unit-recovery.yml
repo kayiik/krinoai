@@ -1,0 +1,52 @@
+name: unit-recovery
+on:
+  pull_request:
+    branches: [staging]
+  push:
+    branches: [staging]
+permissions:
+  contents: read
+jobs:
+  recovery:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -- recovery2
+      - name: Check independent review and operator send-back
+        run: cargo test --locked -- reviewed_mission
+      - name: Check native OpenCode report and message handling
+        run: cargo test --locked -- runner::opencode_server::tests
+      - run: cargo test --locked -- m5_telemetry
+      - run: cargo test --locked -- runtime_machine_
+      - run: cargo test --locked conversation_directory_pages_within_the_selected_project
+      - run: cargo test --locked project_workflow_start_pins_confirmed_revision_and_replays_accepted_request
+      - run: cargo test --locked github_connection_verification_uses_token_appropriate_endpoint
+      - name: Check mission assignment in Chromium
+        working-directory: tests
+        run: |
+          python3 -m venv "$RUNNER_TEMP/krino-ui"
+          source "$RUNNER_TEMP/krino-ui/bin/activate"
+          python -m pip install --quiet playwright==1.56.0
+          python -m playwright install chromium --only-shell
+          python -m unittest -v \
+            dom_workbench.WorkbenchTests.test_mission_assignment_follows_runtime_overrides_without_sending_defaults \
+            dom_workbench.WorkbenchTests.test_reviewed_mission_requires_a_distinct_agent_and_retries_the_same_request \
+            dom_workbench.WorkbenchTests.test_reviewed_mission_rows_survive_rework_and_history \
+            dom_workbench.WorkbenchTests.test_team_assign_keyboard_preserves_draft_and_project_for_native_cli \
+            dom_workbench.WorkbenchTests.test_paired_assignment_blocks_invalid_lead_and_reviewer_then_starts_once \
+            dom_workbench.WorkbenchTests.test_reviewed_mission_activity_uses_current_generation_and_keeps_older_reports_read_only \
+            dom_workbench.WorkbenchTests.test_reviewed_mission_delayed_prior_run_cannot_relabel_old_result_as_current \
+            dom_workbench.WorkbenchTests.test_a_replaced_gate_decision_is_never_submitted_from_the_old_form \
+            dom_workbench.WorkbenchTests.test_file_refs_without_proof_or_with_historical_metadata_stay_text \
+            dom_workbench.WorkbenchTests.test_missing_reviewer_does_not_silently_change_assignment \
+            dom_workbench.WorkbenchTests.test_run_gate_keeps_feedback_while_inspecting_its_upstream_step \
+            dom_workbench.ProjectConversationTests \
+            dom_studio.ConversationHistoryRefreshTests \
+            dom_studio.BoardProjectSearchTests.test_project_page_has_channel_routines_memory_tabs \
+            dom_workbench.RuntimeMachineTests \
+            dom_workbench.WorkbenchTests.test_access_inbox_scopes_each_decision_and_retains_partial_or_failure \
+            dom_workbench.WorkbenchTests.test_replaced_access_request_cannot_submit_old_choice \
+            dom_workbench.WorkbenchTests.test_expired_access_request_cannot_be_approved \
+            dom_workbench.RoutineDraftTests \
+            dom_workbench.ProjectWorkflowTests

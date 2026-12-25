@@ -1,0 +1,10 @@
+{
+  "items": [
+    {"kind":"approval","session_id":"asst","approval_id":"a-dir","scope_kind":"dir_access","target":"C:\\work"},
+    {"kind":"approval","session_id":"asst","approval_id":"a-act","scope_kind":"api_mutation","target":"POST /api/questions/q1/answers\n{\"allow_publish\":true}"}
+  ],
+  "checklist": [
+    {"step":1,"kind":"approval","ref":"a-dir","label":"Approve or deny folder access: C:\\work. Open Inbox for the full request."},
+    {"step":2,"kind":"approval","ref":"a-act","label":"Approve or deny an action. The exact request is in its details. Open Inbox for the full request."}
+  ]
+}

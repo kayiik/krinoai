@@ -1,0 +1,9 @@
+.git
+.github
+.superpowers
+dist
+target
+node_modules
+gate/.state
+gate/gate_results*.json
+**/__pycache__

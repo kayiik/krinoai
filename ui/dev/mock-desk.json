@@ -1,0 +1,1932 @@
+{
+  "now": "2026-11-24T22:30:00Z",
+  "operator": "you",
+  "needs_you": [
+    {
+      "kind": "questions",
+      "session_id": "s-flaky",
+      "session_name": "T-6 Fix flaky login test",
+      "set_id": "qs_7f3k2m9d1a",
+      "title": "How should the login test be stabilized?",
+      "intro": "`login redirects to dashboard` fails in about 1 of 12 CI runs: under load the redirect takes 2.3–4 s, longer than the fixed 2 s sleep. Three decisions before I change it.",
+      "round": 1,
+      "questions": [
+        {
+          "id": "q-wait",
+          "headline": "Replace the fixed sleep with a polling wait?",
+          "why": "A fixed sleep either flakes or slows every run; polling waits only as long as needed.",
+          "assumption": "Poll for the dashboard URL for up to 10 s.",
+          "blocks": "The fix",
+          "owner": null,
+          "group": "Fix",
+          "choices": [
+            {
+              "id": "poll",
+              "label": "Poll for the redirect, up to 10 s",
+              "detail": "Deterministic, and adds no time when the app is fast.",
+              "recommended": true
+            },
+            {
+              "id": "sleep",
+              "label": "Raise the sleep to 5 s",
+              "detail": "Smallest change, but slows every run by 3 s."
+            },
+            {
+              "id": "mock",
+              "label": "Mock the auth provider",
+              "detail": "Fastest, but stops covering the real redirect."
+            }
+          ],
+          "answer": null
+        },
+        {
+          "id": "q-quarantine",
+          "headline": "Quarantine the test until the fix merges?",
+          "why": "Quarantine unblocks other pull requests today, but hides the signal for a day or two.",
+          "assumption": "No quarantine; the fix lands today.",
+          "blocks": null,
+          "owner": "QA lead",
+          "group": "Process",
+          "choices": [
+            {
+              "id": "no",
+              "label": "No, keep it running",
+              "recommended": true
+            },
+            {
+              "id": "yes",
+              "label": "Yes, quarantine it",
+              "detail": "Adds the @flaky tag and files a follow-up task."
+            }
+          ],
+          "answer": null
+        },
+        {
+          "id": "q-more",
+          "headline": "Anything else flaky in this suite I should fold in?",
+          "why": "Related fixes can share one pull request and one review.",
+          "assumption": "Only this test is fixed.",
+          "blocks": null,
+          "owner": null,
+          "group": "Process",
+          "choices": [],
+          "answer": null
+        }
+      ]
+    },
+    {
+      "kind": "attention",
+      "session_id": "s-release",
+      "session_name": "Release 2.8 checklist",
+      "message": "Release notes for **v2.8.0** are drafted. Please approve the changelog wording before I tag the release.",
+      "url": "https://github.com/example/atlas/releases/new?tag=v2.8.0"
+    },
+    {
+      "kind": "settled",
+      "session_id": "s-cache",
+      "session_name": "T-5 Cache invalidation design",
+      "set_id": "qs_c4ch3s3tt1",
+      "title": "Cache invalidation approach",
+      "summary": "Use write-through invalidation on the three mutation endpoints, with a 5-minute TTL as a safety net. Keep the existing Redis cluster; no new infrastructure.",
+      "brief": "Implement write-through invalidation:\n- Add `invalidate(keys)` to `cache::Client`\n- Call it from `PUT /projects`, `PATCH /members` and `DELETE /tokens`\n- Set a 300 s TTL on all project keys\n- Add an integration test that edits a project and reads it back within 1 s\n\nDo not change the Redis topology."
+    },
+    {
+      "kind": "questions",
+      "session_id": "s-search",
+      "session_name": "Search relevance spike",
+      "set_id": "qs_p2x9v4c8b0",
+      "title": "Which ranking signal should the spike test first?",
+      "intro": null,
+      "round": 2,
+      "questions": [
+        {
+          "id": "q-signal",
+          "headline": "Start with recency or click-through?",
+          "why": "Recency is cheap to compute; click-through needs a week of query logs.",
+          "assumption": "Recency first.",
+          "blocks": "Experiment design",
+          "owner": "Search PM",
+          "group": null,
+          "choices": [
+            {
+              "id": "recency",
+              "label": "Recency boost",
+              "detail": "Ships behind a flag in a day.",
+              "recommended": true
+            },
+            {
+              "id": "ctr",
+              "label": "Click-through rate",
+              "detail": "Needs the logs pipeline first."
+            }
+          ],
+          "answer": null
+        }
+      ]
+    },
+    {
+      "kind": "stalled",
+      "session_id": "s-audit",
+      "session_name": "Nightly dependency audit",
+      "reason": "failed",
+      "detail": "Run 14 exited with code 1 after 3m 12s.",
+      "last_message": "cargo-audit found 2 advisories (RUSTSEC-2026-0042 in hyper 1.4, RUSTSEC-2026-0057 in time 0.3). I couldn't reach crates.io to check for fixed versions, so I stopped before changing Cargo.lock."
+    },
+    {
+      "kind": "review",
+      "task_id": 1,
+      "code": "T-1",
+      "title": "Document the API error codes",
+      "result": "Added `docs/errors.md` covering all 14 error codes, with examples and retry guidance.\n- Linked it from the README and the OpenAPI description\n- Added a test that fails when a new error code is undocumented\n\nPull request: https://github.com/example/atlas/pull/498",
+      "session_id": "s-docs"
+    }
+  ],
+  "sessions": [
+    {
+      "id": "s-ratelimit",
+      "name": "T-2 Add rate limiting to the public API",
+      "workspace": "C:\\src\\atlas-api",
+      "origin": "launched",
+      "tool": "agency",
+      "model": "claude-sonnet-4.5",
+      "permissions": "guarded",
+      "parent_id": null,
+      "task_id": 2,
+      "schedule_id": null,
+      "state": "running",
+      "waiting": null,
+      "status": "active",
+      "waiting_reason": null,
+      "activity": "Editing src/gateway/limiter.rs: per-token buckets",
+      "activity_at": "2026-11-24T22:29:00Z",
+      "attention": null,
+      "workflow": {
+        "current": "rate-limit-api",
+        "items": {
+          "rate-limit-api": {
+            "schemaVersion": 1,
+            "revision": 14,
+            "startedAt": "2026-11-24T21:10:00Z",
+            "updatedAt": "2026-11-24T22:28:30Z",
+            "workflowId": "rate-limit-api",
+            "title": "Add rate limiting to the public API",
+            "sourceSkill": "delivery-kit:kit-do",
+            "state": "active",
+            "phases": [
+              {
+                "id": "understand",
+                "title": "Understand"
+              },
+              {
+                "id": "design",
+                "title": "Design"
+              },
+              {
+                "id": "build",
+                "title": "Build"
+              },
+              {
+                "id": "review",
+                "title": "Review"
+              },
+              {
+                "id": "ship",
+                "title": "Ship"
+              }
+            ],
+            "steps": [
+              {
+                "id": "read",
+                "phaseId": "understand",
+                "title": "Read the request and the gateway code",
+                "state": "done"
+              },
+              {
+                "id": "map",
+                "phaseId": "understand",
+                "title": "Map public endpoints and their callers",
+                "state": "done",
+                "detail": "41 public routes across 6 services."
+              },
+              {
+                "id": "options",
+                "phaseId": "design",
+                "title": "Compare limiter algorithms",
+                "state": "done",
+                "skill": "delivery-kit:design",
+                "reviewers": [
+                  {
+                    "id": "arch",
+                    "name": "Architecture review",
+                    "state": "done",
+                    "result": "Token bucket approved"
+                  },
+                  {
+                    "id": "alt",
+                    "name": "Sliding-window prototype",
+                    "state": "failed",
+                    "result": "p99 +38% under burst"
+                  }
+                ]
+              },
+              {
+                "id": "confirm",
+                "phaseId": "design",
+                "title": "Confirm limits with the operator",
+                "state": "done",
+                "detail": "100 req/min, burst 20, keyed by API token."
+              },
+              {
+                "id": "core",
+                "phaseId": "build",
+                "title": "Implement the token-bucket limiter",
+                "state": "done"
+              },
+              {
+                "id": "wire",
+                "phaseId": "build",
+                "title": "Wire the limiter into the gateway middleware",
+                "state": "working",
+                "skill": "rust",
+                "detail": "Per-token buckets in a sharded map; 429 responses carry Retry-After.",
+                "reviewers": [
+                  {
+                    "id": "bench",
+                    "name": "Benchmark agent",
+                    "agentId": "agent-7",
+                    "state": "working"
+                  },
+                  {
+                    "id": "lint",
+                    "name": "Clippy pass",
+                    "state": "done",
+                    "result": "No warnings"
+                  },
+                  {
+                    "id": "compat",
+                    "name": "Compatibility check",
+                    "state": "waiting"
+                  }
+                ]
+              },
+              {
+                "id": "tests",
+                "phaseId": "build",
+                "title": "Add unit and load tests",
+                "state": "planned"
+              },
+              {
+                "id": "docs",
+                "phaseId": "build",
+                "title": "Document the 429 contract",
+                "state": "skipped",
+                "detail": "Covered by T-1."
+              },
+              {
+                "id": "code-review",
+                "phaseId": "review",
+                "title": "Parallel code review",
+                "state": "planned",
+                "reviewers": [
+                  {
+                    "id": "sec",
+                    "name": "Security",
+                    "state": "planned"
+                  },
+                  {
+                    "id": "perf",
+                    "name": "Performance",
+                    "state": "planned"
+                  },
+                  {
+                    "id": "api",
+                    "name": "API design",
+                    "state": "planned"
+                  }
+                ]
+              },
+              {
+                "id": "fixups",
+                "phaseId": "review",
+                "title": "Address review findings",
+                "state": "planned"
+              },
+              {
+                "id": "pr",
+                "phaseId": "ship",
+                "title": "Open the pull request",
+                "state": "planned"
+              },
+              {
+                "id": "green",
+                "phaseId": "ship",
+                "title": "Get checks green",
+                "state": "planned"
+              }
+            ],
+            "currentStepId": "wire",
+            "ticket": {
+              "label": "#482 Rate limit the public API",
+              "url": "https://github.com/example/atlas/issues/482",
+              "state": "open"
+            },
+            "pullRequest": {
+              "label": "PR #511",
+              "url": "https://github.com/example/atlas/pull/511",
+              "state": "draft"
+            },
+            "checks": {
+              "completed": 7,
+              "total": 9,
+              "running": 1,
+              "failed": 1,
+              "url": "https://github.com/example/atlas/pull/511/checks"
+            },
+            "branch": "feature/rate-limit-public-api",
+            "skillsUsed": [
+              "delivery-kit:kit-do",
+              "delivery-kit:design",
+              "rust"
+            ],
+            "items": [
+              {
+                "id": "W1",
+                "title": "Limiter core",
+                "kind": "wave",
+                "phaseId": "build",
+                "state": "done",
+                "pullRequest": {
+                  "label": "#505",
+                  "url": "https://github.com/example/atlas/pull/505"
+                },
+                "checks": {
+                  "completed": 9,
+                  "total": 9,
+                  "running": 0,
+                  "failed": 0
+                }
+              },
+              {
+                "id": "W2",
+                "title": "Gateway middleware",
+                "kind": "wave",
+                "phaseId": "build",
+                "state": "working",
+                "dependsOn": [
+                  "W1"
+                ],
+                "pullRequest": {
+                  "label": "#511",
+                  "url": "https://github.com/example/atlas/pull/511"
+                },
+                "checks": {
+                  "completed": 7,
+                  "total": 9,
+                  "running": 1,
+                  "failed": 1
+                },
+                "sessionId": "s-bench"
+              },
+              {
+                "id": "W3",
+                "title": "Per-plan burst config",
+                "kind": "wave",
+                "phaseId": "build",
+                "state": "waiting",
+                "dependsOn": [
+                  "W1"
+                ],
+                "detail": "Waits for the plan schema change."
+              },
+              {
+                "id": "W4",
+                "title": "Load tests at 5k rps",
+                "kind": "wave",
+                "phaseId": "build",
+                "state": "planned",
+                "dependsOn": [
+                  "W2",
+                  "W3"
+                ]
+              },
+              {
+                "id": "W5",
+                "title": "Staged rollout",
+                "kind": "wave",
+                "state": "planned",
+                "dependsOn": [
+                  "W4"
+                ]
+              }
+            ]
+          },
+          "triage-gateway-errors": {
+            "schemaVersion": 1,
+            "revision": 6,
+            "startedAt": "2026-11-24T20:00:00Z",
+            "updatedAt": "2026-11-24T20:55:00Z",
+            "workflowId": "triage-gateway-errors",
+            "title": "Triage the gateway 5xx spike",
+            "sourceSkill": "delivery-kit:investigate",
+            "state": "complete",
+            "phases": [
+              {
+                "id": "collect",
+                "title": "Collect"
+              },
+              {
+                "id": "analyze",
+                "title": "Analyze"
+              },
+              {
+                "id": "report",
+                "title": "Report"
+              }
+            ],
+            "steps": [
+              {
+                "id": "logs",
+                "phaseId": "collect",
+                "title": "Pull gateway logs",
+                "state": "done"
+              },
+              {
+                "id": "cluster",
+                "phaseId": "analyze",
+                "title": "Cluster errors by route",
+                "state": "done"
+              },
+              {
+                "id": "write",
+                "phaseId": "report",
+                "title": "Write findings",
+                "state": "done"
+              }
+            ],
+            "skillsUsed": [
+              "delivery-kit:investigate"
+            ],
+            "outcome": "The spike came from unbounded retries by one client; rate limiting (T-2) addresses it."
+          }
+        }
+      },
+      "children": [
+        "s-bench",
+        "s-notes"
+      ],
+      "runs": 3,
+      "created_at": "2026-11-24T20:58:00Z",
+      "updated_at": "2026-11-24T22:29:00Z",
+      "agent_id": "coder",
+      "agent_name": "Coder"
+    },
+    {
+      "id": "s-bench",
+      "name": "Benchmark token bucket vs sliding window",
+      "workspace": "C:\\src\\atlas-api",
+      "origin": "launched",
+      "tool": "agency",
+      "model": "claude-sonnet-4.5",
+      "permissions": "guarded",
+      "parent_id": "s-ratelimit",
+      "task_id": null,
+      "schedule_id": null,
+      "state": "running",
+      "waiting": null,
+      "status": "active",
+      "waiting_reason": null,
+      "activity": "cargo bench --bench limiter (suite 3 of 4)",
+      "activity_at": "2026-11-24T22:29:40Z",
+      "attention": null,
+      "workflow": null,
+      "children": [],
+      "runs": 1,
+      "created_at": "2026-11-24T22:05:00Z",
+      "updated_at": "2026-11-24T22:29:40Z",
+      "agent_id": "coder",
+      "agent_name": "Coder"
+    },
+    {
+      "id": "s-notes",
+      "name": "Draft rollout notes",
+      "workspace": "C:\\src\\atlas-api",
+      "origin": "launched",
+      "tool": "agency",
+      "model": "claude-sonnet-4.5",
+      "permissions": "guarded",
+      "parent_id": "s-ratelimit",
+      "task_id": null,
+      "schedule_id": null,
+      "state": "idle",
+      "waiting": null,
+      "status": "ready",
+      "waiting_reason": null,
+      "activity": "Wrote docs/rollout/rate-limits.md",
+      "activity_at": "2026-11-24T22:16:00Z",
+      "attention": null,
+      "workflow": null,
+      "children": [],
+      "runs": 1,
+      "created_at": "2026-11-24T22:05:00Z",
+      "updated_at": "2026-11-24T22:16:00Z",
+      "agent_id": "coder",
+      "agent_name": "Coder"
+    },
+    {
+      "id": "s-flaky",
+      "name": "T-6 Fix flaky login test",
+      "workspace": "C:\\src\\atlas-web",
+      "origin": "launched",
+      "tool": "copilot",
+      "model": "gpt-5.1",
+      "permissions": "guarded",
+      "parent_id": null,
+      "task_id": 6,
+      "schedule_id": null,
+      "state": "needs_you",
+      "waiting": "questions",
+      "status": "ready",
+      "waiting_reason": "needs-you",
+      "activity": "Asked 3 questions about stabilizing the test",
+      "activity_at": "2026-11-24T22:24:00Z",
+      "attention": null,
+      "workflow": null,
+      "children": [],
+      "runs": 1,
+      "created_at": "2026-11-24T22:10:00Z",
+      "updated_at": "2026-11-24T22:24:00Z",
+      "agent_id": "coder",
+      "agent_name": "Coder"
+    },
+    {
+      "id": "s-search",
+      "name": "Search relevance spike",
+      "workspace": "C:\\src\\atlas-api",
+      "origin": "launched",
+      "tool": "copilot",
+      "model": null,
+      "permissions": "read-only",
+      "parent_id": null,
+      "task_id": null,
+      "schedule_id": null,
+      "state": "needs_you",
+      "waiting": "questions",
+      "status": "ready",
+      "waiting_reason": "needs-you",
+      "activity": "Asked which ranking signal to test first",
+      "activity_at": "2026-11-24T22:05:00Z",
+      "attention": null,
+      "workflow": null,
+      "children": [],
+      "runs": 2,
+      "created_at": "2026-11-24T21:20:00Z",
+      "updated_at": "2026-11-24T22:05:00Z",
+      "agent_id": "analyst",
+      "agent_name": "Analyst"
+    },
+    {
+      "id": "s-cache",
+      "name": "T-5 Cache invalidation design",
+      "workspace": "C:\\src\\atlas-api",
+      "origin": "launched",
+      "tool": "copilot",
+      "model": "gpt-5.1",
+      "permissions": "guarded",
+      "parent_id": null,
+      "task_id": 5,
+      "schedule_id": null,
+      "state": "needs_you",
+      "waiting": "settled",
+      "status": "ready",
+      "waiting_reason": "needs-you",
+      "activity": "Design settled; ready to implement",
+      "activity_at": "2026-11-24T21:50:00Z",
+      "attention": null,
+      "workflow": {
+        "current": "cache-invalidation",
+        "items": {
+          "cache-invalidation": {
+            "schemaVersion": 1,
+            "revision": 5,
+            "startedAt": "2026-11-24T21:00:00Z",
+            "updatedAt": "2026-11-24T21:50:00Z",
+            "workflowId": "cache-invalidation",
+            "title": "Cache invalidation design",
+            "sourceSkill": "delivery-kit:spec",
+            "state": "blocked",
+            "phases": [
+              {
+                "id": "explore",
+                "title": "Explore"
+              },
+              {
+                "id": "decide",
+                "title": "Decide"
+              },
+              {
+                "id": "implement",
+                "title": "Implement"
+              }
+            ],
+            "steps": [
+              {
+                "id": "survey",
+                "phaseId": "explore",
+                "title": "Survey cache reads and writes",
+                "state": "done"
+              },
+              {
+                "id": "options",
+                "phaseId": "decide",
+                "title": "Agree on the invalidation approach",
+                "state": "done"
+              },
+              {
+                "id": "go",
+                "phaseId": "decide",
+                "title": "Wait for Start implementation",
+                "state": "blocked"
+              },
+              {
+                "id": "build",
+                "phaseId": "implement",
+                "title": "Implement write-through invalidation",
+                "state": "planned"
+              },
+              {
+                "id": "verify",
+                "phaseId": "implement",
+                "title": "Integration test",
+                "state": "planned"
+              }
+            ],
+            "currentStepId": "go",
+            "skillsUsed": [
+              "delivery-kit:spec"
+            ],
+            "reason": "Waiting for you to start the implementation."
+          }
+        }
+      },
+      "children": [],
+      "runs": 2,
+      "created_at": "2026-11-24T21:00:00Z",
+      "updated_at": "2026-11-24T21:50:00Z",
+      "agent_id": "coder",
+      "agent_name": "Coder"
+    },
+    {
+      "id": "s-release",
+      "name": "Release 2.8 checklist",
+      "workspace": "C:\\src\\infra",
+      "origin": "launched",
+      "tool": "copilot",
+      "model": "gpt-5.1",
+      "permissions": "autopilot",
+      "parent_id": null,
+      "task_id": null,
+      "schedule_id": null,
+      "state": "needs_you",
+      "waiting": "attention",
+      "status": "ready",
+      "waiting_reason": "needs-you",
+      "activity": "Waiting for changelog approval",
+      "activity_at": "2026-11-24T22:18:00Z",
+      "attention": {
+        "message": "Release notes for **v2.8.0** are drafted. Please approve the changelog wording before I tag the release.",
+        "url": "https://github.com/example/atlas/releases/new?tag=v2.8.0"
+      },
+      "workflow": null,
+      "children": [],
+      "runs": 2,
+      "created_at": "2026-11-24T21:30:00Z",
+      "updated_at": "2026-11-24T22:18:00Z",
+      "agent_id": "coder",
+      "agent_name": "Coder"
+    },
+    {
+      "id": "s-audit",
+      "name": "Nightly dependency audit",
+      "workspace": "C:\\src\\infra",
+      "origin": "launched",
+      "tool": "copilot",
+      "model": "gpt-5-mini",
+      "permissions": "read-only",
+      "parent_id": null,
+      "task_id": null,
+      "schedule_id": "sch-audit",
+      "state": "needs_you",
+      "waiting": "failed",
+      "status": "ready",
+      "waiting_reason": "needs-you",
+      "activity": "Run failed: could not reach crates.io",
+      "activity_at": "2026-11-24T19:30:00Z",
+      "attention": null,
+      "workflow": null,
+      "children": [],
+      "runs": 14,
+      "created_at": "2026-11-11T19:30:00Z",
+      "updated_at": "2026-11-24T19:30:00Z",
+      "agent_id": "analyst",
+      "agent_name": "Analyst"
+    },
+    {
+      "id": "s-docs",
+      "name": "T-1 Document the API error codes",
+      "workspace": "C:\\src\\atlas-api",
+      "origin": "launched",
+      "tool": "copilot",
+      "model": "gpt-5.1",
+      "permissions": "guarded",
+      "parent_id": null,
+      "task_id": 1,
+      "schedule_id": null,
+      "state": "idle",
+      "waiting": null,
+      "status": "ready",
+      "waiting_reason": null,
+      "activity": "Completed T-1",
+      "activity_at": "2026-11-24T21:35:00Z",
+      "attention": null,
+      "workflow": null,
+      "children": [],
+      "runs": 2,
+      "created_at": "2026-11-24T20:30:00Z",
+      "updated_at": "2026-11-24T21:35:00Z",
+      "agent_id": "writer",
+      "agent_name": "Writer"
+    },
+    {
+      "id": "s-wired",
+      "name": "Exploring payment retries",
+      "workspace": "C:\\src\\atlas-web",
+      "origin": "wired",
+      "tool": "copilot",
+      "model": "gpt-5.1",
+      "permissions": "guarded",
+      "parent_id": null,
+      "task_id": null,
+      "schedule_id": null,
+      "state": "idle",
+      "waiting": null,
+      "status": "ready",
+      "waiting_reason": null,
+      "activity": "Read 12 files in src/payments",
+      "activity_at": "2026-11-24T21:10:00Z",
+      "attention": null,
+      "workflow": null,
+      "children": [],
+      "runs": 0,
+      "created_at": "2026-11-24T20:40:00Z",
+      "updated_at": "2026-11-24T21:10:00Z",
+      "agent_id": null,
+      "agent_name": null
+    },
+    {
+      "id": "s-old",
+      "name": "Investigate slow CI",
+      "workspace": "C:\\src\\infra",
+      "origin": "launched",
+      "tool": "copilot",
+      "model": "gpt-5.1",
+      "permissions": "guarded",
+      "parent_id": null,
+      "task_id": null,
+      "schedule_id": null,
+      "state": "stopped",
+      "waiting": null,
+      "status": "stopped",
+      "waiting_reason": null,
+      "activity": "Stopped by you",
+      "activity_at": "2026-11-22T22:30:00Z",
+      "attention": null,
+      "workflow": null,
+      "children": [],
+      "runs": 3,
+      "created_at": "2026-11-22T20:00:00Z",
+      "updated_at": "2026-11-22T22:30:00Z",
+      "agent_id": null,
+      "agent_name": null
+    },
+    {
+      "id": "s-vendors",
+      "name": "T-12 Compare Northwind and Contoso",
+      "workspace": "C:\\work\\vendor-eval",
+      "origin": "launched",
+      "tool": "copilot",
+      "model": "gpt-5.1",
+      "permissions": "guarded",
+      "parent_id": null,
+      "task_id": 12,
+      "schedule_id": null,
+      "state": "running",
+      "waiting": null,
+      "status": "active",
+      "waiting_reason": null,
+      "activity": "Reading Northwind’s data-residency terms",
+      "activity_at": "2026-11-24T22:28:20Z",
+      "attention": null,
+      "workflow": null,
+      "children": [],
+      "runs": 1,
+      "created_at": "2026-11-24T22:01:00Z",
+      "updated_at": "2026-11-24T22:28:20Z",
+      "agent_id": "writer",
+      "agent_name": "Writer"
+    },
+    {
+      "id": "s-assistant",
+      "name": "Krino assistant",
+      "workspace": "C:\\Users\\me\\AppData\\Local\\Krino\\assistant",
+      "origin": "launched",
+      "tool": "copilot",
+      "model": null,
+      "permissions": "guarded",
+      "parent_id": null,
+      "task_id": null,
+      "schedule_id": null,
+      "state": "idle",
+      "waiting": null,
+      "status": "ready",
+      "waiting_reason": null,
+      "activity": "Gave Writer the vendor comparison (T-12)",
+      "activity_at": "2026-11-24T22:01:30Z",
+      "attention": null,
+      "workflow": null,
+      "children": [],
+      "runs": 2,
+      "created_at": "2026-11-24T21:55:00Z",
+      "updated_at": "2026-11-24T22:01:30Z",
+      "agent_id": "assistant",
+      "agent_name": "Krino assistant"
+    }
+  ],
+  "tasks": [
+    {
+      "id": 1,
+      "acceptance": {
+        "accepted": false,
+        "accepted_by": null,
+        "accepted_at": null,
+        "accepted_outcome": null,
+        "latest_verdict": null,
+        "reopened": false,
+        "earlier_accepted_outcome": null,
+        "attempt_count": 1,
+        "history_count": 0,
+        "latest_attempt": {
+          "id": 1,
+          "attempt_no": 1,
+          "run_id": null,
+          "status": "succeeded",
+          "started_at": "2026-11-24T18:00:00Z",
+          "ended_at": "2026-11-24T18:20:00Z",
+          "result": "Draft attached.",
+          "error": null
+        }
+      },
+      "code": "T-1",
+      "title": "Document the API error codes",
+      "brief": "Write a reference page for every public API error code, with an example response and retry guidance.",
+      "workspace": "C:\\src\\atlas-api",
+      "status": "done",
+      "ready": false,
+      "waiting_on": [],
+      "owner_session": "s-docs",
+      "owner_name": "T-1 Document the API error codes",
+      "priority": "p2",
+      "auto": true,
+      "parent_id": null,
+      "subtasks": [],
+      "note": null,
+      "result": "Added docs/errors.md covering all 14 error codes, with examples and retry guidance.\n- Linked from the README\n- A test fails when a new code is undocumented",
+      "handoff": null,
+      "updated_at": "2026-11-24T21:35:00Z",
+      "completed_at": "2026-11-24T21:35:00Z",
+      "isolation": null,
+      "agent_id": "writer",
+      "agent_name": "Writer",
+      "done_when": "docs/errors.md covers every public error code, with a test that fails when one is missing",
+      "origin": "operator"
+    },
+    {
+      "id": 2,
+      "acceptance": {
+        "accepted": false,
+        "accepted_by": null,
+        "accepted_at": null,
+        "accepted_outcome": null,
+        "latest_verdict": null,
+        "reopened": false,
+        "earlier_accepted_outcome": null,
+        "attempt_count": 0,
+        "history_count": 0,
+        "latest_attempt": null
+      },
+      "code": "T-2",
+      "title": "Add rate limiting to the public API",
+      "brief": "Public endpoints need per-token rate limits (default 100 requests/min, burst 20) that answer 429 with Retry-After. Split the work if it helps; ask before changing public contracts.",
+      "workspace": "C:\\src\\atlas-api",
+      "status": "active",
+      "ready": false,
+      "waiting_on": [],
+      "owner_session": "s-ratelimit",
+      "owner_name": "T-2 Add rate limiting to the public API",
+      "priority": "p0",
+      "auto": true,
+      "parent_id": null,
+      "subtasks": [
+        7,
+        8
+      ],
+      "note": "Limiter core merged; wiring the middleware now.",
+      "result": null,
+      "handoff": null,
+      "updated_at": "2026-11-24T22:28:30Z",
+      "isolation": "worktree",
+      "agent_id": "coder",
+      "agent_name": "Coder",
+      "done_when": "429 responses carry Retry-After and the load test passes at 5k rps",
+      "origin": "operator"
+    },
+    {
+      "id": 3,
+      "acceptance": {
+        "accepted": false,
+        "accepted_by": null,
+        "accepted_at": null,
+        "accepted_outcome": null,
+        "latest_verdict": null,
+        "reopened": false,
+        "earlier_accepted_outcome": null,
+        "attempt_count": 0,
+        "history_count": 0,
+        "latest_attempt": null
+      },
+      "code": "T-3",
+      "title": "Show rate limits in the admin console",
+      "brief": "Let admins see and change per-plan limits in the console.",
+      "workspace": "C:\\src\\atlas-web",
+      "status": "open",
+      "ready": false,
+      "waiting_on": [
+        2
+      ],
+      "owner_session": null,
+      "owner_name": null,
+      "priority": "p1",
+      "auto": true,
+      "parent_id": null,
+      "subtasks": [],
+      "note": null,
+      "result": null,
+      "handoff": null,
+      "updated_at": "2026-11-24T21:12:00Z",
+      "isolation": null,
+      "agent_id": "coder",
+      "agent_name": "Coder",
+      "done_when": "admins can see and change per-plan limits",
+      "origin": "operator"
+    },
+    {
+      "id": 4,
+      "acceptance": {
+        "accepted": false,
+        "accepted_by": null,
+        "accepted_at": null,
+        "accepted_outcome": null,
+        "latest_verdict": null,
+        "reopened": false,
+        "earlier_accepted_outcome": null,
+        "attempt_count": 0,
+        "history_count": 0,
+        "latest_attempt": null
+      },
+      "code": "T-4",
+      "title": "Rotate the staging API keys",
+      "brief": "Rotate all staging keys and update the deployment secrets. Coordinate with the release.",
+      "workspace": "C:\\src\\infra",
+      "status": "open",
+      "ready": true,
+      "waiting_on": [],
+      "owner_session": null,
+      "owner_name": null,
+      "priority": "p2",
+      "auto": false,
+      "parent_id": null,
+      "subtasks": [],
+      "note": null,
+      "result": null,
+      "handoff": null,
+      "updated_at": "2026-11-24T20:10:00Z",
+      "isolation": null,
+      "agent_id": "coder",
+      "agent_name": "Coder",
+      "done_when": "every staging key is rotated and deployments are green",
+      "origin": "operator"
+    },
+    {
+      "id": 5,
+      "acceptance": {
+        "accepted": false,
+        "accepted_by": null,
+        "accepted_at": null,
+        "accepted_outcome": null,
+        "latest_verdict": null,
+        "reopened": false,
+        "earlier_accepted_outcome": null,
+        "attempt_count": 1,
+        "history_count": 0,
+        "latest_attempt": {
+          "id": 1,
+          "attempt_no": 1,
+          "run_id": null,
+          "status": "running",
+          "started_at": "2026-11-24T19:00:00Z",
+          "ended_at": null,
+          "result": null,
+          "error": null
+        }
+      },
+      "code": "T-5",
+      "title": "Cache invalidation design",
+      "brief": "Stale project data shows for up to an hour after edits. Design an invalidation approach, then implement it.",
+      "workspace": "C:\\src\\atlas-api",
+      "status": "active",
+      "ready": false,
+      "waiting_on": [],
+      "owner_session": "s-cache",
+      "owner_name": "T-5 Cache invalidation design",
+      "priority": "p1",
+      "auto": true,
+      "parent_id": null,
+      "subtasks": [],
+      "note": "Design settled; waiting for Start implementation.",
+      "result": null,
+      "handoff": null,
+      "updated_at": "2026-11-24T21:50:00Z",
+      "isolation": null,
+      "agent_id": "coder",
+      "agent_name": "Coder",
+      "done_when": "an edit is visible to readers within one second",
+      "origin": "operator"
+    },
+    {
+      "id": 6,
+      "acceptance": {
+        "accepted": false,
+        "accepted_by": null,
+        "accepted_at": null,
+        "accepted_outcome": null,
+        "latest_verdict": null,
+        "reopened": true,
+        "earlier_accepted_outcome": {
+          "result": "Changelog 2.4 published.",
+          "outcome": "Earlier draft accepted",
+          "verdict_id": null,
+          "accepted_by": "You",
+          "accepted_at": "2026-11-24T20:40:00Z",
+          "reopened_at": "2026-11-25T09:00:00Z",
+          "ended_reason": "reopened",
+          "legacy": false
+        },
+        "attempt_count": 2,
+        "history_count": 1,
+        "latest_attempt": {
+          "id": 2,
+          "attempt_no": 2,
+          "run_id": null,
+          "status": "running",
+          "started_at": "2026-11-25T09:05:00Z",
+          "ended_at": null,
+          "result": null,
+          "error": null
+        }
+      },
+      "code": "T-6",
+      "title": "Fix flaky login test",
+      "brief": "login redirects to dashboard fails intermittently in CI.",
+      "workspace": "C:\\src\\atlas-web",
+      "status": "active",
+      "ready": false,
+      "waiting_on": [],
+      "owner_session": "s-flaky",
+      "owner_name": "T-6 Fix flaky login test",
+      "priority": "p2",
+      "auto": true,
+      "parent_id": null,
+      "subtasks": [],
+      "note": "Asked how to stabilize the test.",
+      "result": null,
+      "handoff": null,
+      "updated_at": "2026-11-24T22:24:00Z",
+      "isolation": null,
+      "agent_id": "coder",
+      "agent_name": "Coder",
+      "done_when": "the test passes 50 runs in a row in CI",
+      "origin": "operator"
+    },
+    {
+      "id": 7,
+      "acceptance": {
+        "accepted": false,
+        "accepted_by": null,
+        "accepted_at": null,
+        "accepted_outcome": null,
+        "latest_verdict": null,
+        "reopened": false,
+        "earlier_accepted_outcome": null,
+        "attempt_count": 0,
+        "history_count": 0,
+        "latest_attempt": null
+      },
+      "code": "T-7",
+      "title": "Benchmark limiter algorithms",
+      "brief": "Compare token bucket and sliding window at 5k rps.",
+      "workspace": "C:\\src\\atlas-api",
+      "status": "done",
+      "ready": false,
+      "waiting_on": [],
+      "owner_session": "s-ratelimit",
+      "owner_name": "T-2 Add rate limiting to the public API",
+      "priority": "p2",
+      "auto": true,
+      "parent_id": 2,
+      "subtasks": [],
+      "note": null,
+      "result": "Token bucket: p99 0.8 ms at 5k rps. Sliding window: p99 1.1 ms.",
+      "handoff": null,
+      "updated_at": "2026-11-24T21:40:00Z",
+      "completed_at": "2026-11-24T21:40:00Z",
+      "isolation": null,
+      "agent_id": "coder",
+      "agent_name": "Coder",
+      "done_when": "p99 numbers for both algorithms at 5k rps",
+      "origin": "agent"
+    },
+    {
+      "id": 8,
+      "acceptance": {
+        "accepted": false,
+        "accepted_by": null,
+        "accepted_at": null,
+        "accepted_outcome": null,
+        "latest_verdict": null,
+        "reopened": false,
+        "earlier_accepted_outcome": null,
+        "attempt_count": 0,
+        "history_count": 0,
+        "latest_attempt": null
+      },
+      "code": "T-8",
+      "title": "Load-test the gateway at 5k rps",
+      "brief": "Run the k6 suite against staging with limits enabled.",
+      "workspace": "C:\\src\\atlas-api",
+      "status": "blocked",
+      "ready": false,
+      "waiting_on": [],
+      "owner_session": "s-ratelimit",
+      "owner_name": "T-2 Add rate limiting to the public API",
+      "priority": "p2",
+      "auto": true,
+      "parent_id": 2,
+      "subtasks": [],
+      "note": "Needs access to the perf cluster; requested in #infra.",
+      "result": null,
+      "handoff": {
+        "summary": "k6 scripts are ready in perf/k6/limits.js.",
+        "next_action": "Run them once perf cluster access is granted."
+      },
+      "updated_at": "2026-11-24T22:02:00Z",
+      "isolation": null,
+      "agent_id": "coder",
+      "agent_name": "Coder",
+      "done_when": "the k6 suite passes against staging with limits on",
+      "origin": "agent"
+    },
+    {
+      "id": 9,
+      "acceptance": {
+        "accepted": false,
+        "accepted_by": null,
+        "accepted_at": null,
+        "accepted_outcome": null,
+        "latest_verdict": null,
+        "reopened": false,
+        "earlier_accepted_outcome": null,
+        "attempt_count": 0,
+        "history_count": 0,
+        "latest_attempt": null
+      },
+      "code": "T-9",
+      "title": "Publish SDK retry guidance",
+      "brief": "Tell SDK users how to back off on 429s.",
+      "workspace": "C:\\src\\atlas-api",
+      "status": "open",
+      "ready": false,
+      "waiting_on": [
+        3
+      ],
+      "owner_session": null,
+      "owner_name": null,
+      "priority": "p2",
+      "auto": true,
+      "parent_id": null,
+      "subtasks": [],
+      "note": null,
+      "result": null,
+      "handoff": null,
+      "updated_at": "2026-11-24T21:12:00Z",
+      "isolation": null,
+      "agent_id": "writer",
+      "agent_name": "Writer",
+      "done_when": "the SDK docs explain how to back off on 429s",
+      "origin": "operator"
+    },
+    {
+      "id": 10,
+      "acceptance": {
+        "accepted": false,
+        "accepted_by": null,
+        "accepted_at": null,
+        "accepted_outcome": null,
+        "latest_verdict": null,
+        "reopened": false,
+        "earlier_accepted_outcome": null,
+        "attempt_count": 0,
+        "history_count": 0,
+        "latest_attempt": null
+      },
+      "code": "T-10",
+      "title": "Remove the legacy throttling flag",
+      "brief": "Delete LEGACY_THROTTLE and its code paths.",
+      "workspace": "C:\\src\\atlas-api",
+      "status": "cancelled",
+      "ready": false,
+      "waiting_on": [],
+      "owner_session": null,
+      "owner_name": null,
+      "priority": "p2",
+      "auto": false,
+      "parent_id": null,
+      "subtasks": [],
+      "note": "Superseded by T-2.",
+      "result": null,
+      "handoff": null,
+      "updated_at": "2026-11-24T20:20:00Z",
+      "completed_at": "2026-11-24T20:20:00Z",
+      "isolation": null,
+      "agent_id": "coder",
+      "agent_name": "Coder",
+      "done_when": null,
+      "origin": "operator"
+    },
+    {
+      "id": 11,
+      "acceptance": {
+        "accepted": false,
+        "accepted_by": null,
+        "accepted_at": null,
+        "accepted_outcome": null,
+        "latest_verdict": null,
+        "reopened": false,
+        "earlier_accepted_outcome": null,
+        "attempt_count": 0,
+        "history_count": 0,
+        "latest_attempt": null
+      },
+      "code": "T-11",
+      "title": "Bump hyper to 1.5 for RUSTSEC-2026-0042",
+      "brief": "Upgrade hyper and fix any breaking changes.",
+      "workspace": "C:\\src\\atlas-api",
+      "status": "open",
+      "ready": true,
+      "waiting_on": [],
+      "owner_session": null,
+      "owner_name": null,
+      "priority": "p0",
+      "auto": true,
+      "parent_id": null,
+      "subtasks": [],
+      "note": null,
+      "result": null,
+      "handoff": null,
+      "updated_at": "2026-11-24T22:20:00Z",
+      "isolation": null,
+      "agent_id": "coder",
+      "agent_name": "Coder",
+      "done_when": "cargo audit is clean and the tests pass",
+      "origin": "schedule"
+    },
+    {
+      "id": 12,
+      "acceptance": {
+        "accepted": false,
+        "accepted_by": null,
+        "accepted_at": null,
+        "accepted_outcome": null,
+        "latest_verdict": null,
+        "reopened": false,
+        "earlier_accepted_outcome": null,
+        "attempt_count": 0,
+        "history_count": 0,
+        "latest_attempt": null
+      },
+      "code": "T-12",
+      "title": "Compare Northwind and Contoso",
+      "brief": "Compare Northwind and Contoso on price, support and EU data residency. Recommend one.",
+      "workspace": "C:\\work\\vendor-eval",
+      "status": "active",
+      "ready": false,
+      "waiting_on": [],
+      "owner_session": "s-vendors",
+      "owner_name": "T-12 Compare Northwind and Contoso",
+      "priority": "p1",
+      "auto": true,
+      "parent_id": null,
+      "subtasks": [],
+      "note": "Pricing compared; checking EU data residency.",
+      "result": null,
+      "handoff": null,
+      "updated_at": "2026-11-24T22:28:20Z",
+      "isolation": null,
+      "agent_id": "writer",
+      "agent_name": "Writer",
+      "done_when": "comparison.md has a recommendation",
+      "origin": "operator"
+    },
+    {
+      "id": 13,
+      "acceptance": {
+        "accepted": false,
+        "accepted_by": null,
+        "accepted_at": null,
+        "accepted_outcome": null,
+        "latest_verdict": null,
+        "reopened": false,
+        "earlier_accepted_outcome": null,
+        "attempt_count": 0,
+        "history_count": 0,
+        "latest_attempt": null
+      },
+      "code": "T-13",
+      "title": "Summarize this week’s incidents",
+      "brief": "Summarize this week’s incidents for the payments and search services.",
+      "workspace": "C:\\src\\infra",
+      "status": "open",
+      "ready": true,
+      "waiting_on": [],
+      "owner_session": null,
+      "owner_name": null,
+      "priority": "p2",
+      "auto": false,
+      "parent_id": null,
+      "subtasks": [],
+      "note": null,
+      "result": null,
+      "handoff": null,
+      "updated_at": "2026-11-24T21:58:00Z",
+      "isolation": null,
+      "agent_id": "analyst",
+      "agent_name": "Analyst",
+      "done_when": "a one-page summary with the top three causes and links",
+      "origin": "operator"
+    },
+    {
+      "id": 14,
+      "acceptance": {
+        "accepted": true,
+        "accepted_by": "You",
+        "accepted_at": "2026-11-24T20:40:00Z",
+        "accepted_outcome": {
+          "result": "Changelog 2.4 published.",
+          "outcome": "changelog-2.4.md",
+          "verdict_id": "v-mock-1",
+          "accepted_by": "You",
+          "accepted_at": "2026-11-24T20:40:00Z",
+          "reopened_at": null,
+          "ended_reason": null,
+          "legacy": false
+        },
+        "latest_verdict": {
+          "id": "v-mock-1",
+          "task_id": 14,
+          "evaluator": "You",
+          "evaluator_kind": "person",
+          "decided_at": "2026-11-24T20:40:00Z",
+          "per_criterion": [
+            {
+              "criterion_id": "C1",
+              "result": "achieved"
+            }
+          ],
+          "evidence_artifact_versions": [
+            {
+              "criterion_id": "C1",
+              "artifact_id": "a-mock-1",
+              "version": "1"
+            }
+          ],
+          "verdict": "achieved"
+        },
+        "reopened": false,
+        "earlier_accepted_outcome": null,
+        "attempt_count": 1,
+        "history_count": 1,
+        "latest_attempt": {
+          "id": 1,
+          "attempt_no": 1,
+          "run_id": null,
+          "status": "succeeded",
+          "started_at": "2026-11-24T19:30:00Z",
+          "ended_at": "2026-11-24T20:10:00Z",
+          "result": "Changelog 2.4 published.",
+          "error": null
+        }
+      },
+      "code": "T-14",
+      "title": "Publish the changelog for 2.4",
+      "brief": "Publish the 2.4 changelog and link it from the release notes.",
+      "workspace": "C:\\src\\atlas-api",
+      "status": "done",
+      "ready": false,
+      "waiting_on": [],
+      "owner_session": null,
+      "owner_name": null,
+      "priority": "p2",
+      "auto": false,
+      "parent_id": null,
+      "subtasks": [],
+      "note": null,
+      "result": "Changelog published and linked from the release notes.",
+      "outcome": "docs/changelog-2.4.md is live and linked from the release notes",
+      "handoff": null,
+      "updated_at": "2026-11-24T20:40:00Z",
+      "completed_at": "2026-11-24T20:30:00Z",
+      "isolation": null,
+      "agent_id": "writer",
+      "agent_name": "Writer",
+      "done_when": "The 2.4 changelog is published and linked",
+      "origin": "operator",
+      "reviewed": true,
+      "criteria": [
+        { "id": "C1", "text": "The 2.4 changelog is published and linked from the release notes" }
+      ],
+      "latest_verdict": {
+        "id": "v-mock-1",
+        "task_id": 14,
+        "evaluator": "You",
+        "evaluator_kind": "person",
+        "decided_at": "2026-11-24T20:40:00Z",
+        "per_criterion": [{ "criterion_id": "C1", "result": "achieved" }],
+        "evidence_artifact_versions": [{ "criterion_id": "C1", "artifact_id": "a-mock-1", "version": "1" }],
+        "verdict": "achieved"
+      }
+    }
+  ],
+  "board": [
+    {
+      "id": 29,
+      "at": "2026-11-24T19:31:00Z",
+      "from": "Nightly dependency audit",
+      "to": "all",
+      "subject": "Advisory in hyper 1.4",
+      "body": "RUSTSEC-2026-0042 affects hyper < 1.5. Details: https://rustsec.org/advisories/RUSTSEC-2026-0042.html",
+      "from_session": "s-audit",
+      "to_session": null
+    },
+    {
+      "id": 31,
+      "at": "2026-11-24T22:27:00Z",
+      "from": "T-2 Add rate limiting to the public API",
+      "to": "all",
+      "subject": "Heads-up: editing the gateway middleware",
+      "body": "I'm changing `src/gateway/*` for the next hour. Please avoid that folder or message me first.",
+      "from_session": "s-ratelimit",
+      "to_session": null
+    },
+    {
+      "id": 30,
+      "at": "2026-11-24T21:42:00Z",
+      "from": "operator",
+      "to": "all",
+      "subject": "Release freeze on Friday",
+      "body": "No merges to main after Friday 14:00 UTC until v2.8.0 ships.",
+      "from_session": null,
+      "to_session": null
+    }
+  ],
+  "schedules": [
+    {
+      "id": "sch-audit",
+      "name": "Nightly dependency audit",
+      "prompt": "Run cargo audit and npm audit in every workspace. Post advisories to the board and open tasks for the fixes.",
+      "workspace": "C:\\src\\infra",
+      "every_minutes": 1440,
+      "fresh_conversation": true,
+      "enabled": true,
+      "next_run_at": "2026-11-25T07:30:00Z",
+      "last_run_at": "2026-11-24T19:26:48Z",
+      "failures": 1,
+      "session_id": "s-audit"
+    },
+    {
+      "id": "sch-triage",
+      "name": "Triage new issues",
+      "prompt": "Label new GitHub issues in example/atlas and post a summary to the board.",
+      "workspace": "C:\\src\\atlas-api",
+      "every_minutes": 30,
+      "fresh_conversation": false,
+      "enabled": false,
+      "next_run_at": null,
+      "last_run_at": "2026-11-22T18:00:00Z",
+      "failures": 0,
+      "session_id": null
+    }
+  ],
+  "workspaces": [
+    {
+      "id": 2,
+      "path": "C:\\src\\atlas-api",
+      "name": "atlas-api",
+      "about": "The public API service"
+    },
+    {
+      "id": 3,
+      "path": "C:\\src\\atlas-web",
+      "name": "atlas-web",
+      "about": "The web app"
+    },
+    {
+      "id": 4,
+      "path": "C:\\src\\infra",
+      "name": "infra",
+      "about": "Deployment and CI"
+    },
+    {
+      "id": 5,
+      "path": "C:\\work\\vendor-eval",
+      "name": "vendor-eval",
+      "about": "Choosing a support-desk vendor"
+    }
+  ],
+  "settings": {
+    "max_agents": 3,
+    "default_tool": "copilot",
+    "default_model": null,
+    "default_permissions": "guarded",
+    "extra_deny": [
+      "shell(rm -rf)",
+      "shell(az group delete)"
+    ],
+    "copilot_path": null,
+    "agency_path": "C:\\Users\\me\\AppData\\Local\\Agency\\agency.exe",
+    "operator": "you",
+    "default_agent": "coder"
+  },
+  "agents": [
+    {
+      "id": "coder",
+      "name": "Coder",
+      "role": "Implements, fixes and tests changes in code repositories.",
+      "instructions": "Work in the project folder you’re given. Make focused changes that follow the repository’s own conventions, and run the relevant tests before you report. Say exactly what you changed and how you checked it.",
+      "tool": "agency",
+      "model": "claude-sonnet-4.5",
+      "permissions": "guarded",
+      "mode": "fresh",
+      "project": null,
+      "project_id": null,
+      "mcp_off": [
+        "playwright"
+      ],
+      "addons": [
+        "engineering",
+        "delivery-kit",
+        "superpowers"
+      ],
+      "builtin": null,
+      "archived": false,
+      "created_at": "2026-11-20T09:00:00Z",
+      "updated_at": "2026-11-24T18:00:00Z",
+      "working": 2,
+      "missions_open": 7
+    },
+    {
+      "id": "writer",
+      "name": "Writer",
+      "role": "Researches topics and writes clear documents, plans and summaries.",
+      "instructions": "Write in plain, concise English for the audience the mission names. Save documents in the project folder, cite your sources, and say what you couldn’t verify.",
+      "tool": "copilot",
+      "model": "gpt-5.1",
+      "permissions": "guarded",
+      "mode": "fresh",
+      "project": "C:\\work\\vendor-eval",
+      "project_id": 5,
+      "mcp_off": [],
+      "addons": [
+        "docs-style"
+      ],
+      "builtin": null,
+      "archived": false,
+      "created_at": "2026-11-20T09:00:00Z",
+      "updated_at": "2026-11-20T09:00:00Z",
+      "working": 1,
+      "missions_open": 2
+    },
+    {
+      "id": "analyst",
+      "name": "Analyst",
+      "role": "Investigates data, incidents and systems, and reports findings with evidence.",
+      "instructions": "Investigate before you conclude. Show the queries or evidence behind each finding, and keep facts apart from hypotheses. Don’t change anything.",
+      "tool": "copilot",
+      "model": "gpt-5-mini",
+      "permissions": "read-only",
+      "mode": "fresh",
+      "project": null,
+      "project_id": null,
+      "mcp_off": [],
+      "addons": [
+        "analytics"
+      ],
+      "builtin": null,
+      "archived": false,
+      "created_at": "2026-11-20T09:00:00Z",
+      "updated_at": "2026-11-20T09:00:00Z",
+      "working": 0,
+      "missions_open": 1
+    },
+    {
+      "id": "assistant",
+      "name": "Krino assistant",
+      "role": "Runs Krino for you through conversation: sets up agents and add-ons, gives missions, creates schedules and checks on everything.",
+      "instructions": "",
+      "tool": "copilot",
+      "model": null,
+      "permissions": "guarded",
+      "mode": "standing",
+      "project": "C:\\Users\\me\\AppData\\Local\\Krino\\assistant",
+      "project_id": 1,
+      "mcp_off": [],
+      "addons": [],
+      "builtin": "assistant",
+      "archived": false,
+      "created_at": "2026-11-20T09:00:00Z",
+      "updated_at": "2026-11-20T09:00:00Z",
+      "working": 0,
+      "missions_open": 0
+    },
+    {
+      "id": "reviewer",
+      "name": "Reviewer",
+      "role": "Reviews pull requests for correctness, security and tests.",
+      "instructions": "",
+      "tool": "copilot",
+      "model": null,
+      "permissions": "read-only",
+      "mode": "fresh",
+      "project": null,
+      "project_id": null,
+      "mcp_off": [],
+      "addons": [
+        "engineering",
+        "delivery-kit"
+      ],
+      "builtin": null,
+      "archived": true,
+      "created_at": "2026-11-20T09:00:00Z",
+      "updated_at": "2026-11-23T10:00:00Z",
+      "working": 0,
+      "missions_open": 0
+    }
+  ],
+  "addons": [
+    {
+      "id": "engineering",
+      "name": "Engineering pack",
+      "kind": "pack",
+      "version": "1",
+      "source": {
+        "from": "builtin"
+      },
+      "path": null,
+      "contents": {
+        "description": "For agents that work in git repositories.",
+        "policies": [
+          "Pushing needs your approval: git push is denied unless you allow publishing for that run",
+          "Missions can run in their own git worktree and branch",
+          "Publishing includes pushing branches and opening or updating pull requests"
+        ]
+      },
+      "builtin": true,
+      "agents": [
+        "coder",
+        "reviewer"
+      ],
+      "created_at": "2026-11-20T09:00:00Z",
+      "updated_at": "2026-11-20T09:00:00Z"
+    },
+    {
+      "id": "delivery-kit",
+      "name": "delivery-kit",
+      "kind": "plugin",
+      "version": "0.163.1",
+      "source": {
+        "from": "agency",
+        "name": "delivery-kit",
+        "path": "C:\\Users\\me\\AppData\\Local\\agency\\plugins\\cache\\entries\\511da339",
+        "version": "0.163.1"
+      },
+      "path": "C:\\Users\\me\\AppData\\Local\\Krino\\addons\\delivery-kit\\0.163.1",
+      "contents": {
+        "description": "Developer-journey skills: triage requests into sized tickets, write reviewed specs, run multi-PR programs, deliver tickets to merged PRs, address and run reviews.",
+        "skills": [
+          "kit-address-review",
+          "kit-backlog",
+          "kit-deep-dive",
+          "kit-do",
+          "kit-document",
+          "kit-loop",
+          "kit-pr-patrol",
+          "kit-review-pr",
+          "kit-ship-pr",
+          "kit-spec",
+          "kit-triage"
+        ],
+        "agents": [
+          "kit-architecture-review",
+          "kit-change-summary",
+          "kit-code-taste",
+          "kit-deep-read",
+          "kit-devils-advocate",
+          "kit-policy-review",
+          "kit-test-review"
+        ],
+        "hooks": true,
+        "mcp_servers": []
+      },
+      "builtin": false,
+      "agents": [
+        "coder",
+        "reviewer"
+      ],
+      "created_at": "2026-11-21T09:30:00Z",
+      "updated_at": "2026-11-21T09:30:00Z"
+    },
+    {
+      "id": "superpowers",
+      "name": "superpowers",
+      "kind": "plugin",
+      "version": "7.0.2",
+      "source": {
+        "from": "git",
+        "url": "https://github.com/obra/superpowers"
+      },
+      "path": "C:\\Users\\me\\AppData\\Local\\Krino\\addons\\superpowers\\7.0.2",
+      "contents": {
+        "description": "Core skills: planning, test-driven development, debugging and code review.",
+        "skills": [
+          "brainstorming",
+          "diagnosing-superpowers",
+          "dispatching-parallel-agents",
+          "executing-plans",
+          "finishing-a-development-branch",
+          "receiving-code-review",
+          "requesting-code-review",
+          "subagent-driven-development",
+          "systematic-debugging",
+          "test-driven-development",
+          "using-git-worktrees",
+          "using-superpowers",
+          "verification-before-completion",
+          "writing-plans",
+          "writing-skills"
+        ],
+        "agents": [
+          "code-reviewer"
+        ],
+        "hooks": true,
+        "mcp_servers": []
+      },
+      "builtin": false,
+      "agents": [
+        "coder"
+      ],
+      "created_at": "2026-11-21T09:35:00Z",
+      "updated_at": "2026-11-21T09:35:00Z"
+    },
+    {
+      "id": "docs-style",
+      "name": "docs-style",
+      "kind": "skills",
+      "version": "d9dfed01",
+      "source": {
+        "from": "folder",
+        "path": "C:\\Users\\me\\skills\\docs-style"
+      },
+      "path": "C:\\Users\\me\\AppData\\Local\\Krino\\addons\\docs-style\\d9dfed01",
+      "contents": {
+        "skills": [
+          "one-pager",
+          "plain-english",
+          "release-notes"
+        ],
+        "agents": [],
+        "hooks": false,
+        "mcp_servers": []
+      },
+      "builtin": false,
+      "agents": [
+        "writer"
+      ],
+      "created_at": "2026-11-22T14:00:00Z",
+      "updated_at": "2026-11-22T14:00:00Z"
+    },
+    {
+      "id": "analytics",
+      "name": "analytics",
+      "kind": "mcp",
+      "version": "084f6f7d",
+      "source": {
+        "from": "mcp"
+      },
+      "path": null,
+      "contents": {
+        "skills": [],
+        "agents": [],
+        "hooks": false,
+        "mcp_servers": [
+          "analytics"
+        ],
+        "servers": {
+          "analytics": {
+            "command": "npx",
+            "args": [
+              "-y",
+              "@example/analytics-mcp",
+              "--cluster",
+              "https://analytics.example.com"
+            ],
+            "env": {
+              "ANALYTICS_DATABASE": "Samples"
+            }
+          }
+        }
+      },
+      "builtin": false,
+      "agents": [
+        "analyst"
+      ],
+      "created_at": "2026-11-22T15:00:00Z",
+      "updated_at": "2026-11-22T15:00:00Z"
+    }
+  ],
+  "assistant": {
+    "agent_id": "assistant",
+    "session_id": "s-assistant"
+  },
+  "_mock": {
+    "note": "Only used by ?mock=1: GET /api/knowledge is answered from this list.",
+    "knowledge": [
+      {
+        "id": 1,
+        "workspace": "C:\\src\\atlas-api",
+        "kind": "gotcha",
+        "title": "Integration tests need REDIS_URL",
+        "body": "The cache tests silently skip without `REDIS_URL`. Start it with `docker compose up redis` first.",
+        "tags": "tests, redis",
+        "created_by": "T-5 Cache invalidation design",
+        "at": "2026-11-24T21:20:00Z"
+      },
+      {
+        "id": 2,
+        "workspace": "C:\\src\\atlas-api",
+        "kind": "decision",
+        "title": "Rate limits are keyed by API token",
+        "body": "Anonymous calls fall back to the client IP. Default 100 req/min with burst 20; burst is configurable per plan.",
+        "tags": "rate-limit, api",
+        "created_by": "T-2 Add rate limiting to the public API",
+        "at": "2026-11-24T21:45:00Z"
+      },
+      {
+        "id": 3,
+        "workspace": "C:\\src\\atlas-web",
+        "kind": "convention",
+        "title": "Use waitForURL, never fixed sleeps",
+        "body": "Playwright tests must wait on a condition such as `page.waitForURL()`. Fixed sleeps are the main source of flakes.",
+        "tags": "tests, playwright",
+        "created_by": "operator",
+        "at": "2026-11-20T10:00:00Z"
+      },
+      {
+        "id": 4,
+        "workspace": null,
+        "kind": "how-to",
+        "title": "Perf cluster access",
+        "body": "Request access in #infra with the task code. Grants take about a day.",
+        "tags": "infra, perf",
+        "created_by": "T-2 Add rate limiting to the public API",
+        "at": "2026-11-24T22:02:00Z"
+      }
+    ]
+  }
+}

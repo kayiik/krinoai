@@ -1,0 +1,944 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light">
+<meta name="referrer" content="no-referrer">
+<title>Krino</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%234f46e5'/%3E%3Cg fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round'%3E%3Ccircle cx='8' cy='8.5' r='2.3'/%3E%3Ccircle cx='16' cy='8.5' r='2.3'/%3E%3Ccircle cx='12' cy='16' r='2.3'/%3E%3Cpath d='M10.3 8.5h3.4M9.2 10.5l1.7 3.4M14.8 10.5l-1.7 3.4'/%3E%3C/g%3E%3C/svg%3E">
+<link rel="stylesheet" href="/style.css">
+<script type="module" src="/app.js"></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<aside class="rail" id="rail" aria-label="Workspace navigation">
+  <div class="rail-wordmark">
+    <a class="brand" href="#/" aria-label="Krino, home">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <span class="brand-name">Krino</span>
+    </a>
+    <button type="button" class="icon-btn" id="rail-close" aria-label="Close navigation"><span data-ico="x"></span></button>
+  </div>
+  <button type="button" class="btn btn-primary" id="btn-new" title="New mission (N)">
+    <span data-ico="plus"></span>New mission
+  </button>
+  <div class="eyebrow rail-label-head" id="rail-workspace-title">Workspace</div>
+  <nav id="rail-workspace" aria-labelledby="rail-workspace-title"></nav>
+  <div class="eyebrow rail-label-head" id="rail-recent-title">Recent missions</div>
+  <div id="rail-recent" aria-labelledby="rail-recent-title"></div>
+  <div class="rail-bottom">
+    <nav id="rail-tools" aria-label="Manage workspace"></nav>
+    <div class="rail-profile">
+      <span id="operator-initials" aria-hidden="true"></span>
+      <div><strong id="operator-name"></strong><small>Personal workspace</small></div>
+    </div>
+  </div>
+</aside>
+<div id="nav-scrim" aria-hidden="true" hidden></div>
+
+<header class="topbar">
+  <button type="button" class="icon-btn" id="btn-menu" aria-label="Open navigation" aria-controls="rail" aria-expanded="false"><span data-ico="menu"></span></button>
+  <div class="top-crumb"><span>Workspace</span><span data-ico="chevR"></span><strong id="top-page"></strong></div>
+  <span class="topbar-spacer"></span>
+  <button type="button" class="btn btn-jump" id="btn-jump" aria-haspopup="dialog" aria-keyshortcuts="Control+K Meta+K" title="Quick jump (Ctrl+K, Cmd+K on macOS)">
+    <span class="sr-only">Search or jump to…</span>
+  </button>
+  <div class="scope" id="scope">
+    <label class="scope-label" for="project-filter"><span data-ico="folder"></span><span class="sr-only">Project</span></label>
+    <select id="project-filter" class="sel-sm" title="Show one project’s Inbox, conversations and missions"><option value="">All projects</option></select>
+  </div>
+  <span class="conn" id="conn" role="status" aria-live="polite"></span>
+  <a class="icon-btn" id="top-inbox" href="#/inbox" aria-label="Inbox" title="Inbox"><span data-ico="inbox"></span><span id="top-inbox-count" hidden></span></a>
+  <button type="button" class="icon-btn" id="btn-settings" aria-label="Settings" title="Settings"><span data-ico="gear"></span></button>
+</header>
+
+<main id="main" tabindex="-1">
+  <div id="setup-banner" class="setup-banner" hidden></div>
+  <div id="view-auth" class="auth" hidden></div>
+  <div id="view-onboarding" class="page onboarding-page" hidden>
+    <div id="onboarding"></div>
+  </div>
+
+  <div id="view-inbox" class="page" hidden>
+    <div class="page-head">
+      <div class="grow"><h1>Inbox</h1><p class="page-sub">Questions, permission requests and results that need your decision.</p></div>
+    </div>
+    <section class="section needs" id="sec-needs" aria-labelledby="h-needs">
+      <div class="section-head">
+        <h2 id="h-needs"><span class="section-ico ico-needs" aria-hidden="true"></span>Needs you</h2>
+        <span class="count-pill" id="needs-count"></span>
+      </div>
+      <div class="chips filter-chips" id="needs-filters" role="group" aria-label="Show"></div>
+      <div class="stack" id="needs-list"></div>
+      <div id="needs-more"></div>
+    </section>
+    <details class="section need-limits" id="sec-limits" hidden>
+      <summary id="limits-title">Limits</summary>
+      <p class="hint">Paused automatic wakes and check-ins. Allowing more never changes anyone’s permissions.</p>
+      <div class="stack" id="limits-list"></div>
+    </details>
+  </div>
+
+  <div id="view-missions" class="page missions-page" hidden>
+    <div class="page-head">
+      <div class="grow"><h1>Missions</h1><p class="page-sub">Track ownership and results across your projects.</p></div>
+    </div>
+    <div class="tabs tabs-line" role="tablist" aria-label="Missions" id="missions-tabs">
+      <button type="button" role="tab" id="tab-board" aria-controls="mpanel-board"       data-tab="board">Board</button>
+            <button type="button" role="tab" id="tab-conversations" aria-controls="mpanel-conversations" data-tab="conversations">Conversations</button>
+    </div>
+
+    <div class="tab-body" role="tabpanel" id="mpanel-board" aria-labelledby="tab-board">
+      <section class="section" id="sec-work" aria-labelledby="h-work">
+        <div class="section-head">
+          <h2 id="h-work"><span class="section-ico ico-work" aria-hidden="true"></span>Board</h2>
+          <span class="count-pill" id="work-count"></span>
+        </div>
+        <div class="work-board" id="work-board"></div>
+      </section>
+
+      <details id="claude-task" hidden>
+        <summary>One-time Claude text task</summary>
+        <p class="hint" id="claude-disclosure"></p>
+        <label class="field"><span>Text to send</span><textarea id="claude-prompt" rows="3" maxlength="16384"></textarea></label>
+        <button type="button" class="btn" id="generic-text">Send only this text to Claude</button>
+        <pre id="generic-result" aria-live="polite"></pre>
+      </details>
+
+      <details class="section card panel" id="legacy-posts">
+        <summary>Posts without a project <span class="count-pill" id="posts-count"></span></summary>
+        <p class="hint">Posts that belong to no project, shared with everyone. To post to one project only, use that project’s Channel.</p>
+        <details class="add-form" id="unscoped-post-add">
+          <summary><span class="sum-ico" aria-hidden="true"></span>Post without a project</summary>
+          <form id="unscoped-post-form" class="form-grid">
+            <label class="field"><span>Subject</span><input name="subject" required maxlength="200" autocomplete="off"></label>
+            <label class="field"><span>Message</span><textarea name="body" rows="3" required placeholder="Everyone in the team sees this."></textarea></label>
+            <div class="form-actions"><button type="submit" class="btn btn-primary btn-sm">Post</button></div>
+          </form>
+        </details>
+        <div class="feed" id="board-list"></div>
+      </details>
+    </div>
+
+    <div class="tab-body" role="tabpanel" id="mpanel-conversations" aria-labelledby="tab-conversations" hidden>
+      <section class="section" id="sec-agents" aria-labelledby="h-agents">
+        <div class="section-head">
+          <h2 id="h-agents"><span class="section-ico ico-agents" aria-hidden="true"></span>Conversations</h2>
+          <span class="count-pill" id="agents-count"></span>
+          <span class="section-note" id="agents-note"></span>
+        </div>
+        <div class="agent-list" id="agents-list"></div>
+        <div id="agents-more"></div>
+        <div id="conversation-directory" class="stack" aria-label="Conversation history"></div>
+      </section>
+
+      <section class="section" id="earlier-conversations" aria-labelledby="h-earlier" hidden>
+        <div class="section-head"><h2 id="h-earlier"></h2></div>
+        <div class="stack" id="earlier-list"></div>
+      </section>
+    </div>
+  </div>
+
+  <div id="view-settings" class="page" hidden>
+    <div class="page-head">
+      <div class="grow"><h1>Settings</h1><p class="page-sub">Make the app yours, choose the models and CLIs agents use, and set defaults for new missions.</p></div>
+    </div>
+    <div class="tabs tabs-line" role="tablist" aria-label="Settings sections" id="settings-tabs">
+      <button type="button" role="tab" id="st-personalization" aria-controls="sp-personalization" data-tab="personalization">Personalization</button>
+      <button type="button" role="tab" id="st-models" aria-controls="sp-models" data-tab="models">Models</button>
+      <button type="button" role="tab" id="st-clis" aria-controls="sp-clis" data-tab="clis">CLIs</button>
+      <button type="button" role="tab" id="st-defaults" aria-controls="sp-defaults" data-tab="defaults">Defaults</button>
+      <button type="button" role="tab" id="st-advanced" aria-controls="sp-advanced" data-tab="advanced">Advanced</button>
+      <a class="tab-link" href="#/connections">Connections</a>
+    </div>
+
+    <div class="tab-body settings-panel" role="tabpanel" id="sp-personalization" aria-labelledby="st-personalization">
+      <form class="card panel form-grid" id="form-personalization" data-settings-form novalidate>
+        <h2>Personalization</h2>
+        <p class="hint">Names and color change what you and your agents see. Commands, files and web addresses keep their Krino names.</p>
+        <div class="field-row">
+          <label class="field"><span>Product name</span><input name="product_name" autocomplete="off" spellcheck="false"></label>
+          <label class="field"><span>Home name</span><input name="home_name" autocomplete="off" spellcheck="false"></label>
+        </div>
+        <div class="field-row">
+          <label class="field"><span>Assistant name</span><input name="assistant_name" autocomplete="off" spellcheck="false"></label>
+          <label class="field"><span>Your name</span><input name="operator" autocomplete="off" spellcheck="false" aria-describedby="operator-hint"></label>
+        </div>
+        <p class="hint" id="operator-hint">Agents address you by your name. Leave it blank and they say “the operator”.</p>
+        <fieldset class="field accent-field"><legend>Accent color</legend>
+          <div class="swatches" id="accent-swatches"></div>
+        </fieldset>
+        <p class="hint hint-warn" role="alert" id="personalization-error"></p>
+        <div class="form-actions"><button type="submit" class="btn btn-primary">Save</button></div>
+      </form>
+      <section class="card panel" aria-labelledby="h-told">
+        <h2 id="h-told">What agents are told</h2>
+        <p class="hint">This is how your names appear in the instructions every agent receives.</p>
+        <blockquote class="told" data-agents-told></blockquote>
+      </section>
+      <section class="card panel" aria-labelledby="h-stays">
+        <h2 id="h-stays">What stays Krino</h2>
+        <ul class="plain" data-stays-krino>
+          <li>The <code>krino</code> command and the <code>krino-state</code>, <code>krino-update</code> and other tools agents call.</li>
+          <li>Settings you can set from outside: <code>KRINO_*</code> environment variables.</li>
+          <li>Your data folder, web address and file names.</li>
+        </ul>
+        <p class="hint" data-powered-by></p>
+      </section>
+    </div>
+
+    <div class="tab-body settings-panel" role="tabpanel" id="sp-models" aria-labelledby="st-models" hidden>
+      <section class="card panel" aria-labelledby="h-tier-catalog">
+        <h2 id="h-tier-catalog">Model tiers</h2>
+        <p class="hint">Define the tier names your agents and missions can ask for (like <code>fast</code>, <code>workhorse</code>, <code>frontier</code>, or your own such as <code>reasoning</code> or <code>cheap</code>).</p>
+        <div id="tier-catalog-list" style="display:flex;gap:8px;flex-wrap:wrap;margin:8px 0"></div>
+        <form id="tier-add-form" class="field-row" style="align-items:end;margin-top:8px" novalidate>
+          <label class="field"><span>New tier slug</span><input name="tier_slug" autocomplete="off" spellcheck="false" placeholder="For example: reasoning or cheap"></label>
+          <div><button type="submit" class="btn btn-sm">Add tier</button></div>
+        </form>
+      </section>
+      <form class="card panel form-grid" id="form-models" data-settings-form novalidate>
+        <div class="page-head" style="margin-bottom:4px;align-items:center;gap:10px">
+          <h2 style="margin:0">Tier mappings</h2>
+          <span class="topbar-spacer"></span>
+          <label class="field" style="flex-direction:row;align-items:center;gap:8px;margin:0">
+            <span>For</span>
+            <select id="model-tier-scope" name="tier_scope"></select>
+          </label>
+          <button type="button" class="btn btn-sm btn-ghost" id="btn-refresh-scope-models" hidden>Refresh models</button>
+        </div>
+        <p class="hint" id="model-tier-scope-hint"></p>
+        <div id="model-tier-fields" class="form-grid"></div>
+        <div class="form-actions"><button type="submit" class="btn btn-primary">Save mappings</button></div>
+      </form>
+    </div>
+
+    <div class="tab-body settings-panel" role="tabpanel" id="sp-clis" aria-labelledby="st-clis" hidden>
+      <section class="card panel" aria-labelledby="h-runtimes">
+        <div class="panel-head">
+          <h2 id="h-runtimes">CLIs &amp; Servers</h2>
+          <span class="topbar-spacer"></span>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-add-runtime"><span class="ico-slot" data-ico="plus" aria-hidden="true"></span>Add CLI or Server</button>
+        </div>
+        <p class="hint">Register local CLIs (Copilot, Agency, OpenCode ACP, or custom ACP tools) and as many remote OpenCode servers as you like. Each entry has its own credentials, models, and tier mappings.</p>
+        <details class="technical" data-technical id="clis-technical">
+          <summary>Technical details</summary>
+          <p class="hint">Local OpenCode ACP keeps its generated config in Krino’s runtimes folder. OpenCode servers connect outbound over loopback HTTP or remote HTTPS and expose their live model catalog on test.</p>
+        </details>
+        <div id="relay-pairing-hint" class="relay-pairing-hint" hidden>
+          <p><strong>Pair a remote machine</strong> — optional. On a Linux x86_64 worker, install krino-relay, copy its TLS certificate through a trusted channel, and keep the pairing key in an environment variable on the desk. Register it with:</p>
+          <div class="relay-command">
+            <code id="relay-pairing-command">krino machine --name worker-a --url https://127.0.0.1:17879 --tls-cert /trusted/worker-a.pem --secret-env KRINO_WORKER_A_KEY</code>
+            <button type="button" class="btn btn-sm" id="btn-copy-relay-pairing">Copy command</button>
+          </div>
+          <p class="hint" id="relay-pairing-status" role="status"></p>
+        </div>
+        <div id="runtimes-list" class="stack"></div>
+        <p role="status" id="harness-status" class="hint"></p>
+      </section>
+
+      <details class="card panel" id="claude-print-box">
+        <summary><strong>Claude Code print (one-shot text only)</strong></summary>
+        <form class="form-grid" id="form-clis" data-settings-form novalidate style="margin-top:12px">
+          <p class="hint">Optional trusted local Claude executable and literal model for one-time text tasks in Missions. No tools, MCP, project context or continuations. Clear the path to disable.</p>
+          <label class="field"><span>Claude executable</span><input name="generic_executable" autocomplete="off" spellcheck="false"></label>
+          <label class="field"><span>Claude model ID</span><input name="generic_model" autocomplete="off" spellcheck="false"></label>
+          <label class="check"><input type="checkbox" name="generic_auth"> <span>Supply KRINO_CLAUDE_API_KEY to Claude</span></label>
+          <div class="form-actions"><button type="submit" class="btn btn-primary">Save</button></div>
+        </form>
+      </details>
+    </div>
+
+    <div class="tab-body settings-panel" role="tabpanel" id="sp-defaults" aria-labelledby="st-defaults" hidden>
+      <form class="card panel form-grid" id="form-defaults" data-settings-form novalidate>
+        <h2>Defaults for new missions</h2>
+        <div class="field-row">
+          <label class="field"><span>Default agent <small>for missions</small></span><select name="default_agent"></select></label>
+          <label class="field"><span>Max agents at once</span><input name="max_agents" type="number" min="1" max="16" step="1"></label>
+        </div>
+        <div class="field-row">
+          <label class="field"><span>Default CLI</span>
+            <select name="default_tool"></select>
+          </label>
+          <label class="field"><span>Default model <small>a model ID, or tier:fast, tier:workhorse, tier:frontier</small></span><input name="default_model" autocomplete="off" spellcheck="false" placeholder="CLI default"></label>
+        </div>
+        <label class="field"><span>Default permissions</span>
+          <select name="default_permissions">
+            <option value="guarded">Guarded – no publishing</option>
+            <option value="autopilot">Autopilot</option>
+            <option value="read-only">Read-only</option>
+          </select>
+        </label>
+        <div class="form-actions"><button type="submit" class="btn btn-primary">Save</button></div>
+      </form>
+    </div>
+
+    <div class="tab-body settings-panel" role="tabpanel" id="sp-advanced" aria-labelledby="st-advanced" hidden>
+      <section class="card panel" aria-labelledby="h-access">
+        <div class="page-head" style="margin-bottom:6px;align-items:center">
+          <h2 id="h-access" style="margin:0">Access code &amp; sign-in</h2>
+          <span class="topbar-spacer"></span>
+          <button type="button" class="btn btn-sm" id="btn-sign-out">Sign out</button>
+        </div>
+        <p class="hint">Set or rotate your operator access code. Rotating signs out other browsers.</p>
+        <form id="form-access-code" class="form-grid" novalidate style="margin-top:8px">
+          <div class="field-row">
+            <label class="field"><span>Current access code <small>if already set</small></span><input name="current_code" type="password" autocomplete="current-password"></label>
+            <label class="field"><span>New access code <small>min 6 characters</small></span><input name="new_code" type="password" required autocomplete="new-password"></label>
+          </div>
+          <div class="form-actions"><button type="submit" class="btn btn-primary btn-sm">Update access code</button></div>
+        </form>
+      </section>
+      <section class="card panel" aria-labelledby="h-mcp-steer">
+        <div class="page-head" style="margin-bottom:6px;align-items:center;gap:8px">
+          <h2 id="h-mcp-steer" style="margin:0">Steer Krino via MCP</h2>
+          <span class="topbar-spacer"></span>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-mcp-key-gen">Generate MCP key</button>
+          <button type="button" class="btn btn-sm btn-ghost" id="btn-mcp-key-revoke" hidden>Revoke</button>
+        </div>
+        <p class="hint">Expose Krino’s Streamable HTTP MCP endpoint so external agents (Copilot CLI, Claude Code, OpenCode, Cursor) can inspect the desk, create/manage missions, and steer live conversations.</p>
+        <label class="field" style="max-width:300px"><span>Key label <small>which client is this for?</small></span><input id="mcp-key-label" maxlength="32" placeholder="default" autocomplete="off"></label>
+        <p class="hint mono" id="mcp-key-status"></p>
+        <div id="mcp-key-list"></div>
+        <pre id="mcp-key-snippet" class="mono" style="margin-top:8px;padding:10px;overflow:auto" hidden></pre>
+      </section>
+      <section class="card panel" aria-labelledby="h-technical">
+        <h2 id="h-technical">Technical details</h2>
+        <label class="check"><input type="checkbox" id="technical-default"> <span>Show technical details by default</span></label>
+        <p class="hint">Unfolds the technical details on missions, conversations and progress.</p>
+      </section>
+      <section class="card panel" aria-labelledby="h-watches">
+        <h2 id="h-watches">Assistant watches</h2>
+        <p class="hint">Updates the assistant asked to hear about when a mission changes. Each one is used once. Delete one to stop it.</p>
+        <details class="technical" data-technical id="watches-technical">
+          <summary>Technical details</summary>
+          <p class="hint">At most 20 active watches. Each matching mission change uses its watch, even when automatic check-ins are paused.</p>
+        </details>
+        <div id="watches-list" class="feed"></div>
+      </section>
+      <form class="card panel form-grid" id="form-advanced" data-settings-form novalidate>
+        <h2>Assistant check-ins</h2>
+        <label class="check"><input type="checkbox" name="automatic_check_ins" aria-describedby="check-ins-hint"> <span>Allow automatic check-ins</span></label>
+        <p class="hint" id="check-ins-hint">Lets watched mission changes wake your assistant, up to 10 automatic check-ins per rolling hour. A further matching change pauses the assistant; skipped changes are not replayed. Allow 10 more starts another fixed batch.</p>
+        <h2>Extra deny rules</h2>
+        <label class="field"><span>Extra deny rules</span>
+          <textarea name="extra_deny" rows="3" spellcheck="false" class="mono" aria-describedby="deny-hint"></textarea>
+        </label>
+        <p class="hint" id="deny-hint">One rule per line, for example shell(rm -rf).</p>
+        <div class="form-actions"><button type="submit" class="btn btn-primary">Save advanced settings</button></div>
+      </form>
+      <section class="card panel" aria-labelledby="h-legacy">
+        <h2 id="h-legacy">Legacy schedules</h2>
+        <label class="check"><input type="checkbox" id="legacy-toggle"> <span>Show legacy schedules</span> <span class="count-pill" id="schedules-count"></span></label>
+        <div id="legacy-schedules" hidden>
+          <p class="hint">Older timers that are not routines. Routines live in each project.</p>
+          <details class="add-form" id="schedule-add">
+            <summary><span class="sum-ico" aria-hidden="true"></span>Add schedule</summary>
+            <form id="schedule-form" class="form-grid">
+              <label class="field"><span>Name</span><input name="name" required maxlength="120" autocomplete="off" placeholder="Nightly dependency audit"></label>
+              <div class="field-row">
+                <label class="field"><span>Every (minutes)</span><input name="every_minutes" type="number" min="5" step="1" value="60" required></label>
+                <label class="field"><span>Project folder</span><input name="workspace" list="ws-options" required autocomplete="off" placeholder="C:\src\project"></label>
+              </div>
+              <label class="field"><span>Prompt</span><textarea name="prompt" rows="3" required placeholder="What should the agent do each run?"></textarea></label>
+              <label class="check"><input type="checkbox" name="fresh_conversation" checked> <span>Fresh conversation each run</span></label>
+              <div class="form-actions"><button type="submit" class="btn btn-primary btn-sm">Add schedule</button></div>
+            </form>
+          </details>
+          <div class="feed" id="schedule-list"></div>
+        </div>
+      </section>
+      <p class="hint" id="settings-port"></p>
+    </div>
+  </div>
+
+  <div id="view-glossary" class="page" hidden>
+    <div class="page-head">
+      <div class="grow"><h1>Glossary</h1><p class="page-sub">The words this app uses, and what each one means.</p></div>
+    </div>
+    <div class="stack" id="glossary-list"></div>
+  </div>
+
+  <div id="view-workflows" class="page" hidden>
+    <div class="page-head">
+      <div class="grow"><h1>Workflows</h1><p class="page-sub">Versioned mission graphs with parallel branches and operator gates.</p></div>
+      <button type="button" class="btn btn-primary" id="workflow-add">New workflow</button>
+    </div>
+    <div id="workflow-blueprints" class="need-actions"></div>
+    <div id="workflows-list" class="stack"></div>
+  </div>
+
+  <div id="view-connections" class="page" hidden>
+    <div id="connections-list" class="stack" aria-live="polite"></div>
+  </div>
+
+  <div id="view-workflow-run" class="page" hidden>
+    <a class="back" id="run-back" href="#/workflows"><span data-ico="arrowL"></span><span>Workflows</span></a>
+    <div id="workflow-run-detail" class="stack" aria-live="polite"></div>
+  </div>
+
+  <div id="view-item" class="page" hidden>
+    <a class="back" id="item-back" href="#/missions"><span class="back-ico" aria-hidden="true"></span><span id="item-back-label">Missions</span></a>
+    <div id="item-detail" class="stack" aria-live="polite"></div>
+  </div>
+
+  <div id="view-projects" class="page" hidden>
+    <div class="page-head">
+      <div class="grow">
+        <h1>Projects</h1>
+        <p class="page-sub">Shared work, conversations and memory, organized by project.</p>
+      </div>
+    </div>
+    <form id="project-new" class="project-new" autocomplete="off">
+      <label class="field"><span>New project</span><input name="name" required maxlength="120" placeholder="For example: Launch plan" autocomplete="off"></label>
+      <label class="field"><span>Objective <small>optional</small></span><input name="objective" maxlength="2000" placeholder="What is this project for?" autocomplete="off"></label>
+      <button type="submit" class="btn btn-primary">Create project</button>
+    </form>
+    <div class="project-list" id="projects-list"></div>
+  </div>
+
+  <div id="view-project" class="page" hidden>
+    <div class="sv-top">
+      <a class="back" href="#/projects"><span class="back-ico" aria-hidden="true"></span>Projects</a>
+    </div>
+    <div id="project-head"></div>
+    <p class="hint hint-warn" id="project-error" role="status" hidden></p>
+    <div id="project-spaces" hidden>
+      <div class="tabs tabs-line" role="tablist" aria-label="Project" id="project-tabs">
+        <button type="button" role="tab" id="ptab-missions" aria-controls="ppanel-missions" data-tab="missions">Missions</button>
+        <button type="button" role="tab" id="ptab-channel" aria-controls="ppanel-channel" data-tab="channel">Channel</button>
+        <button type="button" role="tab" id="ptab-routines" aria-controls="ppanel-routines" data-tab="routines">Routines</button>
+        <button type="button" role="tab" id="ptab-memory" aria-controls="ppanel-memory" data-tab="memory">Memory</button>
+        <button type="button" role="tab" id="ptab-conversations" aria-controls="ppanel-conversations" data-tab="conversations">Conversations</button>
+        <button type="button" role="tab" id="ptab-workflows" aria-controls="ppanel-workflows" data-tab="workflows">Workflows</button>
+      </div>
+      <div id="project-overview" class="ov" aria-label="Project overview"></div>
+      <div class="tab-body project-main" role="tabpanel" id="ppanel-missions" aria-labelledby="ptab-missions">
+        <section class="card panel" aria-labelledby="project-missions-title">
+          <div class="panel-head">
+            <span class="ico-slot" data-ico="task" aria-hidden="true"></span>
+            <h2 id="project-missions-title">Missions</h2>
+            <span class="count-pill" id="project-missions-count"></span>
+          </div>
+          <div id="project-missions"></div>
+        </section>
+      </div>
+
+      <div class="tab-body project-main" role="tabpanel" id="ppanel-conversations" aria-labelledby="ptab-conversations" hidden>
+        <section class="card panel" aria-labelledby="project-conversations-title">
+          <div class="panel-head">
+            <span class="ico-slot" data-ico="message" aria-hidden="true"></span>
+            <h2 id="project-conversations-title">Conversations</h2>
+            <button type="button" class="btn btn-sm" id="project-conversation-add">New conversation</button>
+          </div>
+          <div id="project-conversation-directory" class="stack" aria-label="Project conversation history"></div>
+        </section>
+      </div>
+
+      <div class="tab-body project-main" role="tabpanel" id="ppanel-workflows" aria-labelledby="ptab-workflows" hidden>
+        <section class="card panel" aria-label="Saved workflows">
+          <h2>Saved workflows</h2>
+          <div id="project-workflows" class="stack"></div>
+        </section>
+        <section class="card panel" aria-label="Recent project runs">
+          <h2>Recent runs</h2>
+          <div id="project-workflow-runs" class="stack"></div>
+        </section>
+      </div>
+
+      <div class="tab-body project-main" role="tabpanel" id="ppanel-channel" aria-labelledby="ptab-channel" hidden>
+        <section class="card panel" aria-labelledby="project-channel-title">
+          <div class="panel-head">
+            <span class="ico-slot" data-ico="message" aria-hidden="true"></span>
+            <h2 id="project-channel-title">Channel</h2>
+          </div>
+          <p class="hint project-hint">Durable posts for this project. A channel post never wakes an agent on its own.</p>
+          <details class="add-form" id="project-channel-add">
+            <summary><span class="sum-ico" aria-hidden="true"></span>Post to channel</summary>
+            <form id="project-channel-form" class="form-grid" data-project-form="channel">
+              <label class="field"><span>Subject</span><input name="subject" required maxlength="200" autocomplete="off"></label>
+              <label class="field"><span>Message</span><textarea name="body" rows="3" required placeholder="What should everyone in this project know?"></textarea></label>
+              <div class="form-actions"><button type="submit" class="btn btn-primary btn-sm">Post to channel</button></div>
+            </form>
+          </details>
+          <div class="feed" id="project-channel"></div>
+        </section>
+
+        <section class="card panel" aria-labelledby="project-messages-title">
+          <div class="panel-head">
+            <span class="ico-slot" data-ico="mail" aria-hidden="true"></span>
+            <h2 id="project-messages-title">Direct messages</h2>
+          </div>
+          <p class="hint project-hint">Recent team messages, oldest first. Reading here does not mark them read for agents.</p>
+          <details class="add-form" id="project-direct-add">
+            <summary><span class="sum-ico" aria-hidden="true"></span>Send a direct message</summary>
+            <form id="project-direct-form" class="form-grid" data-project-form="direct">
+              <label class="field"><span>To</span><input name="to" required autocomplete="off" placeholder="Agent name, conversation ID or T-12"></label>
+              <label class="field"><span>Subject</span><input name="subject" required maxlength="200" autocomplete="off"></label>
+              <label class="field"><span>Message</span><textarea name="body" rows="3" required placeholder="Send to one teammate or mission."></textarea></label>
+              <div class="form-actions"><button type="submit" class="btn btn-primary btn-sm">Send message</button></div>
+            </form>
+          </details>
+          <div class="feed message-thread" id="project-messages"></div>
+        </section>
+      </div>
+
+      <div class="tab-body project-main" role="tabpanel" id="ppanel-routines" aria-labelledby="ptab-routines" hidden>
+        <section class="card panel" aria-label="Project routines">
+          <div class="panel-head"><h2>Routines</h2><button type="button" class="btn btn-sm" id="project-routine-add">Add routine</button></div>
+          <div id="project-routines"></div>
+          <div id="project-queues"></div>
+        </section>
+      </div>
+
+      <div class="tab-body project-main" role="tabpanel" id="ppanel-memory" aria-labelledby="ptab-memory" hidden>
+      <section class="card panel project-memory" aria-labelledby="project-memory-title">
+        <div class="panel-head">
+          <span class="ico-slot" data-ico="book" aria-hidden="true"></span>
+          <h2 id="project-memory-title">Memory</h2>
+        </div>
+        <form class="search" id="project-search" role="search">
+          <span class="search-ico" aria-hidden="true"></span>
+          <input type="search" id="project-q" placeholder="Search this project’s memory" aria-label="Search this project’s memory" autocomplete="off">
+        </form>
+        <details class="add-form" id="project-memory-add">
+          <summary><span class="sum-ico" aria-hidden="true"></span>Add to memory</summary>
+          <form id="project-memory-form" class="form-grid" data-project-form="memory">
+            <label class="field"><span>Title</span><input name="title" required maxlength="200" autocomplete="off"></label>
+            <label class="field"><span>Body</span><textarea name="body" rows="4" required placeholder="What did we learn? Keep it reusable."></textarea></label>
+            <div class="field-row">
+              <label class="field"><span>Kind <small>optional</small></span><input name="kind" list="kind-options" autocomplete="off" placeholder="finding"></label>
+              <label class="field"><span>Tags <small>comma-separated</small></span><input name="tags" autocomplete="off"></label>
+            </div>
+            <p class="hint">Saved only to this project.</p>
+            <div class="form-actions"><button type="submit" class="btn btn-primary btn-sm">Add to memory</button></div>
+          </form>
+        </details>
+        <p class="hint hint-warn" id="project-memory-error" role="status" hidden></p>
+        <div class="feed" id="project-memory"></div>
+      </section>
+      </div>
+    </div>
+  </div>
+
+  <div id="view-agents" class="page" hidden>
+    <div class="page-head">
+      <div class="grow">
+        <h1>Agents</h1>
+        <p class="page-sub">Your team. Each agent has a role, a CLI and model, add-ons and permissions.</p>
+      </div>
+      <div class="page-actions">
+        <label class="check" id="ag-archived-row" hidden><input type="checkbox" id="ag-archived"> <span id="ag-archived-label">Show archived</span></label>
+        <a class="btn btn-primary" href="#/agents/new"><span class="ico-slot" data-ico="plus" aria-hidden="true"></span>New agent</a>
+      </div>
+    </div>
+    <div class="roster" id="agents-roster"></div>
+  </div>
+
+  <div id="view-agent" class="page" hidden>
+    <div class="sv-top">
+      <a class="back" href="#/agents"><span class="back-ico" aria-hidden="true"></span>Agents</a>
+    </div>
+    <div id="agent-page"></div>
+  </div>
+
+  <div id="view-addons" class="page" hidden>
+    <div class="page-head">
+      <div class="grow">
+        <h1>Add-ons</h1>
+        <p class="page-sub">Capabilities you give agents: plugins, skills, MCP servers and packs. <span data-product>Krino</span> loads them into each run of the agents they’re attached to. MCP authentication uses static headers or environment variables; interactive OAuth is not supported yet.</p>
+      </div>
+      <div class="page-actions">
+        <button type="button" class="btn btn-primary" id="btn-add-addon"><span class="ico-slot" data-ico="plus" aria-hidden="true"></span>Add an add-on</button>
+      </div>
+    </div>
+    <div class="addon-list" id="addons-list"></div>
+  </div>
+
+  <div id="view-home" class="page" hidden>
+    <section class="home-mission" id="home-mission" aria-labelledby="home-title">
+      <header class="home-mission-head">
+        <div class="home-eyebrow"><span class="handoff-icon handoff-assistant-icon" data-ico="sparkle"></span><span id="home-byline">Krino assistant</span></div>
+        <h1 id="home-title">What should the team handle?</h1>
+        <p class="page-sub">Give the team an outcome. Follow the work and review the result when it’s ready.</p>
+      </header>
+      <div id="home-brief"></div>
+      <details class="inspector" id="inspector">
+        <summary id="inspector-toggle">Workspace activity</summary>
+        <div id="inspector-body">
+          <nav class="counts" id="counts" aria-label="Summary"></nav>
+          <section class="insp-card card" id="insp-needs" aria-label="Needs you"></section>
+          <section class="insp-card card" id="insp-working" aria-label="Working now"></section>
+        </div>
+      </details>
+    </section>
+    <div id="home-error"></div>
+  </div>
+
+  <div id="view-session" class="session-view" hidden>
+    <div class="sv-top">
+      <a class="back" href="#/"><span class="back-ico" aria-hidden="true"></span><span class="back-home">Home</span></a>
+    </div>
+    <section class="ask" id="sec-ask" aria-label="Ask the assistant" hidden>
+      <h1 class="ask-title">Assistant</h1>
+      <p class="page-sub">Send a message to start your assistant’s conversation.</p>
+      <form class="ask-box" id="ask-form" novalidate>
+        <span class="ask-ico" aria-hidden="true"></span>
+        <label class="sr-only" for="ask-input">Ask the assistant</label>
+        <textarea id="ask-input" rows="1" maxlength="8000" placeholder="Ask the assistant: set up an agent, give a mission, check on things…"></textarea>
+        <button type="submit" class="btn btn-primary" id="ask-send"><span class="ask-send-ico" aria-hidden="true"></span><span>Ask</span></button>
+      </form>
+      <div class="ask-foot" id="ask-foot"></div>
+      <div id="assistant-error"></div>
+    </section>
+    <div id="sv-head"></div>
+    <div class="sv-grid">
+      <section class="sv-timeline" aria-label="Timeline">
+        <div class="tl-head">
+          <h2>Timeline</h2>
+          <span class="tl-live" id="tl-live"></span>
+          <span class="topbar-spacer"></span>
+          <label class="check check-sm"><input type="checkbox" id="tl-hide-tools"> <span>Hide tools</span></label>
+        </div>
+        <div class="tl-scroll" id="tl-scroll" tabindex="0" aria-label="Session events">
+          <div class="tl-list" id="tl-list" role="log" aria-live="off"></div>
+        </div>
+        <button type="button" class="tl-jump" id="tl-jump" hidden>New activity <span class="jump-ico" aria-hidden="true"></span></button>
+        <form class="composer" id="sv-composer">
+          <label class="sr-only" for="sv-msg">Message the agent</label>
+          <textarea id="sv-msg" rows="2" placeholder="Message the agent"></textarea>
+          <div class="composer-row">
+            <span class="composer-hint" id="sv-msg-hint"></span>
+            <button type="submit" class="btn btn-primary btn-sm" id="sv-send">Send</button>
+          </div>
+        </form>
+      </section>
+      <div class="sv-side">
+        <div class="stack" id="sv-needs"></div>
+        <div id="sv-workflow"></div>
+        <div id="sv-children"></div>
+        <div id="sv-history"></div>
+        <details class="card panel technical" data-technical id="sv-technical">
+          <summary>Technical details</summary>
+          <div id="sv-messages"></div>
+          <div id="sv-runs"></div>
+        </details>
+      </div>
+    </div>
+  </div>
+</main>
+
+<dialog id="palette" class="dialog dialog-palette" aria-label="Quick jump">
+  <div class="palette">
+    <input id="palette-input" type="text" role="combobox" aria-expanded="true" aria-controls="palette-list" aria-autocomplete="list" aria-label="Search destinations, missions, agents, workflows, projects and memory" placeholder="Search or jump to…" autocomplete="off" spellcheck="false">
+    <ul id="palette-list" class="palette-list" role="listbox" aria-label="Results"></ul>
+    <p class="sr-only" id="palette-status" role="status" aria-live="polite"></p>
+  </div>
+</dialog>
+
+<dialog id="dlg-memory" class="dialog dialog-addon" aria-labelledby="memory-title">
+  <div class="dialog-body">
+    <div class="dialog-head">
+      <h2 id="memory-title">Memory</h2>
+      <button type="button" class="icon-btn" data-close aria-label="Close"></button>
+    </div>
+    <div id="memory-read" hidden></div>
+    <form id="memory-form" class="form-grid" hidden>
+      <label class="field"><span>Title</span><input name="title" required maxlength="200" autocomplete="off"></label>
+      <label class="field"><span>Body</span><textarea name="body" rows="4" required placeholder="What did we learn? Keep it reusable."></textarea></label>
+      <div class="field-row">
+        <label class="field"><span>Kind <small>optional</small></span><input name="kind" list="kind-options" autocomplete="off" placeholder="finding"></label>
+        <label class="field"><span>Project <small>optional</small></span><input name="workspace" list="ws-options" autocomplete="off" placeholder="All projects"></label>
+      </div>
+      <label class="field"><span>Tags <small>comma-separated</small></span><input name="tags" autocomplete="off"></label>
+      <div class="form-actions"><button type="submit" class="btn btn-primary btn-sm">Add to memory</button></div>
+    </form>
+  </div>
+</dialog>
+
+<datalist id="ws-options"></datalist>
+<datalist id="kind-options">
+  <option value="finding"></option>
+  <option value="decision"></option>
+  <option value="gotcha"></option>
+  <option value="howto"></option>
+</datalist>
+
+<dialog id="dlg-new" class="dialog dialog-new" aria-labelledby="new-title">
+  <form id="new-form" class="dialog-body" aria-labelledby="new-title" novalidate>
+    <div class="dialog-head">
+      <h2 id="new-title">What should the team handle?</h2>
+      <button type="button" class="icon-btn" data-close aria-label="Close"></button>
+    </div>
+    <label class="field" id="nw-title-row" hidden>
+      <span>Title</span>
+      <input id="nw-title" name="title" maxlength="200" autocomplete="off">
+    </label>
+    <div class="mission-brief">
+      <div class="mission-inputs">
+        <div class="home-prompt-tools">
+          <div class="eyebrow">Mission setup</div>
+          <div class="brief-shortcuts">
+            <button type="button" class="btn" id="home-write"><span data-ico="edit"></span>Your own brief</button>
+            <a class="btn" id="home-talk" href="#/assistant"><span data-ico="message"></span><span>Talk to Assistant</span></a>
+          </div>
+        </div>
+        <div class="brief-card">
+          <label class="field">
+            <span id="nw-brief-label">Your brief</span>
+            <textarea id="nw-brief" name="brief" rows="4" required placeholder="Describe the outcome you want and any constraints."></textarea>
+          </label>
+          <div class="brief-foot">
+            <details id="nw-project">
+              <summary><span data-ico="folder"></span><span id="nw-project-label">Choose project folder</span><span data-ico="chevR"></span></summary>
+              <div class="brief-folder">
+                <label class="field">
+                  <span>Project folder</span>
+                  <input id="nw-ws" name="workspace" list="ws-options" autocomplete="off" spellcheck="false" placeholder="C:\src\project" aria-describedby="nw-project-name">
+                </label>
+                <p class="hint" id="nw-project-name" hidden></p>
+              </div>
+            </details>
+            <button type="submit" class="btn btn-primary" id="nw-start">Start mission<span data-ico="arrowR"></span></button>
+          </div>
+        </div>
+        <p class="home-brief-hint">Include what done looks like and where the team should stop.</p>
+        <p class="composer-error" id="nw-review-error" role="status" hidden></p>
+        <div id="nw-review-row">
+          <div>
+            <label for="nw-review">Independent review</label>
+            <p class="hint" id="nw-review-hint">Ask a second agent to check the result before you decide.</p>
+          </div>
+          <label class="switch"><input type="checkbox" id="nw-review" role="switch" aria-controls="nw-review-options" aria-describedby="nw-review-hint"><span aria-hidden="true"></span></label>
+        </div>
+      </div>
+      <section class="mission-lead" id="nw-lead" aria-label="Mission lead">
+        <h2 class="eyebrow home-team-title">Your team for this mission</h2>
+        <div class="handoff-who home-assistant-step">
+          <span class="handoff-icon handoff-assistant-icon" data-ico="sparkle"></span>
+          <div><a id="handoff-assistant" href="#/assistant">Assistant</a><p id="handoff-assistant-runtime"></p></div>
+        </div>
+        <p class="handoff-edge home-assistant-step">Your brief goes to</p>
+        <div class="handoff-who">
+          <span class="handoff-icon handoff-lead-icon" data-ico="code"></span>
+          <div class="handoff-person">
+            <label class="field"><span id="nw-agent-label">Lead agent</span><select id="nw-agent" name="agent"></select></label>
+            <div data-runtime-pills="new-work" aria-live="polite"></div>
+          </div>
+        </div>
+        <div id="nw-lead-note" class="lead-note">
+          <strong><span data-ico="layers"></span><span id="nw-lead-runtime">Inside the lead’s CLI</span></strong>
+          <p>The lead chooses an approach and works in its own conversation.</p>
+          <p class="hint agent-hint" id="nw-agent-hint"></p>
+        </div>
+        <div id="nw-review-options" hidden>
+          <p class="handoff-edge">Shares the result for review</p>
+          <div class="handoff-who">
+            <span class="handoff-icon handoff-review-icon" data-ico="checks"></span>
+            <div class="handoff-person">
+              <label class="field"><span>Reviewer</span><select id="nw-reviewer" name="reviewer" aria-describedby="nw-reviewer-hint nw-review-error"></select></label>
+              <div id="nw-reviewer-hint" aria-live="polite"></div>
+            </div>
+          </div>
+          <p class="review-copy">Checks the result independently before you decide.</p>
+        </div>
+        <div id="nw-inbox-step">
+          <p class="handoff-edge" id="nw-inbox-edge">Returns the result</p>
+          <div class="handoff-who">
+            <span class="handoff-icon handoff-inbox-icon" data-ico="inbox"></span>
+            <div><a href="#/inbox">Your Inbox</a><p>Decisions and requests come to you here.</p></div>
+          </div>
+        </div>
+      </section>
+    </div>
+    <details class="more" id="nw-more">
+      <summary><span class="more-ico" aria-hidden="true"></span>More <span class="more-note" id="nw-more-note"></span></summary>
+      <div class="more-body">
+        <p class="hint" id="nw-review-terms" hidden>Review uses agent defaults and normal priority. Only “Done when” applies here. Turn review off to save to the board or start a conversation.</p>
+        <div class="field" id="nw-model-field" role="group" aria-labelledby="nw-model-label">
+          <span id="nw-model-label">Model</span>
+          <div id="nw-model-mount"></div>
+        </div>
+        <div class="field-row field-row-runtime">
+          <label class="field">
+            <span>CLI</span>
+            <select id="nw-tool" name="tool">
+              <option value="">The agent’s CLI</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Permissions</span>
+            <select id="nw-perm" name="permissions">
+              <option value="">The agent’s permissions</option>
+              <option value="guarded">Guarded – no publishing</option>
+              <option value="autopilot">Autopilot</option>
+              <option value="read-only">Read-only</option>
+            </select>
+          </label>
+        </div>
+        <p class="hint" id="nw-perm-hint"></p>
+        <label class="check">
+          <input type="checkbox" name="requires_worker_tools" id="nw-worker-tools">
+          <span>Require Krino tools for progress, delegation and messages</span>
+        </label>
+        <p class="hint" id="nw-worker-tools-hint"></p>
+        <label class="field" id="nw-priority-row">
+          <span>Priority</span>
+          <select id="nw-priority" name="priority">
+            <option value="p0">Urgent (P0)</option>
+            <option value="p1">High (P1)</option>
+            <option value="p2" selected>Normal (P2)</option>
+            <option value="p3">Low (P3)</option>
+          </select>
+        </label>
+        <label class="check" id="nw-worktree-row" hidden title="The agent works in its own git worktree on a new branch, so parallel agents don't collide">
+          <input type="checkbox" name="worktree" id="nw-worktree"> <span>Own worktree and branch</span>
+        </label>
+        <label class="field" id="nw-done-row">
+          <span>Done when</span>
+          <input id="nw-done" name="done_when" maxlength="500" autocomplete="off" placeholder="How you’ll know it’s done, e.g. the tests pass, or the doc has a recommendation">
+        </label>
+        <div class="stack" id="nw-criteria-group" role="group" aria-label="Acceptance criteria">
+          <div class="inline-form">
+            <span>Acceptance criteria</span>
+            <button id="nw-add-criterion" type="button" class="btn btn-sm">Add criterion</button>
+          </div>
+          <div class="stack" id="nw-criteria"></div>
+          <p class="hint">Optional. Every criterion needs evidence before you can accept this mission.</p>
+        </div>
+        <div id="nw-alternate-actions"></div>
+      </div>
+    </details>
+    <div class="dialog-foot">
+      <button type="button" class="btn btn-ghost" id="nw-convo" title="Talk with the agent without creating a mission">Just a conversation</button>
+      <span class="topbar-spacer"></span>
+      <button type="button" class="btn" id="nw-cancel" data-close hidden>Cancel</button>
+      <button type="button" class="btn" id="nw-routine">Save as routine</button>
+      <button type="button" class="btn" id="nw-board" title="Add the mission to the board without starting it">Add to board</button>
+      <button type="button" class="btn btn-primary" id="nw-save" hidden><span class="ico-slot" data-ico="check" aria-hidden="true"></span>Save changes</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="dlg-runtime" class="dialog dialog-addon" aria-labelledby="runtime-dlg-title">
+  <form id="runtime-form" class="dialog-body form-grid" novalidate>
+    <div class="dialog-head">
+      <h2 id="runtime-dlg-title">Add CLI or Server</h2>
+      <button type="button" class="icon-btn" data-close aria-label="Close"></button>
+    </div>
+    <input type="hidden" name="id">
+    <div class="field-row">
+      <label class="field">
+        <span>Type</span>
+        <select name="driver" id="rt-driver">
+          <option value="opencode-server">OpenCode Server (dispatch-only)</option>
+          <option value="relay">Krino Relay</option>
+          <option value="opencode-acp">OpenCode (Local ACP)</option>
+          <option value="custom-acp">Custom ACP CLI</option>
+          <option value="copilot">GitHub Copilot CLI</option>
+          <option value="agency">Agency CLI</option>
+        </select>
+      </label>
+      <label class="field">
+        <span>Name</span>
+        <input name="name" id="rt-name" required maxlength="80" autocomplete="off" placeholder="For example: Podman OpenCode or Work Mac">
+      </label>
+    </div>
+    <p class="hint" id="rt-driver-hint"></p>
+    <div id="rt-fields" class="form-grid"></div>
+    <p class="hint hint-warn" role="alert" id="rt-error"></p>
+    <div class="dialog-foot">
+      <button type="button" class="btn" data-close>Cancel</button>
+      <span class="topbar-spacer"></span>
+      <button type="submit" class="btn btn-primary" id="rt-save">Save &amp; test</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="dlg-runtime-move" class="dialog dialog-addon" aria-labelledby="runtime-move-title">
+  <form id="runtime-move-form" class="dialog-body form-grid" novalidate>
+    <div class="dialog-head">
+      <h2 id="runtime-move-title">Move agents to another runtime</h2>
+      <button type="button" class="icon-btn" data-close aria-label="Close"></button>
+    </div>
+    <p class="hint" id="runtime-move-hint"></p>
+    <label class="field">
+      <span>Move to</span>
+      <select name="target"></select>
+    </label>
+    <div class="dialog-foot">
+      <button type="button" class="btn" data-close>Cancel</button>
+      <span class="topbar-spacer"></span>
+      <button type="submit" class="btn btn-primary" id="runtime-move-save">Move and remove</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="dlg-addon" class="dialog dialog-addon" aria-labelledby="addon-title">
+  <div class="dialog-body">
+    <div class="dialog-head">
+      <h2 id="addon-title">Add an add-on</h2>
+      <button type="button" class="icon-btn" data-close aria-label="Close"></button>
+    </div>
+    <div class="tabs tabs-line" role="tablist" aria-label="Where it comes from" id="addon-tabs">
+      <button type="button" role="tab" id="adt-folder" aria-controls="adp-folder" data-tab="folder">Folder</button>
+      <button type="button" role="tab" id="adt-git" aria-controls="adp-git" data-tab="git">Git</button>
+      <button type="button" role="tab" id="adt-mcp" aria-controls="adp-mcp" data-tab="mcp">MCP server</button>
+      <button type="button" role="tab" id="adt-agency" aria-controls="adp-agency" data-tab="agency">From Agency</button>
+      <button type="button" role="tab" id="adt-marketplace" aria-controls="adp-marketplace" data-tab="marketplace">Marketplace</button>
+    </div>
+    <form class="ad-panel form-grid" role="tabpanel" id="adp-folder" aria-labelledby="adt-folder" novalidate>
+      <p class="hint">A plugin folder, or a folder of skills (each with a SKILL.md). <span data-product>Krino</span> copies it into its library.</p>
+      <label class="field"><span>Folder</span><input name="path" autocomplete="off" spellcheck="false" placeholder="C:\src\my-skills"></label>
+      <label class="field"><span>Name <small>optional</small></span><input name="name" autocomplete="off" spellcheck="false" placeholder="Taken from the folder"></label>
+      <div class="form-actions"><button type="submit" class="btn btn-primary">Add folder</button></div>
+    </form>
+    <form class="ad-panel form-grid" role="tabpanel" id="adp-git" aria-labelledby="adt-git" novalidate hidden>
+      <p class="hint">A git repository with a plugin or skills. <span data-product>Krino</span> clones it into its library.</p>
+      <label class="field"><span>Repository URL</span><input name="url" autocomplete="off" spellcheck="false" placeholder="https://github.com/owner/repo"></label>
+      <label class="field"><span>Name <small>optional</small></span><input name="name" autocomplete="off" spellcheck="false" placeholder="Taken from the repository"></label>
+      <div class="form-actions"><button type="submit" class="btn btn-primary">Add from git</button></div>
+    </form>
+    <form class="ad-panel form-grid" role="tabpanel" id="adp-mcp" aria-labelledby="adt-mcp" novalidate hidden>
+      <p class="hint">An MCP server that attached agents get in each run, next to <span data-product>Krino</span>’s own. Authentication uses static headers or environment variables; interactive OAuth is not supported yet.</p>
+      <label class="field"><span>Name</span><input name="name" autocomplete="off" spellcheck="false" placeholder="analytics"></label>
+      <fieldset class="field seg">
+        <legend>How to reach it</legend>
+        <div class="seg-group">
+          <label><input type="radio" name="transport" value="command" checked><span>Command</span></label>
+          <label><input type="radio" name="transport" value="http"><span>URL</span></label>
+        </div>
+      </fieldset>
+      <div class="form-grid" id="mcp-command">
+        <label class="field"><span>Command</span><input name="command" autocomplete="off" spellcheck="false" placeholder="npx"></label>
+        <div class="field-row">
+          <label class="field"><span>Arguments <small>one per line</small></span><textarea name="args" rows="3" spellcheck="false" class="mono" placeholder="-y&#10;@example/mcp-server"></textarea></label>
+          <label class="field"><span>Environment <small>KEY=VALUE lines</small></span><textarea name="env" rows="3" spellcheck="false" class="mono" placeholder="API_BASE=https://example.com"></textarea></label>
+        </div>
+      </div>
+      <div class="form-grid" id="mcp-http" hidden>
+        <label class="field"><span>URL</span><input name="url" autocomplete="off" spellcheck="false" placeholder="https://example.com/mcp"></label>
+        <label class="field"><span>Headers <small>KEY: VALUE lines</small></span><textarea name="headers" rows="3" spellcheck="false" class="mono" placeholder="Authorization: Bearer …"></textarea></label>
+      </div>
+      <div class="form-actions"><button type="submit" class="btn btn-primary">Add MCP server</button></div>
+    </form>
+    <div class="ad-panel" role="tabpanel" id="adp-agency" aria-labelledby="adt-agency" hidden>
+      <p class="hint">Plugins in Agency’s cache. Importing copies one into <span data-product>Krino</span>’s library, so any agent can use it.</p>
+      <div class="avail-list" id="avail-list"></div>
+    </div>
+    <div class="ad-panel" role="tabpanel" id="adp-marketplace" aria-labelledby="adt-marketplace" hidden>
+      <p class="hint">Pre-built templates that ship with <span data-product>Krino</span>: starter agents, workflow blueprints, skills and packs. Activating installs into the library only — it creates no agent, attaches to no agent and creates no workflow unless you ask for it below. Deactivating detaches and keeps the library; removing deletes it.</p>
+      <div class="avail-list" id="marketplace-list"></div>
+    </div>
+  </div>
+</dialog>
+
+<dialog id="dlg-task" class="dialog dialog-task" aria-labelledby="task-title">
+  <div class="dialog-body" id="task-body"></div>
+</dialog>
+
+<div class="toasts" id="toasts" aria-live="polite" aria-atomic="false"><div id="pending-sends"></div></div>
+</body>
+</html>

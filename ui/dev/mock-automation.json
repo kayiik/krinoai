@@ -1,0 +1,49 @@
+{
+  "routines": [
+    {
+      "id": 101, "name": "Lost response <tag>& triage", "revision": 4,
+      "workspace": "C:\\src\\atlas-api", "workspace_id": 2, "agent_id": "analyst",
+      "mission": {"title": "Review <tag>&", "brief": "Keep literal <tag>& text.", "done_when": "Report evidence", "priority": "p2"},
+      "repeat": {"kind": "weekly", "weekdays": [1,3,5], "time": "08:00", "timezone": "local"},
+      "conversation": "continue", "enabled": true, "pause_after_failures": 3,
+      "next_run_at": "2026-12-04T14:00:00Z", "current_task_id": 6,
+      "current_mission": {"id": 6, "title": "Current <tag>&"},
+      "last_run": {"task_id": 5, "status": "succeeded", "result": "Literal <tag>& <img src=x onerror=alert(1)> is text"}
+    },
+    {
+      "id": 102, "name": "Paused <tag>& audit", "revision": 7,
+      "workspace": "C:\\src\\atlas-api", "workspace_id": 2, "agent_id": "coder",
+      "mission": {"title": "Audit", "brief": "Check and report.", "done_when": "Evidence", "priority": "p1"},
+      "repeat": {"kind": "interval", "every_minutes": 60},
+      "conversation": "continue", "enabled": false, "pause_after_failures": 3,
+      "paused_reason": "Three failed exits <tag>&. Inspect the result, fix credentials, then Resume.",
+      "last_run": {"task_id": 7, "status": "failed", "reason": "Exit 1 <tag>&"}
+    },
+    {
+      "id": 103, "name": "UTC weekly check", "revision": 1,
+      "workspace": "C:\\src\\atlas-api", "workspace_id": 2, "agent_id": "writer",
+      "mission": {"title": "UTC check", "brief": "Review", "done_when": "Report", "priority": "p2"},
+      "repeat": {"kind": "weekly", "weekdays": [2], "time": "09:00", "timezone": "UTC"},
+      "conversation": "fresh", "enabled": true, "pause_after_failures": 3
+    }
+  ],
+  "needs_you": [
+    {"kind": "routine_paused", "routine_id": 102, "revision": 7, "reason": "Inspect failed exit <tag>& and Resume after fixing the cause.", "failures": 3}
+  ],
+  "standing_queues": [
+    {
+      "agent_id": "analyst", "project_id": 2, "workspace_id": 2, "revision": 2,
+      "session_id": "s-flaky", "session": {"id": "s-flaky", "name": "Standing <tag>&"},
+      "paused": false, "current_mission": {"id": 6, "title": "Running <tag>&"},
+      "entries": [
+        {"id": 20, "code": "T-20", "title": "Held <tag>&", "priority": "p0", "ready": false, "held_reason": "Dependency T-19 unfinished", "route": "standing", "route_reason": "Waits in this project lane"},
+        {"id": 21, "code": "T-21", "title": "Ready <tag>&", "priority": "p1", "ready": true, "route": "dependency_escape", "route_reason": "Separate worker breaks a transitive cross-lane dependency"}
+      ]
+    },
+    {
+      "agent_id": "analyst", "project_id": 3, "workspace_id": 3, "revision": 3,
+      "session_id": null, "paused": true, "reason": "Operator paused <tag>&",
+      "entries": [{"id": 22, "title": "Override worker", "priority": "p2", "ready": true, "held_reason": "Queue paused", "route": "override", "route_reason": "Different harness: separate worker, still gated by Queue Pause"}]
+    }
+  ]
+}

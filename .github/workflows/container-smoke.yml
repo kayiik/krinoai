@@ -1,0 +1,66 @@
+# Krino container smoke.
+# GitHub-hosted ubuntu runners provide Docker.
+# Builds and smokes the image on PRs into staging, staging pushes, and
+# manual dispatch. Pushes nothing, needs no secrets, contents:read.
+# This is smoke proof only.
+name: container-smoke
+
+on:
+  workflow_dispatch:
+  # No path filters: Dockerfile COPY inputs span build.rs, ui/**,
+  # assets/**, packs/**, .dockerignore and more; an allowlist that
+  # misses one silently skips the smoke proof. Dropping filters is
+  # simpler and safer -- every staging PR/push gets smoked.
+  pull_request:
+    branches: [staging]
+  push:
+    branches: [staging]
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # Throwaway CI-only code, hoisted to job level so every
+      # compose invocation (including failure-path logs) sees it.
+      KRINO_ACCESS_CODE: ci-smoke-only-not-a-secret
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image (no push)
+        run: docker build -t krino:smoke .
+
+      - name: Start via compose with a throwaway access code
+        run: |
+          docker compose -f deploy/compose.yaml up -d --build
+          docker compose -f deploy/compose.yaml ps
+
+      - name: Wait for health endpoint
+        run: |
+          for i in $(seq 1 30); do
+            if curl -fsS --max-time 5 http://127.0.0.1:7878/api/health; then
+              echo "healthy after ${i} tries"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "health endpoint never came up" >&2
+          docker compose -f deploy/compose.yaml logs
+          exit 1
+
+      - name: Restart and re-check health
+        run: |
+          docker compose -f deploy/compose.yaml restart
+          for i in $(seq 1 30); do
+            curl -fsS --max-time 5 http://127.0.0.1:7878/api/health && exit 0
+            sleep 2
+          done
+          docker compose -f deploy/compose.yaml logs
+          exit 1
+
+      - name: Tear down
+        if: always()
+        run: docker compose -f deploy/compose.yaml down -v
