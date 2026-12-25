@@ -2347,3 +2347,5 @@ details.disclosure > summary:hover, details.technical > summary:hover { color: v
 }
 .rail-label-head { margin: 20px 0 8px 12px; font-size: 13px; color: #a2abc5; }
 @media (max-height: 940px) { .rail-wordmark { padding-block: 18px 20px; } }
+.tl-run .disclosure { margin-top: 2px; }
+.tl-run-detail { margin: 4px 0 0; max-width: 100%; overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.4 var(--mono); color: var(--text-2); }

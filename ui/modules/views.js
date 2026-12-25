@@ -4,10 +4,10 @@ import { talkToAssistant } from './session.js';
 import { statusPill } from './components.js';
 import { COPY } from './copy.js';
 import { renderNav, updateTitle } from './shell.js';
-import { openMissionCount, renderProjectOverview } from './overview.js';
+import { openMissionCount, renderProjectOverview, taskStatusKind } from './overview.js';
 import { createProject, loadProjectIdentities, objectiveEl, objectiveOf, onProjectsChanged, openProject, projectEntry, projectHref, projectIdentities, renameControl } from './projects.js';
 import { runtimeDestination } from './composer.js';
-import { taskStatusKind, automationAction, callout, formValue, isQueued, knowledgeItem, missionRows, reviewedLead, reviewedRunLink, reviewedStage, boardStatus, WORK_COLS, modelText, newWorkBtn, openEditMission, openNewWork, openTask, paintTabs, projectRoutines, queueItem, renderAgentQueues, renderMailFeed, renderProjectConversations, staleConversationDirectory, renderRoutineList, renderSchedules, renderWatches, routineEditor, taskStatusLabel, taskView, toolText, wireTablist, workflows } from './work.js';
+import { automationAction, callout, formValue, isQueued, knowledgeItem, missionRows, reviewedLead, reviewedRunLink, reviewedStage, boardStatus, WORK_COLS, modelText, newWorkBtn, openEditMission, openNewWork, openTask, paintTabs, projectRoutines, queueItem, renderAgentQueues, renderMailFeed, renderProjectConversations, staleConversationDirectory, renderRoutineList, renderSchedules, renderWatches, routineEditor, taskStatusLabel, taskView, toolText, wireTablist, workflows } from './work.js';
 import { connectionCheckboxField, connectionSelectField, grantTrustForRevision, loadConnections, loadTrustGrant, openBindConnectionDialog, workspaceIdForPath, connectionSummary } from './connections.js';
 import { attemptLabel, attemptOrder, attemptRecord, attemptsOf, canPreviewRef, flattenSteps, latestAttempt, localPreviewKey, receiptView, resetStepInspector, runNumber, runTelemetry, selectStep, selectedStep, inspectorVersion, statusLabel, stepInspector, stepsTable, workflowDag } from './workflows.js';
 

@@ -1,6 +1,6 @@
 import { $, act, agentById, api, desk, details, emptyEl, enc, expandable, firstLine, h, icon, isLong, loadingEl, md, plural, reconcile, sessionById, setSig, sigOf, store, taskById, taskCode, timeEl, toMs, truncate, ui } from './core.js';
 import { humanAssignee, isHumanTask, openTask, reopenControl } from './work.js';
-import { outcomeText, taskItem } from './overview.js';
+import { outcomeText, statusKindFor, taskItem } from './overview.js';
 import { sourceCard } from './promote.js';
 import { statusPill } from './components.js';
 import { COPY } from './copy.js';
@@ -140,19 +140,6 @@ export function threadEntries(t, attempts, mail) {
 
 // The item's state in one semantic word, from the same projection the project overview uses.
 // The word follows taskItem's section and planned state, and the same conversation state its sentence reads.
-const PLANNED_KIND = { blocked: 'blocked', queued: 'queued' };
-export function statusKindFor(t, item) {
-  if (t.status === 'cancelled') return 'cancelled';
-  if (item?.section === 'review') return 'review';
-  if (item?.section === 'accepted') return 'accepted';
-  if (item?.section === 'active') {
-    const own = sessionById(t.owner_session);
-    // An item waiting on the manager is never shown as Working.
-    if (!isHumanTask(t) && own?.state === 'needs_you') return 'needs';
-    return 'working';
-  }
-  return PLANNED_KIND[item?.planned] || 'planned';
-}
 function statusBadge(t, item) {
   return statusPill(statusKindFor(t, item), { 'data-item': 'status' });
 }

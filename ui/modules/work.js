@@ -3,6 +3,7 @@ import { blockedRecoveryForm, doneWhenEl, isLimit, openSessionBtn, reassignForm,
 import { prettyJson } from './session.js';
 import { statusPill } from './components.js';
 import { STATUS } from './copy.js';
+import { taskStatusKind } from './overview.js';
 import { ap, loadAgent, m4Dialog, projectPage, requestProjectTab, selectProjectTab } from './views.js';
 import { connectionSummary, loadConnections } from './connections.js';
 import { canPreviewRef, latestAttempt, refPreviewControls } from './workflows.js';
@@ -2108,12 +2109,6 @@ export function handoffBlock(hv) {
     !hv.summary && !hv.next_action ? h('pre', { class: 'pre' }, prettyJson(hv)) : null);
 }
 
-export function taskStatusKind(t) {
-  if (t.status === 'done') return t.acceptance && !t.acceptance.accepted ? 'review' : 'accepted';
-  if (t.status === 'open' && t.owner_kind === 'person') return 'needs';
-  if (t.status === 'open') return t.ready ? (t.auto ? 'queued' : 'planned') : 'blocked';
-  return { active: 'working', blocked: 'blocked', cancelled: 'cancelled' }[t.status] || 'planned';
-}
 export const taskStatusLabel = (t) => STATUS[taskStatusKind(t)];
 export const ORIGIN_LABEL = { operator: 'From you', agent: 'Delegated by an agent', schedule: 'From a schedule' };
 

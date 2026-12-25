@@ -4,6 +4,8 @@ import { composeText, hasPendingSend, sendWithUndo, syncSessionComposer } from '
 import { updateTitle } from './shell.js';
 import { WORK_COLS, boardStatus, earlierLinks, missionReport, progressLinks, WF_STATE, activityText, agentCard, currentStep, openTask, renderMailFeed, shownWorkflow, workflowCard, workflows } from './work.js';
 import { promoteControl, refreshPromoteSlots } from './promote.js';
+import { disclosure } from './components.js';
+import { COPY } from './copy.js';
 
 // ---------- session view ----------
 
@@ -334,8 +336,13 @@ export class Timeline {
     this.endTools(runId);
     let usage = '';
     if (result.usage && typeof result.usage === 'object') usage = Object.entries(result.usage).map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : v}`).join(', ');
-    this.append(h('div', { class: `tl-run ${ok ? 'ok' : 'err'}`, title: usage || (!ok && code != null ? `Exit code ${code}` : null) },
-      h('span', { class: 'lab' }, icon(ok ? 'check' : 'alert', 'ico-xs'), h('b', null, ok ? 'Worked' : 'Couldn’t finish'), ok ? '' : ' · The agent stopped before finishing', took ? ` · ${took}` : '', ev.at ? ` · ${clock(ev.at)}` : '')));
+    const lab = h('span', { class: 'lab' }, icon(ok ? 'check' : 'alert', 'ico-xs'), h('b', null, ok ? 'Worked' : 'Couldn’t finish'), ok ? '' : ' · The agent stopped before finishing', took ? ` · ${took}` : '', ev.at ? ` · ${clock(ev.at)}` : '');
+    if (ok) { this.append(h('div', { class: 'tl-run ok', title: usage || null }, lab)); return; }
+    // A failed run keeps its real exit code and error one click away, where a keyboard or a touch can reach them.
+    const error = [result.error, ev.error, result.stderr].find((x) => typeof x === 'string' && x.trim());
+    const facts = [code != null ? `Exit code ${code}` : '', error ? error.trim() : '', usage].filter(Boolean);
+    this.append(h('div', { class: 'tl-run err' }, lab,
+      facts.length ? disclosure(`run:${sv.detail?.session?.id || ''}:${runId}`, COPY.details, h('pre', { class: 'tl-run-detail' }, facts.join('\n'))) : null));
   }
 
   runError(ev) {
