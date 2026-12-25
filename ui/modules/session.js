@@ -11,7 +11,7 @@ export const sv = { id: null, detail: null, tl: null, es: null, loading: false, 
 
 export const RUN_KIND = { start: 'start', resume: 'resume', answers: 'answers', message: 'message', nudge: 'nudge', children: 'children finished', subtasks: 'sub-missions finished', schedule: 'schedule', interactive: 'interactive' };
 export const PROMPT_KIND = {
-  start: 'Mission prompt', resume: 'Resume', answers: 'Your answers', message: 'Your message',
+  start: 'Original request', resume: 'Resume', answers: 'Your answers', message: 'Your message',
 
   children: 'Child conversations finished', subtasks: 'Sub-missions finished', schedule: 'Scheduled run', interactive: 'Interactive',
   implement: 'Start implementation', implementation: 'Start implementation', follow_up: 'Your follow-up',
@@ -321,7 +321,7 @@ export class Timeline {
     const runId = String(ev.runId ?? ev.run_id ?? '');
     this.runs.set(runId, toMs(ev.at));
     const kind = this.runKinds.get(runId);
-    this.append(h('div', { class: 'tl-run' }, h('span', { class: 'lab' }, icon('play', 'ico-xs'), h('b', null, 'Turn started'), kind ? ` · ${RUN_KIND[kind] || kind}` : '', ev.at ? ` · ${clock(ev.at)}` : '')));
+    this.append(h('div', { class: 'tl-run' }, h('span', { class: 'lab' }, icon('play', 'ico-xs'), h('b', null, 'Started'), kind ? ` · ${RUN_KIND[kind] || kind}` : '', ev.at ? ` · ${clock(ev.at)}` : '')));
   }
 
   runFinished(ev) {
@@ -334,8 +334,8 @@ export class Timeline {
     this.endTools(runId);
     let usage = '';
     if (result.usage && typeof result.usage === 'object') usage = Object.entries(result.usage).map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : v}`).join(', ');
-    this.append(h('div', { class: `tl-run ${ok ? 'ok' : 'err'}`, title: usage || null },
-      h('span', { class: 'lab' }, icon(ok ? 'check' : 'alert', 'ico-xs'), h('b', null, ok ? 'Turn finished' : 'Turn exited'), code != null ? ` · exit ${code}` : '', took ? ` · ${took}` : '', ev.at ? ` · ${clock(ev.at)}` : '')));
+    this.append(h('div', { class: `tl-run ${ok ? 'ok' : 'err'}`, title: usage || (!ok && code != null ? `Exit code ${code}` : null) },
+      h('span', { class: 'lab' }, icon(ok ? 'check' : 'alert', 'ico-xs'), h('b', null, ok ? 'Worked' : 'Couldn’t finish'), ok ? '' : ' · The agent stopped before finishing', took ? ` · ${took}` : '', ev.at ? ` · ${clock(ev.at)}` : '')));
   }
 
   runError(ev) {
@@ -353,7 +353,7 @@ export class Timeline {
     const said = this.lastSaid;
     if (said && (kind === 'message' || kind === 'start') && text.includes(said)) {
       this.lastSaid = '';
-      this.note('check', '', [h('b', null, kind === 'start' ? 'Started with your message' : 'Your message was delivered')], ev.at);
+      this.note('check', '', [h('b', null, kind === 'start' ? 'Started with your message' : 'Sent')], ev.at);
       return;
     }
     const session = sv.detail?.session;
@@ -776,7 +776,7 @@ export function renderWorkflowPanel(s) {
     const links = report ? progressLinks(report) : [];
     box.replaceChildren(panel('Progress', report ? workflowCard(report, `wf:${s.id}:${report.workflowId}`, true, false) : 'No progress reported yet.'),
       panel('Links', links.length ? h('div', { class: 'wf-links' }, links) : 'No links reported yet.'),
-      panel('Done when', task.done_when ? md(task.done_when) : 'No completion criteria set.'),
+      panel('Goal', task.done_when ? md(task.done_when) : 'No completion criteria set.'),
       ...(prior.length ? [details(`wf:${s.id}:past-owner`,false,'earlier','Earlier progress in this conversation',
         prior.map(w => workflowCard(w,`wf:${s.id}:${w.workflowId}`,true,false)))] : []),
       ...(children.length ? [panel('Sub-missions', children.map((t) => h('button', { class: 'btn btn-sm', onclick: () => openTask(t.id) }, `${t.code} ${t.title}`)))] : []));
@@ -954,7 +954,7 @@ export function renderAsk() {
   if (!setSig(foot, sigOf(sid, s?.state, s?.waiting, s?.activity, s?.draining, s?.quarantine_reason))) return;
   const status = s?.draining || s?.quarantine_reason ? h('span', { class: 'ask-status warn' }, activityText(s))
     : s?.state === 'running' ? h('span', { class: 'ask-status run' }, h('span', { class: 'dot' }), 'Working on it…')
-    : s?.state === 'needs_you' ? h('span', { class: 'ask-status warn' }, h('span', { class: 'dot' }), 'Waiting for you')
+    : s?.state === 'needs_you' ? h('span', { class: 'ask-status warn' }, h('span', { class: 'dot' }), 'Needs you')
       : null;
   foot.replaceChildren(...[
     status,

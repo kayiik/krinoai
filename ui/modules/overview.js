@@ -2,6 +2,8 @@ import { agentById, plainProgress, desk, ui, details, firstLine, h, icon, inProj
 import { INBOX_FILTERS, isLimit, needFolder, needInProject, needKind } from './inbox.js';
 import { isHumanTask, humanAssignee, missionRows, reviewedLead } from './work.js';
 import { setProject } from './shell.js';
+import { COPY, STATUS } from './copy.js';
+import { statusPill } from './components.js';
 
 // The project overview is a projection over what already exists: the project's missions, their
 // owning conversations, the latest verdict and the Inbox cards. Nothing here is stored, and a
@@ -16,14 +18,14 @@ import { setProject } from './shell.js';
 //                   marked their own item in progress, or a reviewed workflow run is running
 //   Planned         everything else still open: blocked, queued, unassigned or not started
 export const SECTIONS = [
-  { id: 'active', title: 'Active', empty: 'Nothing is underway right now.' },
+  { id: 'active', title: STATUS.working, empty: 'Nothing is underway right now.' },
   { id: 'planned', title: 'Planned', empty: 'Nothing is planned.' },
   { id: 'review', title: 'Ready for review', empty: 'Nothing is waiting for your review.' },
   { id: 'accepted', title: 'Accepted', empty: 'Nothing has been accepted yet.' },
 ];
 
 const SECTION_DEFAULT_OPEN = { active: true, planned: true, review: true, accepted: false };
-const PLANNED_LABEL = { queued: 'Queued', blocked: 'Blocked', failed: 'Failed', unassigned: 'Unassigned', 'not started': 'Not started' };
+const PLANNED_KIND = { queued: 'queued', blocked: 'blocked', failed: 'failed' };
 
 const line = (s, n = 160) => truncate(firstLine(s), n);
 const declaresCriteria = (t) => Array.isArray(t.criteria) && t.criteria.length > 0;
@@ -101,7 +103,7 @@ export function taskItem(t) {
   }
   if (t.ready && t.auto) return { ...base, section: 'planned', planned: 'queued', who: base.who || 'Default agent', sentence: 'Queued. It starts soon.' };
   if (!isHumanTask(t) && !base.who) return { ...base, section: 'planned', planned: 'unassigned', who: 'No one yet', sentence: 'Nobody is assigned yet.' };
-  return { ...base, section: 'planned', planned: 'not started', sentence: `Ready. It has not been started.` };
+  return { ...base, section: 'planned', planned: 'not started', sentence: `${COPY.planned}.` };
 }
 
 // Rows for the project overview. A child task is part of its parent's work, a workflow step is part
@@ -225,15 +227,15 @@ function row(item) {
     ? h('a', { class: 'ov-title', href: item.href }, item.title)
     : h('a', { class: 'ov-title', href: `#/item/${encodeURIComponent(item.id)}`, 'data-ov': 'open' }, item.title);
   const facts = [];
-  if (item.intended && item.section !== 'accepted') facts.push(h('p', { class: 'ov-line', 'data-ov': 'intended' }, h('span', { class: 'muted' }, 'Intended result: '), item.intended));
-  if (item.evidence && item.section !== 'accepted') facts.push(h('p', { class: 'ov-line', 'data-ov': 'evidence' }, h('span', { class: 'muted' }, 'Latest evidence: '), item.evidence));
+  if (item.intended && item.section !== 'accepted') facts.push(h('p', { class: 'ov-line', 'data-ov': 'intended' }, h('span', { class: 'muted' }, `${COPY.goal}: `), item.intended));
+  if (item.evidence && item.section !== 'accepted') facts.push(h('p', { class: 'ov-line', 'data-ov': 'evidence' }, item.evidence));
   if (item.section === 'accepted') {
     facts.push(h('p', { class: 'ov-line', 'data-ov': 'accepted' }, h('span', { class: 'muted' }, 'Accepted outcome: '), item.accepted,
       item.acceptedAt ? [' ', h('span', { class: 'muted' }, '· '), timeEl(item.acceptedAt)] : null));
   }
   return h('li', { class: 'ov-row', 'data-ov-item': item.key, 'data-ov-section': item.section, ...(item.planned ? { 'data-planned-state': item.planned } : {}) },
     h('div', { class: 'ov-row-head' }, item.code ? h('span', { class: 'tchip-code' }, item.code) : null, title,
-      item.planned ? h('span', { class: 'badge badge-plain badge-stopped' }, PLANNED_LABEL[item.planned]) : null),
+      item.planned ? statusPill(PLANNED_KIND[item.planned] || 'planned') : null),
     h('p', { class: 'ov-meta' }, h('span', { class: 'ov-who', 'data-ov': 'who' }, item.who || 'No one yet'), ' · ', h('span', { 'data-ov': 'sentence' }, item.sentence)),
     ...facts);
 }

@@ -2,6 +2,8 @@ import { $, act, agentById, api, desk, details, emptyEl, enc, expandable, firstL
 import { humanAssignee, isHumanTask, openTask, reopenControl } from './work.js';
 import { outcomeText, taskItem } from './overview.js';
 import { sourceCard } from './promote.js';
+import { statusPill } from './components.js';
+import { COPY } from './copy.js';
 
 // The three writeback states in the manager's words. The server sends the same words as `label`; these are the fallback.
 export const WRITEBACK_WORDS = {
@@ -138,22 +140,21 @@ export function threadEntries(t, attempts, mail) {
 
 // The item's state in one semantic word, from the same projection the project overview uses.
 // The word follows taskItem's section and planned state, and the same conversation state its sentence reads.
-const PLANNED_BADGE = { blocked: ['badge-danger', 'Blocked'], queued: ['badge-info', 'Queued'], unassigned: ['badge-info', 'Unassigned'] };
-function badgeFor(t, item) {
-  if (t.status === 'cancelled') return ['badge-stopped', 'Cancelled'];
-  if (item?.section === 'review') return ['badge-needs', 'Ready for review'];
-  if (item?.section === 'accepted') return ['badge-done', 'Accepted'];
+const PLANNED_KIND = { blocked: 'blocked', queued: 'queued' };
+export function statusKindFor(t, item) {
+  if (t.status === 'cancelled') return 'cancelled';
+  if (item?.section === 'review') return 'review';
+  if (item?.section === 'accepted') return 'accepted';
   if (item?.section === 'active') {
     const own = sessionById(t.owner_session);
-    if (!isHumanTask(t) && own?.state === 'needs_you') return ['badge-needs', 'Waiting for you'];
-    if (!isHumanTask(t) && !own && t.owner_session != null) return ['badge-running', 'Starting'];
-    return ['badge-running', 'Working'];
+    // An item waiting on the manager is never shown as Working.
+    if (!isHumanTask(t) && own?.state === 'needs_you') return 'needs';
+    return 'working';
   }
-  return PLANNED_BADGE[item?.planned] || ['badge-info', 'Not started'];
+  return PLANNED_KIND[item?.planned] || 'planned';
 }
 function statusBadge(t, item) {
-  const [cls, word] = badgeFor(t, item);
-  return h('span', { class: `badge ${cls}`, 'data-item': 'status' }, word);
+  return statusPill(statusKindFor(t, item), { 'data-item': 'status' });
 }
 
 // Start is the same explicit action as the mission dialog's Start: it never runs on its own.
@@ -211,7 +212,7 @@ function itemHead(t, code, project, item) {
     h('p', { class: 'ov-meta item-meta' }, statusBadge(t, item), h('span', { 'data-item': 'who' }, `Assigned to ${responsible(t)}`),
       t.owner_session ? [h('span', { class: 'sep', 'aria-hidden': 'true' }, '·'), h('a', { 'data-item': 'conversation', href: `#/session/${enc(t.owner_session)}` }, 'Open the current conversation')] : null,
       project ? [h('span', { class: 'sep', 'aria-hidden': 'true' }, '·'), h('a', { href: `#/projects/${enc(project.id)}` }, project.name || 'Project')] : null),
-    intended ? h('p', { class: 'ov-line item-intended', 'data-item': 'intended' }, h('span', { class: 'muted' }, 'Intended result: '), intended) : null,
+    intended ? h('p', { class: 'ov-line item-intended', 'data-item': 'intended' }, h('span', { class: 'muted' }, `${COPY.goal}: `), intended) : null,
     stateCard(t));
 }
 

@@ -653,7 +653,7 @@ export function messageBudgetCard(n, key, inSession) {
   return card;
 }
 
-export const STALL_LABEL = { ended: 'Ended early', failed: 'Turn failed', interrupted: 'Interrupted', blocked: 'Blocked', assistant_disabled: 'Assistant turned off' };
+export const STALL_LABEL = { ended: 'Ended early', failed: 'Couldn’t finish', interrupted: 'Interrupted', blocked: 'Blocked', assistant_disabled: 'Assistant turned off' };
 export const STALL_TEXT = {
   ended: 'The agent ended its turn, but its mission is still open.',
   failed: 'The agent’s last turn ended with an error.',
@@ -708,7 +708,7 @@ export function reassignPanel(key, task, done) {
 }
 
 export function doneWhenEl(text, cls = 'done-when') {
-  return text ? h('div', { class: cls }, h('span', { class: 'lbl' }, 'Done when'), h('span', { class: 'dw-text' }, text)) : null;
+  return text ? h('div', { class: cls }, h('span', { class: 'lbl' }, 'Goal'), h('span', { class: 'dw-text' }, text)) : null;
 }
 
 const followOutcome = r => r?.follow_up?.kind === 'owner' ? 'follow' : r?.follow_up?.kind === 'separate' ? 'follow-separate' : 'follow-sent';
@@ -967,7 +967,7 @@ export function humanTaskCard(n, key) {
     needHead('user', 'Your task', n),
     h('h3', null, h('button', { type: 'button', class: 'linkish', onclick: () => openTask(n.task_id) }, task.code || taskCode(n.task_id)), ' ', n.title),
     n.brief ? expandable(md(n.brief), `human-brief:${n.task_id}`, isLong(n.brief, 10, 900)) : null,
-    n.done_when ? h('p', { class: 'hint' }, h('strong', null, 'Done when: '), inline(String(n.done_when))) : null);
+    n.done_when ? h('p', { class: 'hint' }, h('strong', null, 'Goal: '), inline(String(n.done_when))) : null);
   if (ui.done.has(key)) { card.appendChild(doneNote(ui.done.get(key))); return card; }
   card.appendChild(humanTaskForm(task, () => { ui.done.set(key, 'Saved. The task is complete.'); render(); }));
   return card;
