@@ -1,7 +1,7 @@
 import { agentById, plainProgress, desk, ui, details, firstLine, h, icon, inProject, plural, serverNow, sessionById, setSig, sigOf, taskCode, timeEl, toMs, truncate } from './core.js';
 import { isHumanTask, humanAssignee, missionRows, reviewedLead } from './work.js';
-import { COPY, STATUS } from './copy.js';
-import { statusPill } from './components.js';
+import { COPY } from './copy.js';
+import { listRow } from './components.js';
 
 // The project overview is a projection over what already exists: the project's missions, their
 // owning conversations, the latest verdict and the Inbox cards. Nothing here is stored, and a
@@ -129,7 +129,6 @@ const itemKind = (item) => (item.task ? statusKindFor(item.task, item) : item.pl
 // The group a row is listed under: an item the manager has to act on is in Needs you, whatever its section.
 export const groupOf = (item) => (item.task && itemKind(item) === 'needs' ? 'needs' : item.section);
 // A row shows a pill when its state is not already what its group says.
-const rowPill = (item) => (item.planned || itemKind(item) !== SECTION_KIND[groupOf(item)] ? statusPill(itemKind(item)) : null);
 
 // Rows for the project overview. A child task is part of its parent's work, a workflow step is part
 // of its run: neither is an item of its own.
@@ -204,22 +203,35 @@ function plainRunItem(r) {
   return { ...base, section: 'active', sentence: r.status === 'awaiting_human' ? 'Waiting for a person to finish a step.' : 'Running.' };
 }
 
-function row(item) {
-  const title = item.href
-    ? h('a', { class: 'ov-title', href: item.href }, item.title)
-    : h('a', { class: 'ov-title', href: `#/item/${encodeURIComponent(item.id)}`, 'data-ov': 'open' }, item.title);
-  const facts = [];
-  if (item.intended && item.section !== 'accepted') facts.push(h('p', { class: 'ov-line', 'data-ov': 'intended' }, h('span', { class: 'muted' }, `${COPY.goal}: `), item.intended));
-  if (item.evidence && item.section !== 'accepted') facts.push(h('p', { class: 'ov-line', 'data-ov': 'evidence' }, item.evidence));
-  if (item.section === 'accepted') {
-    facts.push(h('p', { class: 'ov-line', 'data-ov': 'accepted' }, h('span', { class: 'muted' }, 'Accepted outcome: '), item.accepted,
-      item.acceptedAt ? [' ', h('span', { class: 'muted' }, '· '), timeEl(item.acceptedAt)] : null));
+// One line per mission: status dot, code and title, then who and when on the right. A quiet second line only when
+// the state needs explaining (blocked, stopped, or a refused review). Goal, evidence and outcome live on the item.
+const rowPreview = (item) => (['blocked', 'failed'].includes(item.planned) || (item.section === 'review' && item.sentence?.startsWith('The last review')) ? item.sentence : null);
+// A Needs you row says why it waits: the pending question, or the failure reason of its conversation. An item with
+// no conversation has no question to show, so it keeps its plain status sentence.
+const WHY_EXIT_RE = /exit(?:ed)?\s*(?:with\s*)?code|\bcode\s+-?\d+/i;
+function needsWhy(item) {
+  const sid = item.task?.owner_session;
+  if (sid == null) return item.sentence || null;
+  const cards = (desk().needs_you || []).filter((n) => n.session_id === sid);
+  const headline = cards.find((n) => n.kind === 'questions')?.questions?.find((q) => !q.withdrawn && q.headline)?.headline;
+  if (headline) return truncate(firstLine(String(headline)), 160);
+  const stalled = cards.find((n) => n.kind === 'stalled' && n.reason === 'failed');
+  if (stalled) {
+    const plain = stalled.detail && !WHY_EXIT_RE.test(stalled.detail) ? firstLine(String(stalled.detail)) : '';
+    return `Couldn’t finish: ${plain ? truncate(plain, 140) : 'no reason was recorded'}`;
   }
-  return h('li', { class: 'ov-row', 'data-ov-item': item.key, 'data-ov-section': item.section, ...(item.run ? { 'data-reviewed-run': item.run.run_id } : {}), ...(item.planned ? { 'data-planned-state': item.planned } : {}) },
-    h('div', { class: 'ov-row-head' }, item.code ? h('span', { class: 'tchip-code' }, item.code) : null, title,
-      rowPill(item)),
-    h('p', { class: 'ov-meta' }, h('span', { class: 'ov-who', 'data-ov': 'who' }, item.who || 'No one yet'), ' · ', h('span', { 'data-ov': 'sentence' }, item.sentence)),
-    ...facts);
+  const own = sessionById(sid);
+  const asking = own?.state === 'needs_you' ? plainProgress(own.activity) : '';
+  return asking ? truncate(firstLine(String(asking)), 160) : null;
+}
+function row(item) {
+  const title = [item.code ? h('span', { class: 'tchip-code' }, item.code) : null, item.code ? ' ' : null, item.title];
+  const preview = itemKind(item) === 'needs' ? needsWhy(item) : rowPreview(item);
+  const attrs = { 'data-ov-item': item.key, 'data-ov-section': item.section, ...(item.run ? { 'data-reviewed-run': item.run.run_id } : {}),
+    ...(item.planned ? { 'data-planned-state': item.planned } : {}) };
+  return listRow({ status: itemKind(item), title, href: item.href || `#/item/${encodeURIComponent(item.id)}`, preview,
+    meta: h('span', null, h('span', { 'data-ov': 'who' }, item.who || 'No one yet'), item.updated && timeEl(item.updated) ? [' · ', timeEl(item.updated)] : null),
+    attrs: { ...attrs, class: 'ov-row' } });
 }
 
 function section(def, items, project, earlier = 0) {

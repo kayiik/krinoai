@@ -414,15 +414,28 @@
     <p class="hint hint-warn" id="project-error" role="status" hidden></p>
     <div id="project-spaces" hidden>
       <div class="tabs tabs-line" role="tablist" aria-label="Project" id="project-tabs">
-        <button type="button" role="tab" id="ptab-missions" aria-controls="ppanel-missions" data-tab="missions">Missions</button>
-        <button type="button" role="tab" id="ptab-channel" aria-controls="ppanel-channel" data-tab="channel">Channel</button>
-        <button type="button" role="tab" id="ptab-routines" aria-controls="ppanel-routines" data-tab="routines">Routines</button>
-        <button type="button" role="tab" id="ptab-memory" aria-controls="ppanel-memory" data-tab="memory">Memory</button>
+        <button type="button" role="tab" id="ptab-missions" aria-controls="ppanel-missions" data-tab="missions">Missions <span class="tab-count" id="ptab-missions-count"></span></button>
         <button type="button" role="tab" id="ptab-conversations" aria-controls="ppanel-conversations" data-tab="conversations">Conversations</button>
-        <button type="button" role="tab" id="ptab-workflows" aria-controls="ppanel-workflows" data-tab="workflows">Workflows</button>
+        <button type="button" role="tab" id="ptab-settings" aria-controls="ppanel-settings" data-tab="settings">Settings</button>
+        <div class="tab-more" id="project-more">
+          <button type="button" class="tab-more-toggle" id="project-more-toggle" aria-haspopup="true" aria-expanded="false" aria-controls="project-more-menu">More <span aria-hidden="true">▾</span></button>
+          <div class="tab-more-menu" id="project-more-menu" hidden>
+            <button type="button" role="tab" id="ptab-channel" aria-controls="ppanel-channel" data-tab="channel">Channel</button>
+            <button type="button" role="tab" id="ptab-routines" aria-controls="ppanel-routines" data-tab="routines">Routines</button>
+            <button type="button" role="tab" id="ptab-memory" aria-controls="ppanel-memory" data-tab="memory">Memory</button>
+            <button type="button" role="tab" id="ptab-workflows" aria-controls="ppanel-workflows" data-tab="workflows">Workflows</button>
+          </div>
+        </div>
       </div>
       <div id="project-overview" class="ov" aria-label="Project overview"></div>
       <div class="tab-body project-main" role="tabpanel" id="ppanel-missions" aria-labelledby="ptab-missions">
+      </div>
+
+      <div class="tab-body project-main" role="tabpanel" id="ppanel-settings" aria-labelledby="ptab-settings" hidden>
+        <section class="card panel" aria-labelledby="project-settings-title">
+          <div class="panel-head"><h2 id="project-settings-title">Settings</h2></div>
+          <div id="project-settings"></div>
+        </section>
       </div>
 
       <div class="tab-body project-main" role="tabpanel" id="ppanel-conversations" aria-labelledby="ptab-conversations" hidden>

@@ -1079,20 +1079,86 @@ export function enterProject(id, tab) {
   loadProject();
 }
 
-export const PROJECT_TABS = ['missions', 'channel', 'routines', 'memory', 'conversations', 'workflows'];
+// Missions, Conversations and Settings are always shown; the rest sit under More.
+export const PROJECT_TABS = ['missions', 'conversations', 'settings', 'channel', 'routines', 'memory', 'workflows'];
+const PROJECT_MORE = ['channel', 'routines', 'memory', 'workflows'];
+function setProjectMore(open) {
+  const menu = $('#project-more-menu');
+  if (open) {
+    // Fixed to the viewport, so the scrolling tab row never clips the menu.
+    menu.hidden = false;
+    const r = $('#project-more-toggle').getBoundingClientRect();
+    menu.style.top = `${r.bottom + 4}px`;
+    menu.style.left = `${Math.max(8, Math.min(r.left, window.innerWidth - menu.offsetWidth - 8))}px`;
+  }
+  menu.hidden = !open;
+  $('#project-more-toggle').setAttribute('aria-expanded', String(open));
+}
 let requestedProjectTab = null;
 
 export function selectProjectTab(tab, focus) {
   if (!PROJECT_TABS.includes(tab)) tab = 'missions';
   if (tab !== 'conversations') staleConversationDirectory();
   projectPage.tab = tab;
-  paintTabs($('#project-tabs'), 'ppanel', PROJECT_TABS, tab, focus);
+  const more = PROJECT_MORE.includes(tab);
+  // Focus stays on More when the choice came from inside its menu, which is about to close.
+  const fromMenu = $('#project-more-menu').contains(document.activeElement);
+  setProjectMore(false);
+  paintTabs($('#project-tabs'), 'ppanel', PROJECT_TABS, tab, focus && !more);
+  // Items inside More take part in the Tab order while the menu is open, so they carry no roving tabindex.
+  for (const b of $$('#project-more-menu [role="tab"]')) b.removeAttribute('tabindex');
+  $('#project-more-toggle').classList.toggle('on', more);
+  if (more && (focus || fromMenu)) $('#project-more-toggle').focus();
   if (tab === 'conversations' && projectPage.detail) renderProjectConversations(projectPage.detail.project.path);
   if (tab === 'workflows' && projectPage.detail) renderProjectWorkflows(projectPage.detail.project);
 }
 
 // Lets Quick jump open a project directly on a tab; consumed by the next enterProject.
 export function requestProjectTab(tab) { requestedProjectTab = tab; }
+
+// Arrow keys cross only the visible tabs and the More button. Inside the open menu they move between its items,
+// Escape closes it and returns focus to More, and Tab leaves it.
+function wireProjectTabs() {
+  const list = $('#project-tabs');
+  const toggle = $('#project-more-toggle');
+  const menu = $('#project-more-menu');
+  const bar = [...$$('#project-tabs > [role="tab"]'), toggle];
+  const items = () => [...menu.querySelectorAll('[role="tab"]')];
+  const go = (tab, focus) => {
+    selectProjectTab(tab, focus);
+    if (projectPage.id) history.replaceState(null, '', `#/projects/${enc(projectPage.id)}${['conversations', 'workflows'].includes(tab) ? '/' + tab : ''}`);
+  };
+  list.addEventListener('click', (e) => {
+    const b = e.target.closest('[role="tab"]');
+    if (b) go(b.dataset.tab, false);
+  });
+  list.addEventListener('keydown', (e) => {
+    if (menu.contains(e.target)) {
+      const its = items();
+      const i = its.indexOf(e.target);
+      const step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[e.key];
+      if (step) its[(i + step + its.length) % its.length].focus();
+      else if (e.key === 'Home') its[0].focus();
+      else if (e.key === 'End') its[its.length - 1].focus();
+      else if (e.key === 'Escape') { setProjectMore(false); toggle.focus(); }
+      else return;
+      e.preventDefault();
+      return;
+    }
+    const i = bar.indexOf(e.target);
+    if (i < 0) return;
+    let j = null;
+    if (e.key === 'ArrowDown' && e.target === toggle) { e.preventDefault(); setProjectMore(true); items()[0].focus(); return; }
+    if (e.key === 'ArrowRight') j = (i + 1) % bar.length;
+    else if (e.key === 'ArrowLeft') j = (i + bar.length - 1) % bar.length;
+    else if (e.key === 'Home') j = 0;
+    else if (e.key === 'End') j = bar.length - 1;
+    if (j == null) return;
+    e.preventDefault();
+    if (bar[j] === toggle) toggle.focus();
+    else go(bar[j].dataset.tab, true);
+  });
+}
 
 function applyRequestedTab() {
   if (!requestedProjectTab) return;
@@ -1154,21 +1220,25 @@ export function renderProject() {
     if (project.managed) loadProjectIdentities();
     const objective = project.managed ? objectiveOf({ ws: project.id }) : '';
     const openCount = openItemCount(project, data.missions);
-    const underway = inProgressCount(project, data.missions);
-    if (head.dataset.sig !== sigOf(project, objective, openCount, underway) && !busy(head)) {
-      head.dataset.sig = sigOf(project, objective, openCount, underway);
-      head.replaceChildren(h('div', { class: 'card project-head' },
-        h('div', { class: 'page-head' },
-          h('div', { class: 'grow' }, h('h1', null, projectPage.title),
-            project.managed ? h('p', { class: 'hint' }, LOGICAL_ABOUT) : null,
-            project.managed ? objectiveEl({ ws: project.id }) : null,
-            project.managed ? renameControl({ ws: project.id }, projectPage.title, loadProject) : null),
-          h('button', { type: 'button', class: 'btn btn-sm', onclick: () => openNewWork(project.path) }, icon('plus'), 'New mission')),
-        project.about ? md(project.about) : objective ? null : h('p', { class: 'muted' }, 'No description yet.'),
-        h('div', { class: 'project-counts' }, h('span', null, plural(openCount, 'open item')), h('span', null, `${underway} working`)),
-        h('div', { class: 'project-tech-row' }, project.managed ? null : h('details', { class: 'project-tech' }, h('summary', null, 'Folder'),
-          h('p', { class: 'project-folder mono' }, project.path)), projectDirsEditor(project))));
+    // Header: name, goal and New mission only. Counts sit on the Missions tab; folder and grants live under Settings.
+    if (head.dataset.sig !== sigOf(project, objective) && !busy(head)) {
+      head.dataset.sig = sigOf(project, objective);
+      head.replaceChildren(h('div', { class: 'page-head project-head' },
+        h('div', { class: 'grow' }, h('h1', null, projectPage.title),
+          project.managed ? h('p', { class: 'hint' }, LOGICAL_ABOUT) : null,
+          project.managed ? objectiveEl({ ws: project.id }) : null,
+          project.managed ? renameControl({ ws: project.id }, projectPage.title, loadProject) : null,
+          project.about ? md(project.about) : objective ? null : h('p', { class: 'page-sub muted' }, 'No description yet.')),
+        h('button', { type: 'button', class: 'btn btn-primary', onclick: () => openNewWork(project.path) }, icon('plus'), 'New mission')));
     }
+    const settings = $('#project-settings');
+    if (settings.dataset.sig !== sigOf(project) && !busy(settings)) {
+      settings.dataset.sig = sigOf(project);
+      settings.replaceChildren(h('div', { class: 'project-settings-row' },
+        project.managed ? null : h('div', { class: 'project-folder-row' }, h('span', { class: 'muted' }, 'Folder'), h('p', { class: 'project-folder mono' }, project.path)),
+        projectDirsEditor(project)));
+    }
+    $('#ptab-missions-count').textContent = String(openCount);
     $('#project-spaces').hidden = false;
     if (projectPage.tab === 'conversations') renderProjectConversations(project.path);
     if (projectPage.tab === 'workflows') renderProjectWorkflows(project);
@@ -1307,11 +1377,12 @@ export function setupProjects() {
     loadProjects();
     await openProject(made);
   });
-  wireTablist($('#project-tabs'), PROJECT_TABS, () => projectPage.tab, (tab, focus) => {
-    selectProjectTab(tab, focus);
-    if (projectPage.id) history.replaceState(null, '', `#/projects/${enc(projectPage.id)}${['conversations', 'workflows'].includes(tab) ? '/' + tab : ''}`);
-  });
+  wireProjectTabs();
   selectProjectTab('missions', false);
+  $('#project-more-toggle').addEventListener('click', (e) => { e.stopPropagation(); setProjectMore($('#project-more-menu').hidden); });
+  document.addEventListener('click', (e) => { if (!e.target.closest('#project-more')) setProjectMore(false); });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') setProjectMore(false); });
+  $('#project-more').addEventListener('focusout', (e) => { if (!e.currentTarget.contains(e.relatedTarget)) setProjectMore(false); });
   $('#project-conversation-add').addEventListener('click', () => {
     if (projectPage.detail) openNewWork(projectPage.detail.project.path, true);
   });
