@@ -39,13 +39,13 @@ impl Store {
         ))
     }
 
-    pub(crate) fn post_system_channel_in(c: &Connection, workspace: i64, subject: &str, body: &str, now: i64) -> Result<()> {
-        c.execute(
-            "INSERT INTO mail(workspace_id,subject,body,created_at) VALUES(?1,?2,?3,?4)",
-            params![workspace, clip(subject, 300), body, now],
-        )?;
-        c.execute("INSERT INTO meta(key,value) VALUES(?1,'system')",
-            [format!("system-mail:{}", c.last_insert_rowid())])?;
+    pub(crate) fn post_system_channel_in(c: &Connection, workspace: i64, subject: &str, body: &str, now: i64, task: Option<i64>) -> Result<()> {
+        c.execute("INSERT INTO mail(workspace_id,subject,body,created_at) VALUES(?1,?2,?3,?4)", params![workspace, clip(subject, 300), body, now])?;
+        let mail = c.last_insert_rowid();
+        c.execute("INSERT INTO meta(key,value) VALUES(?1,'system')", [format!("system-mail:{mail}")])?;
+        if let Some(task) = task {
+            c.execute("INSERT INTO meta(key,value) VALUES(?1,?2)", params![format!("system-mail-task:{mail}"), task.to_string()])?;
+        }
         Self::audit_in(c, "system", "mail.send", "all", subject)
     }
 
@@ -648,8 +648,9 @@ impl Store {
              people(id) AS (
                SELECT s.id FROM sessions s JOIN team x ON s.task_id=x.id
                UNION SELECT t.owner_session FROM tasks t JOIN team x ON t.id=x.id WHERE t.owner_session IS NOT NULL)
-             {MAIL_SELECT} WHERE (m.to_session IS NOT NULL OR m.to_task IS NOT NULL) AND (m.to_task IN (SELECT id FROM team)
-               OR m.from_session IN (SELECT id FROM people) OR m.to_session IN (SELECT id FROM people))
+             {MAIL_SELECT} WHERE ((m.to_session IS NOT NULL OR m.to_task IS NOT NULL) AND (m.to_task IN (SELECT id FROM team)
+               OR m.from_session IN (SELECT id FROM people) OR m.to_session IN (SELECT id FROM people)))
+               OR EXISTS(SELECT 1 FROM meta k WHERE k.key='system-mail-task:'||m.id AND CAST(k.value AS INTEGER) IN (SELECT id FROM team))
              ORDER BY m.id DESC LIMIT ?2"
         ))?;
         let mut rows = st.query_map(params![task, limit.clamp(1, 500)], mail_json)?
@@ -1152,5 +1153,52 @@ mod tests {
         assert_eq!(mail[0]["to_task"], a);
         assert!(mail[0]["context_hint"].as_str().unwrap_or("").contains(&format!("state(mission=T-{a})")));
         assert_eq!(s.current_task(&s.session(&owner.id).unwrap()).unwrap().unwrap().id, b);
+    }
+
+    #[test]
+    fn system_notice_linked_to_a_task_is_in_that_missions_mail() {
+        let (s, d) = test_store();
+        s.ensure_builtins("copilot", &d.path().join("assistant")).unwrap();
+        let folder = d.path().to_string_lossy().to_string();
+        let task = mission(&s, &folder, "writer");
+        let ws = s.workspace_id(&folder).unwrap();
+        Store::post_system_channel_in(&s.db(), ws, "Routine result: Weekly note (T-1)", "RAW", 10, Some(task)).unwrap();
+        let got = s.mission_mail(task, 300).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0]["subject"], "Routine result: Weekly note (T-1)");
+        assert_eq!(got[0]["from"], "system");
+        assert_eq!(got[0]["body"], "RAW");
+        assert!(got[0]["to_task"].is_null());
+        assert!(got[0]["to_session"].is_null());
+    }
+
+    #[test]
+    fn system_notice_for_another_task_or_none_is_not_in_a_missions_mail() {
+        let (s, d) = test_store();
+        s.ensure_builtins("copilot", &d.path().join("assistant")).unwrap();
+        let folder = d.path().to_string_lossy().to_string();
+        let task = mission(&s, &folder, "writer");
+        let other = mission(&s, &folder, "analyst");
+        let ws = s.workspace_id(&folder).unwrap();
+        Store::post_system_channel_in(&s.db(), ws, "Routine result: Weekly note (T-2)", "for other", 10, Some(other)).unwrap();
+        Store::post_system_channel_in(&s.db(), ws, "GitHub connection revoked", "no item", 11, None).unwrap();
+        assert!(s.mission_mail(task, 300).unwrap().is_empty());
+        let got = s.mission_mail(other, 300).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0]["subject"], "Routine result: Weekly note (T-2)");
+    }
+
+    #[test]
+    fn system_notice_stays_in_the_project_channel_and_is_never_delivered() {
+        let (s, d) = test_store();
+        s.ensure_builtins("copilot", &d.path().join("assistant")).unwrap();
+        let folder = d.path().to_string_lossy().to_string();
+        let task = mission(&s, &folder, "writer");
+        let ws = s.workspace_id(&folder).unwrap();
+        Store::post_system_channel_in(&s.db(), ws, "Routine result: Weekly note (T-1)", "RAW", 10, Some(task)).unwrap();
+        assert!(s.project_mail(ws, true, 100).unwrap().iter().any(|m| m["subject"] == "Routine result: Weekly note (T-1)"));
+        assert!(s.board(100).unwrap().iter().any(|m| m["subject"] == "Routine result: Weekly note (T-1)"));
+        let target = conversation(&s, &folder, "writer", Some(task));
+        assert!(s.unread_mail(&target, true).unwrap().is_empty());
     }
 }

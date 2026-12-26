@@ -96,7 +96,7 @@ pub(crate) fn settle_occurrence_in(
         Store::accept_task_by_in(c, &task, now_ms, "routine", false)?;
         Store::post_system_channel_in(c, task.workspace_id,
             &format!("Routine result: {} ({})", run.definition["name"].as_str().unwrap_or("Routine"), code(task_id)),
-            task.result.as_deref().ok_or_else(|| internal("A routine success requires a saved result"))?, now_ms)?;
+            task.result.as_deref().ok_or_else(|| internal("A routine success requires a saved result"))?, now_ms, Some(task_id))?;
     }
     c.execute(
         "UPDATE routine_runs SET status=?2,result=?3,reason=?4,completed_at=?5 WHERE id=?1 AND status='open'",
@@ -847,6 +847,18 @@ mod tests {
         let reopened = Store::open(&dir.path().join("state")).unwrap();
         assert!(reopened.reconcile_routines(500).unwrap().is_empty());
         assert_eq!(reopened.project_mail(row.workspace_id, true, 100).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_routine_result_notice_is_linked_to_the_routine_item() {
+        let (s, _dir, _row, occurrence, owner, native) = settlement_fixture();
+        s.complete_task(occurrence.task_id, Some(&owner.id), "Saved <result>").unwrap();
+        s.finish_run(native, Some(0), "ok", |_, _| String::new()).unwrap();
+        assert_eq!(s.reconcile_routines(300).unwrap().len(), 1);
+        let notices = s.mission_mail(occurrence.task_id, 300).unwrap();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0]["body"], "Saved <result>");
+        assert_eq!(notices[0]["from"], "system");
     }
 
     #[test]

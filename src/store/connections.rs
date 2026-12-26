@@ -1666,7 +1666,7 @@ impl Store {
                     c.execute("DELETE FROM agent_connections WHERE connection_id=?1", [connection_id])?;
                     c.execute("DELETE FROM connection_boards WHERE connection_id=?1", [connection_id])?;
                     Self::audit_in(c, "system", "connection.revoke", connection_id, "OAuth refresh token rejected (invalid_grant)")?;
-                    Self::post_system_channel_in(c, workspace_id, "GitHub connection revoked", &format!("Connection {connection_id} was revoked: GitHub rejected its OAuth refresh token."), now_ms())?;
+                    Self::post_system_channel_in(c, workspace_id, "GitHub connection revoked", &format!("Connection {connection_id} was revoked: GitHub rejected its OAuth refresh token."), now_ms(), None)?;
                     Ok(false)
                 });
                 if matches!(stale, Ok(true)) {
