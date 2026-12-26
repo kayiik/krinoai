@@ -76,7 +76,7 @@ function responsible(t) {
 
 // An attempt records no actor and no conversation of its own in the data this page reads, so its card names no
 // one and links to no conversation; the current assignee and conversation live in the item header.
-function attemptEntry(t, a, latest, evidenceCount, many) {
+function attemptEntry(t, a, latest, evidenceCount) {
   const done = a.status === 'succeeded';
   // Only text the attempt itself recorded is attributed to it. Legacy attempt rows are NULL, so the item's own result
   // (the one the Inbox review shows) appears on the latest attempt as the item's result on record, never as the attempt's.
@@ -96,8 +96,17 @@ function attemptEntry(t, a, latest, evidenceCount, many) {
   ];
   return { at: a.ended_at || a.started_at, order: 1, node: () => conversationMessage({
     key: `attempt:${a.id}`, kind: 'attempt', at: a.ended_at || a.started_at,
-    summary: `${many ? `Attempt ${a.attempt_no}. ` : ''}${sentence}`, evidence,
+    summary: sentence, evidence,
     body: done && result && result !== evidence ? result : '', extra: onRecord, details: more }) };
+}
+
+// A quiet divider before each attempt of an item that has more than one. If the item was reopened between the
+// previous attempt and this one, the divider carries the direction it was reopened with.
+function attemptDivider(a, prev, history) {
+  const row = history.filter((r) => r.reopened_at && toMs(r.reopened_at) <= toMs(a.started_at) && (!prev || toMs(r.reopened_at) > toMs(prev.started_at))).pop();
+  const direction = String(row?.reopen_direction || '').trim();
+  const text = !row ? ITEM.attempt(a.attempt_no) : direction ? ITEM.reopenedWith(a.attempt_no, truncate(direction, 120)) : ITEM.reopened(a.attempt_no);
+  return { at: a.started_at, order: 0, node: () => h('div', { class: 'item-divider', role: 'separator', 'data-msg-kind': 'divider', 'data-attempt': String(a.attempt_no) }, h('span', null, text)) };
 }
 
 // A message in the mission's team thread. A system notice is mail the server marks as written by the system
@@ -134,9 +143,13 @@ export function threadEntries(t, attempts, mail) {
   const entries = [];
   const list = attempts?.attempts || [];
   const evidenceCount = (itemPage.detail?.evidence || []).length;
-  list.forEach((a, i) => entries.push(attemptEntry(t, a, i === list.length - 1, evidenceCount, list.length > 1)));
+  const history = attempts?.history || [];
+  list.forEach((a, i) => {
+    if (list.length > 1) entries.push(attemptDivider(a, list[i - 1], history));
+    entries.push(attemptEntry(t, a, i === list.length - 1, evidenceCount));
+  });
   for (const m of mail || []) entries.push(mailEntry(m));
-  entries.push(...acceptanceEntries(attempts?.history || []));
+  entries.push(...acceptanceEntries(history));
   return entries.sort((a, b) => ((toMs(a.at) || 0) - (toMs(b.at) || 0)) || a.order - b.order);
 }
 
