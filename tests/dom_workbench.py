@@ -6188,6 +6188,24 @@ class SessionChatTests(WorkbenchHarness):
         expect(self.page.locator("#sv-pill-pop [data-runtime-pills]")).to_contain_text("Model")
 
 
+    def test_the_reconnecting_banner_shows_only_while_the_stream_is_down(self):
+        self.open("#/session/asst")
+        banner = self.page.locator("#tl-live")
+        def set_live(state, reason=""):
+            self.page.evaluate("([state, reason]) => import('/ui/modules/session.js').then((m) => m.setLive(state, reason))", [state, reason])
+        set_live("on")
+        expect(banner).to_be_hidden()
+        set_live("connecting")
+        expect(banner).to_be_hidden()
+        set_live("ended")
+        expect(banner).to_be_hidden()
+        set_live("off", "Live stream went quiet — retrying.")
+        expect(banner).to_be_visible()
+        expect(banner).to_have_text("Reconnecting…")
+        set_live("on")
+        expect(banner).to_be_hidden()
+
+
 class AnswerFollowUpSettingTests(WorkbenchHarness):
     """#11: the agent setting that makes grouped answers re-ask when unclear, on by default, saved with the agent."""
 

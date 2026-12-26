@@ -49,4 +49,5 @@ jobs:
             dom_workbench.WorkbenchTests.test_replaced_access_request_cannot_submit_old_choice \
             dom_workbench.WorkbenchTests.test_expired_access_request_cannot_be_approved \
             dom_workbench.RoutineDraftTests \
-            dom_workbench.ProjectWorkflowTests
+            dom_workbench.ProjectWorkflowTests \
+            dom_workbench.SessionChatTests
