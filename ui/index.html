@@ -225,10 +225,13 @@
         </details>
         <div id="relay-pairing-hint" class="relay-pairing-hint" hidden>
           <p><strong>Pair a remote machine</strong> — optional. On a Linux x86_64 worker, install krino-relay, copy its TLS certificate through a trusted channel, and keep the pairing key in an environment variable on the desk. Register it with:</p>
+          <details class="technical" id="relay-advanced">
+          <summary>Advanced: pairing command</summary>
           <div class="relay-command">
             <code id="relay-pairing-command">krino machine --name worker-a --url https://127.0.0.1:17879 --tls-cert /trusted/worker-a.pem --secret-env KRINO_WORKER_A_KEY</code>
             <button type="button" class="btn btn-sm" id="btn-copy-relay-pairing">Copy command</button>
           </div>
+          </details>
           <p class="hint" id="relay-pairing-status" role="status"></p>
         </div>
         <div id="runtimes-list" class="stack"></div>
@@ -412,14 +415,6 @@
       </div>
       <div id="project-overview" class="ov" aria-label="Project overview"></div>
       <div class="tab-body project-main" role="tabpanel" id="ppanel-missions" aria-labelledby="ptab-missions">
-        <section class="card panel" aria-labelledby="project-missions-title">
-          <div class="panel-head">
-            <span class="ico-slot" data-ico="task" aria-hidden="true"></span>
-            <h2 id="project-missions-title">Missions</h2>
-            <span class="count-pill" id="project-missions-count"></span>
-          </div>
-          <div id="project-missions"></div>
-        </section>
       </div>
 
       <div class="tab-body project-main" role="tabpanel" id="ppanel-conversations" aria-labelledby="ptab-conversations" hidden>

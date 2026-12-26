@@ -172,7 +172,7 @@ function stateCard(t) {
     if (wb.state === 'failed') {
       if (wb.conflict) lines.push(conflictDetails({ field_name: itemPage.tracker.result_field?.name, result: wb.value, result_clipped: wb.value_clipped }));
       else if (wb.last_error) lines.push(h('p', { class: 'hint', 'data-item': 'writeback-error' }, wb.last_error));
-      const btn = h('button', { type: 'button', class: 'btn btn-sm', 'data-item': 'writeback-retry' }, 'Retry the GitHub update');
+      const btn = h('button', { type: 'button', class: 'btn btn-sm', 'data-item': 'writeback-retry' }, 'Retry GitHub update');
       btn.addEventListener('click', () => act(btn, () => retryWriteback(t.id), retryNote).then((r) => { if (r) { itemPage.lastLoad = 0; loadItem(); } }));
       lines.push(btn);
     }
@@ -192,7 +192,8 @@ function stateCard(t) {
 
 function itemHead(t, code, project, item) {
   const intended = line(t.done_when);
-  return h('div', { class: 'card item-head' },
+  // The item's header is the page header, not a card: one card style per job, and the transcript is the only card.
+  return h('header', { class: 'item-head' },
     h('div', { class: 'item-head-top' },
       h('div', { class: 'task-title-row' }, h('span', { class: 'chip chip-code' }, code), h('h1', { 'data-item': 'title' }, t.title || 'Untitled mission')),
       h('button', { type: 'button', class: 'btn btn-sm btn-quiet', 'data-item': 'manage', onclick: () => openTask(t.id) }, 'Manage this item')),

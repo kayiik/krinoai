@@ -2122,6 +2122,7 @@ a.ov-title:hover { color: var(--accent-text); }
 #view-item .back { margin-bottom: var(--sp-2); }
 #item-detail { gap: var(--sp-3); }
 #item-detail .item-head { padding: var(--sp-4) var(--sp-5); display: grid; gap: var(--sp-2); }
+#item-detail > .item-head { border-bottom: 1px solid var(--border); border-radius: 0; box-shadow: none; background: none; }
 .item-head-top { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--sp-3); }
 .item-head-top .task-title-row { display: flex; align-items: baseline; gap: var(--sp-2); min-width: 0; flex-wrap: wrap; }
 #item-detail .item-head h1 { font-size: var(--fs-h1); line-height: 1.25; overflow-wrap: anywhere; }

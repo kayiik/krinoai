@@ -1,7 +1,5 @@
 import { agentById, plainProgress, desk, ui, details, firstLine, h, icon, inProject, plural, serverNow, sessionById, setSig, sigOf, taskCode, timeEl, toMs, truncate } from './core.js';
-import { INBOX_FILTERS, isLimit, needFolder, needInProject, needKind } from './inbox.js';
 import { isHumanTask, humanAssignee, missionRows, reviewedLead } from './work.js';
-import { setProject } from './shell.js';
 import { COPY, STATUS } from './copy.js';
 import { statusPill } from './components.js';
 
@@ -17,14 +15,17 @@ import { statusPill } from './components.js';
 //   Active          an agent holds it (status active with a live owner conversation), or a person
 //                   marked their own item in progress, or a reviewed workflow run is running
 //   Planned         everything else still open: blocked, queued, unassigned or not started
+// One grouped list: Needs you first (the manager's own action, whatever state the item is in), then Working, Ready for
+// review, Planned and Accepted. A group with no rows is not rendered.
 export const SECTIONS = [
-  { id: 'active', title: 'In progress', empty: 'Nothing is underway right now.' },
-  { id: 'planned', title: 'Planned', empty: 'Nothing is planned.' },
+  { id: 'needs', title: 'Needs you', empty: 'Nothing needs you in this project.' },
+  { id: 'active', title: 'Working', empty: 'Nothing is underway right now.' },
   { id: 'review', title: 'Ready for review', empty: 'Nothing is waiting for your review.' },
+  { id: 'planned', title: 'Planned', empty: 'Nothing is planned.' },
   { id: 'accepted', title: 'Accepted', empty: 'Nothing has been accepted yet.' },
 ];
 
-const SECTION_DEFAULT_OPEN = { active: true, planned: true, review: true, accepted: false };
+const SECTION_DEFAULT_OPEN = { needs: true, active: true, planned: true, review: true, accepted: false };
 const PLANNED_KIND = { queued: 'queued', blocked: 'blocked', failed: 'failed' };
 
 const line = (s, n = 160) => truncate(firstLine(s), n);
@@ -123,10 +124,12 @@ export function statusKindFor(t, item) {
 }
 export const taskStatusKind = (t) => statusKindFor(t, taskItem(t));
 
-const SECTION_KIND = { active: 'working', review: 'review', accepted: 'accepted', planned: 'planned' };
+const SECTION_KIND = { needs: 'needs', active: 'working', review: 'review', accepted: 'accepted', planned: 'planned' };
 const itemKind = (item) => (item.task ? statusKindFor(item.task, item) : item.planned ? PLANNED_KIND[item.planned] || 'planned' : SECTION_KIND[item.section]);
+// The group a row is listed under: an item the manager has to act on is in Needs you, whatever its section.
+export const groupOf = (item) => (item.task && itemKind(item) === 'needs' ? 'needs' : item.section);
 // A row shows a pill when its state is not already what its group says.
-const rowPill = (item) => (item.planned || itemKind(item) !== SECTION_KIND[item.section] ? statusPill(itemKind(item)) : null);
+const rowPill = (item) => (item.planned || itemKind(item) !== SECTION_KIND[groupOf(item)] ? statusPill(itemKind(item)) : null);
 
 // Rows for the project overview. A child task is part of its parent's work, a workflow step is part
 // of its run: neither is an item of its own.
@@ -201,52 +204,6 @@ function plainRunItem(r) {
   return { ...base, section: 'active', sentence: r.status === 'awaiting_human' ? 'Waiting for a person to finish a step.' : 'Running.' };
 }
 
-// Inbox cards that belong to this project, grouped the way the Inbox filters them.
-// Cards whose folder is unknown stay in the scoped Inbox, so the strip counts them apart.
-export function projectNeeds(project) {
-  const all = (desk().needs_you || (desk().grouped_needs || []).flatMap((g) => g.items || [])).filter((n) => !isLimit(n));
-  // An explicit project_id decides alone; cards without one match by their workspace or folder.
-  const mine = all.filter((n) => (n.project_id != null ? n.project_id === project.id
-    : n.workspace_id === project.id || needInProject(n, project, { strict: true })));
-  const unplaced = all.filter((n) => n.project_id == null && n.workspace_id == null && !needFolder(n)).length;
-  const known = INBOX_FILTERS.flatMap((f) => f.kinds || []);
-  const groups = INBOX_FILTERS.filter((f) => f.kinds).map((f) => ({ id: f.id, cards: mine.filter((n) => f.kinds.includes(needKind(n))) }));
-  groups.push({ id: 'other', cards: mine.filter((n) => !known.includes(needKind(n))) });
-  return { groups: groups.filter((g) => g.cards.length), unplaced };
-}
-
-const NEED_COPY = {
-  questions: (n) => `${plural(n, 'question')} for you to answer`,
-  decisions: (n) => `${plural(n, 'decision')} waiting for you`,
-  access: (n) => `${plural(n, 'access request')} to allow or refuse`,
-  other: (n) => `${plural(n, 'other item')} waiting for you`,
-  problems: (n) => `${plural(n, 'problem')} that need${n === 1 ? 's' : ''} a person`,
-};
-const needTitle = (n) => line(n.title || n.headline || n.summary || n.message || n.reason || n.session_name || 'Needs you', 90);
-
-// A private project has no folder to pick, so its Inbox scope lasts for this visit only.
-function openInbox(project) {
-  if (project.managed) ui.inboxScope = project.path;
-  else setProject(project.path);
-}
-
-function needsStrip(project, { groups, unplaced }, waiting = []) {
-  const total = groups.reduce((sum, g) => sum + g.cards.length, 0) + waiting.length;
-  return h('section', { class: 'ov-needs', 'aria-label': 'Needs you', 'data-ov-needs': total },
-    h('div', { class: 'ov-needs-head' }, icon('alert', 'ico-sm'), h('h2', null, 'Needs you'), h('span', { class: 'count-pill' }, String(total))),
-    total
-      ? h('div', { class: 'ov-needs-cards' }, waiting.length ? h('article', { class: 'card ov-need', 'data-need-group': 'waiting' },
-        h('strong', null, `${plural(waiting.length, 'mission')} waiting for you`),
-        h('ul', { class: 'ov-need-list' }, waiting.slice(0, 3).map((i) => h('li', null, h('a', { href: `#/item/${encodeURIComponent(i.id)}` }, i.title)))),
-        waiting.length > 3 ? h('p', { class: 'muted' }, `and ${waiting.length - 3} more`) : null) : null, groups.map((g) => h('article', { class: 'card ov-need', 'data-need-group': g.id },
-        h('strong', null, NEED_COPY[g.id](g.cards.length)),
-        h('ul', { class: 'ov-need-list' }, g.cards.slice(0, 3).map((n) => h('li', null, needTitle(n))),
-          g.cards.length > 3 ? h('li', { class: 'muted' }, `and ${g.cards.length - 3} more`) : null),
-        h('a', { class: 'btn btn-sm', href: '#/inbox', onclick: () => openInbox(project) }, 'Open in Inbox'))))
-      : unplaced ? null : h('p', { class: 'muted' }, 'Nothing needs you in this project.'),
-    unplaced ? h('p', { class: 'hint ov-unplaced' }, `${plural(unplaced, 'more item')} not tied to a project ${unplaced === 1 ? 'is' : 'are'} waiting in the Inbox.`) : null);
-}
-
 function row(item) {
   const title = item.href
     ? h('a', { class: 'ov-title', href: item.href }, item.title)
@@ -269,7 +226,9 @@ function section(def, items, project, earlier = 0) {
   const key = `ov:${project.id}:${def.id}`;
   const summary = [h('strong', null, def.title), ' ', h('span', { class: 'count-pill', 'data-ov-count': def.id }, String(items.length))];
   const body = items.length ? h('ul', { class: 'ov-rows' }, items.map(row)) : h('p', { class: 'muted' }, def.id === 'accepted' && earlier ? `No current accepted result. ${plural(earlier, 'mission')} had an earlier result accepted, which stays on record.` : def.empty);
-  return details(key, SECTION_DEFAULT_OPEN[def.id], 'ov-section', summary, body);
+  const el = details(key, SECTION_DEFAULT_OPEN[def.id], 'ov-section', summary, body);
+  el.dataset.ovGroup = def.id;
+  return el;
 }
 
 // Rows the project overview lists: missions and ordinary workflow runs together, so every count and label
@@ -282,25 +241,23 @@ export const openItemCount = (project, missions) => overviewItems(missions, proj
 
 // The header counts and the overview groups come from the same projection, so they cannot disagree.
 export function inProgressCount(project, missions) {
-  return overviewItems(missions, projectRuns(project)).items.filter((i) => i.section === 'active').length;
+  return overviewItems(missions, projectRuns(project)).items.filter((i) => groupOf(i) === 'active').length;
 }
 
 export function renderProjectOverview(box, project, missions) {
   const { items, cancelled, finished } = overviewItems(missions, (desk().workflow_runs || []).filter((r) => r.workspace_id === project.id));
-  const needs = projectNeeds(project);
-  const { groups } = needs;
-  const by = (id) => items.filter((i) => i.section === id);
-  // Items the shared status mapping says need the manager, minus those an Inbox card already covers.
-  const carded = new Set(groups.flatMap((g) => g.cards.map((n) => String(n.task_id))));
-  const waiting = items.filter((i) => i.task && itemKind(i) === 'needs' && !carded.has(String(i.id)));
+  const by = (id) => items.filter((i) => groupOf(i) === id);
+  const earlier = missions.filter((m) => m.acceptance?.reopened && !m.acceptance?.accepted).length;
   // A row's state can change with its conversation's state alone, so every conversation's state is part of the signature.
-  const sig = sigOf(project.id, items, waiting.length, groups.map((g) => [g.id, g.cards.map((n) => [needKind(n), needTitle(n)])]), cancelled, finished, needs.unplaced, (desk().workflow_runs || []).map((r) => [r.id, r.status, r.updated_at]),
+  const sig = sigOf(project.id, items, cancelled, finished, (desk().workflow_runs || []).map((r) => [r.id, r.status, r.updated_at]),
     (desk().sessions || []).map((s) => [s.id, s.state, s.waiting]));
   if (!setSig(box, sig)) return;
   // replaceChildren turns a null argument into the text "null", so drop the absent parts.
+  // Only groups with rows are drawn, except Accepted when an earlier result still needs saying.
+  const shown = SECTIONS.filter((s) => by(s.id).length || (s.id === 'accepted' && earlier));
   box.replaceChildren(...[
-    needsStrip(project, needs, waiting),
-    h('div', { class: 'ov-sections' }, SECTIONS.map((s) => section(s, by(s.id), project, missions.filter((m) => m.acceptance?.reopened && !m.acceptance?.accepted).length))),
+    items.length ? h('div', { class: 'ov-sections' }, shown.map((s) => section(s, by(s.id), project, earlier)))
+      : h('p', { class: 'muted ov-empty' }, 'No missions in this project yet.'),
     finished.length ? h('p', { class: 'hint ov-finished' }, `${plural(finished.length, 'workflow run')} finished, with no review asked for: `,
       finished.slice(0, 5).map((r, i) => [i ? ', ' : '', h('a', { href: `#/workflow-run/${encodeURIComponent(r.id)}` }, r.title)]),
       finished.length > 5 ? ` and ${finished.length - 5} more` : '') : null,
