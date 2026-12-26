@@ -5982,5 +5982,146 @@ class AnswerFollowUpSettingTests(WorkbenchHarness):
         expect(self.page.locator("#conn")).to_have_attribute("data-state", "live")
         expect(self.page.locator("#ae-form").get_by_label("Ask again when an answer is unclear", exact=True)).not_to_be_checked()
 
+class GitHubProjectsSetupTests(WorkbenchHarness):
+    """GitHub Projects setup in the UI: map a board, choose the Result field, link an item, and plain refusals."""
+
+    SENTENCE = ("This connection can’t write to that board. Ask the board owner for write access or choose another connection.")
+    BOARDS = [{"project_id": "PVT_1", "number": 7, "title": "Pilot", "url": "https://github.com/users/octo/projects/7"},
+              {"project_id": "PVT_2", "number": 8, "title": "Roadmap", "url": "https://github.com/users/octo/projects/8"}]
+    FIELDS = [{"id": "PVTF_t", "name": "Result", "data_type": "TEXT", "usable": True},
+              {"id": "PVTF_s", "name": "Status", "data_type": "SINGLE_SELECT", "usable": False}]
+
+    def mapped(self, result_field=None):
+        board = {"project_id": "PVT_1", "owner": "octo", "number": 7, "title": "Pilot",
+                 "url": "https://github.com/users/octo/projects/7", "draft_only": False,
+                 "reverify_required": False, "result_field": result_field}
+        return {**self.conn, "board": board}
+
+    def setUp(self):
+        super().setUp()
+        self.desk["settings"].update(onboarding_state="applied", agent_seeding="starters")
+        self.conn = {"auth_kind": "oauth", "repos": [], "workspace_id": 1, "id": "c1", "display_name": "Live one",
+                     "account_login": "octo", "status": "active", "last_verified_at": STAMP, "board": None}
+        self.api_get["/api/connections"] = (200, {"connections": [self.conn]})
+        self.api_get["/api/connections/c1"] = (200, {"connection": self.conn, "agents": []})
+        self.api_get["/api/connections/c1/boards"] = (200, {"boards": self.BOARDS})
+        self.api_get["/api/connections/c1/board/fields"] = (200, {"fields": self.FIELDS})
+        self.api_get["/api/connections/c1/board/items"] = (200, {"items": [
+            {"id": "PVTI_1", "type": "DRAFT_ISSUE", "content_type": "DraftIssue", "title": "Write the launch note"},
+            {"id": "PVTI_2", "type": "ISSUE", "content_type": "Issue", "title": "Fix the importer"}], "truncated": False})
+        self.api_get["/api/addons"] = (200, {"available": [], "addons": []})
+        self.task = {"id": 5, "code": "T-5", "title": "Launch note", "status": "done", "workspace": "C:\\w", "ready": False,
+                     "waiting_on": [], "parent_id": None, "owner_session": None, "auto": False, "reviewed": False, "criteria": [],
+                     "latest_verdict": None, "agent_id": "coder", "agent_name": "Coder", "brief": "", "done_when": "A launch note is published",
+                     "updated_at": STAMP, "acceptance": {"accepted": False, "accepted_by": None, "accepted_at": None, "accepted_outcome": None,
+                                                         "latest_verdict": None, "reopened": False, "earlier_accepted_outcome": None,
+                                                         "attempt_count": 0, "history_count": 0, "latest_attempt": None}}
+        self.desk["tasks"] = [self.task]
+        self.desk["agents"].append({"id": "coder", "name": "Coder", "role": "Engineer"})
+        self.desk["needs_you"] = []
+        self.desk["grouped_needs"] = []
+        self.api_get["/api/tasks/5"] = (200, {"task": self.task, "subtasks": [], "messages": [], "evidence": []})
+        self.api_get["/api/tasks/5/attempts"] = (200, {"task_id": 5, "attempt_count": 0, "history": [], "latest_attempt": None, "attempts": []})
+        self.api_get["/api/tasks/5/tracker"] = (200, {"tracker": {"linked": False}})
+
+    def open_connection(self):
+        self.api_get["/api/connections"] = (200, {"connections": [self.conn]})
+        self.api_get["/api/connections/c1"] = (200, {"connection": self.conn, "agents": []})
+        self.open("#/connections")
+        self.page.locator("#connections-list article.card").filter(has_text="Live one").get_by_role("button", name="Details").click()
+        return self.page.locator('[data-board-setup="c1"]')
+
+    def test_map_a_board_from_the_boards_the_connection_can_see(self):
+        section = self.open_connection()
+        select = section.locator("select[name=board]")
+        expect(select.locator("option")).to_have_count(3)
+        select.select_option("PVT_2")
+        self.api_post["/api/connections/c1/board"] = {"connection": self.mapped(), "board": {}}
+        section.get_by_role("button", name="Link this board", exact=True).click()
+        self.assertEqual(self.bodies["/api/connections/c1/board"], {"project_id": "PVT_2"})
+        expect(section.locator("[data-board-linked]")).to_contain_text("Pilot")
+        expect(section.locator("[data-board-linked]")).to_contain_text("#7")
+
+    def test_choose_the_result_field_from_the_board_text_fields(self):
+        self.conn = self.mapped()
+        section = self.open_connection()
+        expect(section.locator("[data-result-field]")).to_have_text("No Result field chosen yet.")
+        select = section.locator("select[name=result_field]")
+        expect(select.locator("option")).to_have_count(2)
+        expect(select.locator("option", has_text="Status")).to_have_count(0)
+        select.select_option("PVTF_t")
+        self.api_post["/api/connections/c1/board/result-field"] = {"result_field": {
+            "connection_id": "c1", "project_id": "PVT_1", "field_id": "PVTF_t", "field_name": "Result"}}
+        section.get_by_role("button", name="Save Result field").click()
+        self.assertEqual(self.bodies["/api/connections/c1/board/result-field"], {"field_id": "PVTF_t"})
+        expect(section.locator("[data-result-field]")).to_have_text("Results are written to “Result”.")
+
+    def test_link_an_item_from_the_more_menu(self):
+        self.conn = self.mapped()
+        self.api_get["/api/connections"] = (200, {"connections": [self.conn]})
+        self.api_post["/api/tasks/5/tracker"] = {"tracker": {"linked": True, "connection_id": "c1", "item_id": "PVTI_2"}}
+        self.open("#/item/5")
+        self.page.locator('[data-item="more"] summary').click()
+        self.page.get_by_role("menuitem", name="Link to GitHub item").click()
+        dialog = self.page.locator("#task-github-link")
+        expect(dialog).to_be_visible()
+        dialog.locator("select[name=connection]").select_option("c1")
+        expect(dialog.locator("select[name=item] option")).to_have_count(3)
+        dialog.locator("select[name=item]").select_option("PVTI_2")
+        dialog.get_by_role("button", name="Link item", exact=True).click()
+        self.assertEqual(self.bodies["/api/tasks/5/tracker"], {"connection_id": "c1", "item_id": "PVTI_2"})
+        expect(dialog).not_to_be_visible()
+
+    def test_a_refused_item_link_shows_the_plain_sentence_and_keeps_the_code_under_details(self):
+        self.conn = self.mapped()
+        self.api_get["/api/connections"] = (200, {"connections": [self.conn]})
+        self.api_errors["/api/tasks/5/tracker"] = (409, "TRACKER_ITEM_TAKEN", "Another task tracks that item")
+        self.open("#/item/5")
+        self.page.locator('[data-item="more"] summary').click()
+        self.page.get_by_role("menuitem", name="Link to GitHub item").click()
+        dialog = self.page.locator("#task-github-link")
+        dialog.locator("select[name=connection]").select_option("c1")
+        expect(dialog.locator("select[name=item] option")).to_have_count(3)
+        dialog.locator("select[name=item]").select_option("PVTI_1")
+        dialog.get_by_role("button", name="Link item", exact=True).click()
+        notice = dialog.locator('[data-refusal="TRACKER_ITEM_TAKEN"]')
+        expect(notice.locator("[data-refusal-text]")).to_have_text("Another task already tracks that GitHub item. Choose a different item.")
+        self.assertNotIn("TRACKER_ITEM_TAKEN", notice.inner_text())
+        expect(notice.locator("[data-refusal-code]")).not_to_be_visible()
+        notice.get_by_text("Details").click()
+        expect(notice.locator("[data-refusal-code]")).to_have_text("TRACKER_ITEM_TAKEN")
+
+    def test_a_refused_board_mapping_shows_the_plain_sentence_not_the_code(self):
+        section = self.open_connection()
+        expect(section.locator("select[name=board] option")).to_have_count(3)
+        section.locator("select[name=board]").select_option("PVT_1")
+        self.api_errors["/api/connections/c1/board"] = (403, "BOARD_ACCESS_DENIED", "Board write was refused")
+        section.get_by_role("button", name="Link this board", exact=True).click()
+        notice = section.locator('[data-refusal="BOARD_ACCESS_DENIED"]')
+        expect(notice.locator("[data-refusal-text]")).to_have_text(self.SENTENCE)
+        self.assertNotIn("BOARD_ACCESS_DENIED", notice.inner_text())
+        expect(notice.locator("[data-refusal-code]")).not_to_be_visible()
+        notice.get_by_text("Details").click()
+        expect(notice.locator("[data-refusal-code]")).to_have_text("BOARD_ACCESS_DENIED")
+        expect(notice).to_contain_text("Board write was refused")
+
+    def test_every_refusal_code_the_backend_returns_has_a_plain_sentence(self):
+        root = pathlib.Path(__file__).resolve().parents[1]
+        codes = set()
+        for rel in ["src/store/board.rs", "src/store/tracker.rs", "src/web/tracker.rs", "src/store/connections.rs", "src/github/mod.rs"]:
+            text = (root / rel).read_text(encoding="utf-8")
+            cut = text.find("#[cfg(test)]\nmod tests")
+            if cut != -1:
+                text = text[:cut]
+            codes.update(re.findall(r'(?:board_err|Error::new)\(\s*[^,()]+,\s*"([A-Z][A-Z_]*[A-Z])"', text))
+            codes.update(re.findall(r'\b[45]\d\d,\s*"([A-Z][A-Z_]*[A-Z])"', text))
+        self.assertIn("BOARD_ACCESS_DENIED", codes, "the code scan found the board refusals")
+        copy_src = (root / "ui/modules/copy.js").read_text(encoding="utf-8")
+        table = copy_src[copy_src.index("export const REFUSAL = {"):]
+        table = table[:table.index("\n};")]
+        entries = dict(re.findall(r"^\s+([A-Z][A-Z_]*[A-Z]): '([^']+)',$", table, re.M))
+        self.assertEqual(sorted(codes - set(entries)), [], "backend refusal codes with no plain sentence in copy.js")
+        self.assertTrue(all(len(v) > 20 and "_" not in v for v in entries.values()), "every sentence reads as plain words")
+
 if __name__ == "__main__":
     unittest.main()

@@ -20,6 +20,7 @@ use crate::github;
 
 const Q_BOARD: &str = "query($id:ID!){node(id:$id){__typename ... on ProjectV2{id number title url viewerCanUpdate owner{__typename ... on User{login} ... on Organization{login}} items(first:1){totalCount}}}}";
 const Q_ITEMS: &str = "query($id:ID!,$cursor:String){node(id:$id){__typename ... on ProjectV2{id items(first:100,after:$cursor){pageInfo{hasNextPage endCursor} nodes{id type content{__typename ... on DraftIssue{title} ... on Issue{title url} ... on PullRequest{title url}}}}}}}";
+const Q_OWNER_BOARDS: &str = "query($login:String!){repositoryOwner(login:$login){... on ProjectV2Owner{projectsV2(first:50){nodes{id number title url}}}}}";
 pub(super) const Q_ITEM: &str = "query($id:ID!){node(id:$id){__typename ... on ProjectV2Item{id type project{id} content{__typename ... on DraftIssue{title} ... on Issue{title url} ... on PullRequest{title url}}}}}";
 
 /// Scopes that a board-only grant needs. Anything else in the
@@ -109,7 +110,18 @@ pub(super) fn content_title(item: &Value) -> Value {
 }
 
 pub(super) fn board_json_in(c: &Connection, id: &str) -> Result<Value> {
-    Ok(board_row_in(c, id)?.map(|b| b.to_json()).unwrap_or(Value::Null))
+    let Some(board) = board_row_in(c, id)? else { return Ok(Value::Null) };
+    let mut json = board.to_json();
+    // The designated Result field, read back so the UI can show what is chosen.
+    let field: Option<(String, String)> = c
+        .query_row(
+            "SELECT field_id,field_name FROM connection_board_fields WHERE connection_id=?1 AND project_id=?2",
+            params![id, board.project_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    json["result_field"] = field.map(|(field_id, name)| json!({"field_id": field_id, "name": name})).unwrap_or(Value::Null);
+    Ok(json)
 }
 
 
@@ -522,6 +534,28 @@ impl Store {
         }
         Ok(content_title(node))
     }
+
+    /// The GitHub Projects boards the connection's account owns, so a
+    /// board can be chosen for mapping. Read only; nothing is mapped.
+    pub fn connection_boards(&self, id: &str) -> Result<Vec<Value>> {
+        let row = self.connection(id)?;
+        if row.status != "active" {
+            return Err(board_err(409, "CONNECTION_NOT_GRANTED", format!("Connection {id} is {}", row.status)));
+        }
+        let login = row
+            .account_login
+            .clone()
+            .filter(|l| !l.trim().is_empty())
+            .ok_or_else(|| board_err(409, "CONNECTION_IDENTITY_UNBOUND", "This connection has no verified account yet; test it first"))?;
+        let token = self.github_token(id)?;
+        let data = github::graphql(&token, Q_OWNER_BOARDS, json!({"login": login}))?;
+        let nodes = data["repositoryOwner"]["projectsV2"]["nodes"].as_array().cloned().unwrap_or_default();
+        Ok(nodes
+            .iter()
+            .filter(|n| n["id"].as_str().is_some_and(|i| valid_node_id(i, "PVT_")))
+            .map(|n| json!({"project_id": n["id"], "number": n["number"], "title": n["title"], "url": n["url"]}))
+            .collect())
+    }
 }
 
 #[cfg(test)]
@@ -657,6 +691,13 @@ mod tests {
                     }
                     let q = body["query"].as_str().unwrap_or("");
                     let id = body["variables"]["id"].as_str().unwrap_or("");
+                    if q.contains("repositoryOwner") {
+                        let nodes = json!([
+                            {"id": BOARD, "number": 7, "title": "Pilot", "url": "https://github.com/orgs/octo/projects/7"},
+                            {"id": "PVT_other", "number": 8, "title": "Other", "url": "https://github.com/orgs/octo/projects/8"},
+                            {"id": "not-a-board", "number": 9, "title": "Bad", "url": ""}]);
+                        return Resp::json(200, json!({"data": {"repositoryOwner": {"projectsV2": {"nodes": nodes}}}}));
+                    }
                     if !q.contains("ProjectV2Item{") && !q.contains("first:100") {
                         if let Some(g) = &k.gate {
                             g.pass("graphql");
@@ -709,6 +750,20 @@ mod tests {
     }
 
     #[test]
+    fn a_connection_lists_its_account_boards_without_mapping_any() {
+        let (s, d) = crate::store::test_store();
+        let id = oauth_conn(&s, &d);
+        let m = mock(knobs(true));
+        let boards = s.connection_boards(&id).unwrap();
+        assert_eq!(boards.len(), 2, "a malformed board id is dropped");
+        assert_eq!(boards[0]["project_id"], BOARD);
+        assert_eq!(boards[0]["title"], "Pilot");
+        assert_eq!(boards[1]["number"], 8);
+        assert!(s.connection_public_json(&id).unwrap()["board"].is_null(), "listing maps nothing");
+        assert!(!m.calls().iter().any(|c| c.body.contains("mutation")));
+    }
+
+    #[test]
     fn mapping_verifies_by_permission_never_mutates_and_never_leaks_tokens() {
         let (s, d) = crate::store::test_store();
         let id = oauth_conn(&s, &d);
@@ -716,6 +771,7 @@ mod tests {
         let board = s.map_connection_board(&id, &json!({"project_id": BOARD, "draft_only": true}), "op").unwrap();
         assert_eq!(board["title"], "Pilot");
         assert_eq!(board["owner"], "octo");
+        assert!(board["result_field"].is_null(), "no Result field is chosen at mapping");
         assert_eq!(board["draft_only"], true);
         assert_eq!(board["verification"]["read"], true);
         assert_eq!(board["verification"]["write"], "verified_by_permission");
