@@ -174,7 +174,7 @@ function stateCard(t) {
     if (wb.state === 'failed') {
       if (wb.conflict) lines.push(conflictDetails({ field_name: itemPage.tracker.result_field?.name, result: wb.value, result_clipped: wb.value_clipped }));
       else if (wb.last_error) lines.push(h('p', { class: 'hint', 'data-item': 'writeback-error' }, wb.last_error));
-      const btn = h('button', { type: 'button', class: 'btn btn-sm', 'data-item': 'writeback-retry' }, 'Retry the GitHub update');
+      const btn = h('button', { type: 'button', class: 'btn btn-sm', 'data-item': 'writeback-retry' }, 'Retry GitHub update');
       btn.addEventListener('click', () => act(btn, () => retryWriteback(t.id), retryNote).then((r) => { if (r) { itemPage.lastLoad = 0; loadItem(); } }));
       lines.push(btn);
     }

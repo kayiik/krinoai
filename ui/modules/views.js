@@ -1015,7 +1015,7 @@ export function projectCard(project) {
     logical ? renameControl({ ws: project.id }, name, loadProjects) : null,
     project.about ? h('p', { class: 'project-about' }, truncate(firstLine(project.about), 240))
       : logical && objectiveOf({ ws: project.id }) ? null : h('p', { class: 'project-about' }, 'No description yet.'),
-    h('div', { class: 'project-counts' }, h('span', null, plural(openItemCount(project, projectTasks(project)), 'open item')), h('span', null, `${inProgressCount(project, projectTasks(project))} in progress`)),
+    h('div', { class: 'project-counts' }, h('span', null, plural(openItemCount(project, projectTasks(project)), 'open item')), h('span', null, `${inProgressCount(project, projectTasks(project))} working`)),
     // The folder is a technical detail: it stays one click away instead of leading the card.
     logical ? null : h('details', { class: 'project-tech' }, h('summary', null, 'Folder'), h('p', { class: 'project-folder mono' }, project.path)));
 }
@@ -1056,7 +1056,7 @@ export function enterProject(id, tab) {
   projectPage.id = id;
   projectPage.title = 'Project';
   applyRequestedTab();
-  for (const selector of ['#project-head', '#project-overview', '#project-missions', '#project-workflows', '#project-workflow-runs', '#project-conversation-directory', '#project-channel', '#project-messages', '#project-memory']) {
+  for (const selector of ['#project-head', '#project-overview', '#project-workflows', '#project-workflow-runs', '#project-conversation-directory', '#project-channel', '#project-messages', '#project-memory']) {
     const box = $(selector);
     box.replaceChildren();
     box.dataset.sig = '';
@@ -1165,7 +1165,7 @@ export function renderProject() {
             project.managed ? renameControl({ ws: project.id }, projectPage.title, loadProject) : null),
           h('button', { type: 'button', class: 'btn btn-sm', onclick: () => openNewWork(project.path) }, icon('plus'), 'New mission')),
         project.about ? md(project.about) : objective ? null : h('p', { class: 'muted' }, 'No description yet.'),
-        h('div', { class: 'project-counts' }, h('span', null, plural(openCount, 'open item')), h('span', null, `${underway} in progress`)),
+        h('div', { class: 'project-counts' }, h('span', null, plural(openCount, 'open item')), h('span', null, `${underway} working`)),
         h('div', { class: 'project-tech-row' }, project.managed ? null : h('details', { class: 'project-tech' }, h('summary', null, 'Folder'),
           h('p', { class: 'project-folder mono' }, project.path)), projectDirsEditor(project))));
     }
@@ -1176,11 +1176,6 @@ export function renderProject() {
     reconcile($('#project-queues'), (desk().standing_queues || []).filter((l) => l.project_id === project.id && l.paused).map((l) => ({
       key: `lane:${l.agent_id}`, sig: sigOf(l), render: () => queueItem(l), // copy-lint: technical
     })));
-    const missions = missionRows(data.missions);
-    $('#project-missions-count').textContent = String(missions.length);
-    reconcile($('#project-missions'), missions.length
-      ? [{ key: 'missions', sig: sigOf(missions, missions.filter((m) => m.run_id).map((m) => [reviewedLead(m), reviewedStage(m), boardStatus(m)])), render: () => h('ul', { class: 'mini-rows' }, missions.map(missionRow)) }]
-      : [{ key: 'empty', sig: 'empty', render: () => h('p', { class: 'muted' }, 'No missions in this project yet.') }]);
     renderProjectOverview($('#project-overview'), project, data.missions || []);
     renderMailFeed($('#project-channel'), data.channel || [], 'No channel posts yet. Share a note above.');
     renderMailFeed($('#project-messages'), data.messages || [], 'No direct messages yet.', true);
