@@ -3,6 +3,9 @@ use super::*;
 
 const ID_MAX: usize = 64;
 
+/// Added to a grouped answer when the agent's "Ask again when an answer is unclear" setting is on (#11).
+pub const FOLLOW_UP_NOTE: &str = "If any answer is incomplete or ambiguous, ask a follow-up question instead of assuming. Items marked delegated or skipped are not ambiguous.";
+
 fn valid_id(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= ID_MAX
@@ -131,7 +134,7 @@ impl QuestionSet {
                     .map(|s| format!("; your assumption stands: {s}"))
                     .unwrap_or_default()
             ),
-            "agent" => "left to you: choose, and say why".into(),
+            "agent" => "delegated to you (Let the agent decide): choose, and say why".into(),
             _ => format!(
                 "skipped, NOT decided{}; it is asked again when you publish the next round",
                 q.body["assumption"]
@@ -357,6 +360,14 @@ impl Store {
         })?;
         self.notify();
         Ok(text)
+    }
+
+    /// Whether the session's agent asks again about unclear answers (#11). Sessions without an agent keep the default.
+    pub fn session_follow_up_on_unclear_answers(&self, session: &str) -> Result<bool> {
+        match self.session(session)?.agent_id {
+            Some(agent) => Ok(self.agent(&agent)?.follow_up_on_unclear_answers),
+            None => Ok(true),
+        }
     }
 
     pub fn read_answers(&self, session: &str, set_id: &str, round: Option<i64>) -> Result<String> {
@@ -668,6 +679,8 @@ mod tests {
         let text = publish(&s, "S1", None);
         let id = text.split_whitespace().find(|w| w.starts_with("qs_")).unwrap().trim_end_matches(',').to_owned();
         assert!(text.contains("Stop now"));
+        // No agent on the session: the grouped-answer follow-up stays on.
+        assert!(s.session_follow_up_on_unclear_answers("S1").unwrap());
         assert!(s.read_answers("S2", &id, None).is_err());
         let set = s
             .answer_round(&id, &[json!({"question_id": "q1", "kind": "choice", "choice_id": "a"})])

@@ -31,9 +31,11 @@ pub struct AgentRow {
     /// Attached add-on ids.
     pub addons: Vec<String>,
     pub allowed_dirs: Vec<String>,
+    /// Re-ask (rather than assume) when a grouped answer is incomplete or ambiguous.
+    pub follow_up_on_unclear_answers: bool,
 }
 
-const AGENT_COLS: &str = "a.id,a.name,a.role,a.instructions,a.tool,a.model,a.permissions,a.mode,a.workspace_id,w.path,a.mcp_off,a.builtin,a.archived,a.created_at,a.updated_at,COALESCE(a.allowed_dirs,'[]')";
+const AGENT_COLS: &str = "a.id,a.name,a.role,a.instructions,a.tool,a.model,a.permissions,a.mode,a.workspace_id,w.path,a.mcp_off,a.builtin,a.archived,a.created_at,a.updated_at,COALESCE(a.allowed_dirs,'[]'),a.follow_up_on_unclear_answers";
 
 fn agent_row(r: &rusqlite::Row) -> rusqlite::Result<AgentRow> {
     Ok(AgentRow {
@@ -55,6 +57,7 @@ fn agent_row(r: &rusqlite::Row) -> rusqlite::Result<AgentRow> {
         addons: vec![],
         allowed_dirs: serde_json::from_str(&r.get::<_, String>(15)?)
             .map_err(|e| rusqlite::Error::FromSqlConversionFailure(15, rusqlite::types::Type::Text, Box::new(e)))?,
+        follow_up_on_unclear_answers: r.get::<_, i64>(16)? != 0,
     })
 }
 
@@ -80,6 +83,7 @@ impl AgentRow {
             "project": self.project, "project_id": self.workspace_id, "mcp_off": self.mcp_off, "addons": self.addons,
             "builtin": self.builtin, "archived": self.archived,
             "allowed_dirs": self.allowed_dirs,
+            "follow_up_on_unclear_answers": self.follow_up_on_unclear_answers,
             "created_at": rfc3339(self.created_at), "updated_at": rfc3339(self.updated_at),
             "working": working, "missions_open": missions_open,
         })
@@ -422,6 +426,9 @@ impl Store {
                 .map_err(|_| bad("allowed_dirs must be a list of directory paths"))?;
             let dirs = canonical_dirs(&dirs)?;
             c.execute("UPDATE agents SET allowed_dirs=?2 WHERE id=?1", params![id,serde_json::to_string(&dirs)?])?;
+        }
+        if let Some(on) = v.get("follow_up_on_unclear_answers").and_then(Value::as_bool) {
+            c.execute("UPDATE agents SET follow_up_on_unclear_answers=?2 WHERE id=?1", params![id, on as i64])?;
         }
         if let Some(name) = v.get("name").and_then(Value::as_str) {
             let name = agent_name(name)?;
@@ -1183,5 +1190,18 @@ mod tests {
         for id in [GENERAL, "krino-general-skills", "krino-general-skills-2"] {
             assert!(!s.addon(id).unwrap().builtin);
         }
+    }
+
+    #[test]
+    fn follow_up_on_unclear_answers_defaults_on_and_saves_with_the_agent() {
+        let (s, d) = test_store();
+        s.ensure_builtins("copilot", &d.path().join("assistant")).unwrap();
+        let a = s.create_agent(&json!({"name": "Desk Helper"}), "operator").unwrap();
+        assert!(a.follow_up_on_unclear_answers);
+        assert_eq!(a.to_json(0, 0)["follow_up_on_unclear_answers"], json!(true));
+        let off = s.update_agent(&a.id, &json!({"follow_up_on_unclear_answers": false}), "operator").unwrap();
+        assert!(!off.follow_up_on_unclear_answers);
+        assert!(!s.agent(&a.id).unwrap().follow_up_on_unclear_answers);
+        assert!(s.update_agent(&a.id, &json!({"follow_up_on_unclear_answers": true}), "operator").unwrap().follow_up_on_unclear_answers);
     }
 }

@@ -901,7 +901,13 @@ fn dispatch(app: &Shared, me: &SessionRow, name: &str, args: &Value, native_run:
             event(app, &me.id, "krino.questions", json!({"action": "published", "title": args["title"], "count": n}));
             Out::Text(text)
         }
-        "read_answers" => Out::Text(store.read_answers(&me.id, req_str(args, "setId")?, args["round"].as_i64())?),
+        "read_answers" => {
+            let mut text = store.read_answers(&me.id, req_str(args, "setId")?, args["round"].as_i64())?;
+            if store.session_follow_up_on_unclear_answers(&me.id)? {
+                text.push_str(&format!("\n{FOLLOW_UP_NOTE}"));
+            }
+            Out::Text(text)
+        }
         "settle_questions" => {
             let text = store.settle_questions(&me.id, req_str(args, "setId")?, req_str(args, "summary")?, req_str(args, "brief")?)?;
             event(app, &me.id, "krino.questions", json!({"action": "settled", "set_id": args["setId"]}));

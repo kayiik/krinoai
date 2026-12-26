@@ -5734,5 +5734,29 @@ class FoundationsTests(WorkbenchHarness):
                                  "Failed", "Accepted", "Cancelled", "Planned"])
 
 
+class AnswerFollowUpSettingTests(WorkbenchHarness):
+    """#11: the agent setting that makes grouped answers re-ask when unclear, on by default, saved with the agent."""
+
+    def setUp(self):
+        super().setUp()
+        self.coder = {"id": "coder", "name": "Coder", "role": "Codes", "mode": "fresh", "tool": "copilot",
+                      "permissions": "guarded", "follow_up_on_unclear_answers": True}
+        self.desk["agents"].append(self.coder)
+        self.api_get["/api/agents/coder"] = (200, {"agent": self.coder, "preview": {}, "missions": [], "sessions": []})
+
+    def test_ask_again_toggle_defaults_on_and_persists_when_switched_off(self):
+        self.open("#/agents/coder")
+        form = self.page.locator("#ae-form")
+        toggle = form.get_by_label("Ask again when an answer is unclear", exact=True)
+        expect(toggle).to_be_checked()
+        toggle.uncheck()
+        form.get_by_role("button", name="Save", exact=True).click()
+        self.assertEqual(self.bodies["/api/agents/coder"], {"follow_up_on_unclear_answers": False})
+        # The server keeps the value; a fresh load shows it switched off.
+        self.coder["follow_up_on_unclear_answers"] = False
+        self.page.reload()
+        expect(self.page.locator("#conn")).to_have_attribute("data-state", "live")
+        expect(self.page.locator("#ae-form").get_by_label("Ask again when an answer is unclear", exact=True)).not_to_be_checked()
+
 if __name__ == "__main__":
     unittest.main()

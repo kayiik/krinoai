@@ -153,6 +153,15 @@ When a `guarded` agent needs access outside its assigned workspace, it calls
 - Agents inspect their own decision via `krino-read_approval` (bound to their conversation and
   mission assignment).
 
+## Grouped answers
+
+When you answer a round of questions, the agent gets your answers as one message. Each agent has
+the setting **Ask again when an answer is unclear** (Agents → the agent → *Answers*), on by default.
+While it is on, the message tells the agent to ask a follow-up question when an answer is incomplete
+or ambiguous instead of assuming. Items you left to the agent ("Let the agent decide") and items you
+skipped are labelled as such and are not treated as ambiguous. Turn the setting off to have the agent
+proceed on its own reading of any answer.
+
 ## Mission Watches
 
 Opt in to **Watch with assistant** (`watch_assistant: true` or `POST /api/watches`) when creating a
