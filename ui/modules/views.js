@@ -2656,6 +2656,12 @@ export function agentForm(base, isNew) {
           h('span', { class: 'ap-name' }, h('b', null, ad.name || ad.id), kindBadge(ad.kind), ad.version ? h('span', { class: 'faint mono' }, ver(ad.version)) : null),
           h('span', { class: 'ap-desc' }, addonSummary(ad))))))
       : h('p', { class: 'hint' }, 'The library is empty. ', h('a', { href: '#/addons' }, 'Add an add-on'), ' first.'));
+  // #11: re-ask on an unclear grouped answer, instead of finishing on an assumption. On unless switched off.
+  const followUpField = h('fieldset', { class: 'field' }, h('legend', null, 'Answers'),
+    h('label', { class: 'check' },
+      h('input', { type: 'checkbox', name: 'follow_up_on_unclear_answers', checked: v.follow_up_on_unclear_answers !== false }),
+      h('span', null, 'Ask again when an answer is unclear')),
+    h('p', { class: 'hint' }, 'If a grouped answer is incomplete or ambiguous, the agent asks a follow-up question instead of assuming.'));
   const mcpOffField = h('label', { class: 'field' }, lbl('Your MCP servers this agent shouldn’t get', 'comma-separated'),
     h('input', { name: 'mcp_off', value: (v.mcp_off || []).join(', '), autocomplete: 'off', spellcheck: 'false', placeholder: 'For example: github, playwright' }));
   // GitHub connections are scoped to the agent's home project: no
@@ -2711,6 +2717,7 @@ export function agentForm(base, isNew) {
           MODE_LABEL[m],
           builtin && m === 'standing' ? modeHint(v) : MODE_HINT[m],
           (v.mode || 'fresh') === m, builtin)))),
+      followUpField,
       h('label', { class: 'field' }, lbl('Home project', 'optional'),
         h('input', { name: 'project', value: wsPath(v.project), list: 'ws-options', autocomplete: 'off', spellcheck: 'false', disabled: builtin, placeholder: 'None: you pick a folder for each mission' }))),
     sec('What it can use',
@@ -2756,6 +2763,7 @@ export function collectAgent(f, base) {
     project: val('project') || null,
     mcp_off: val('mcp_off').split(/[,;\n]/).map((x) => x.trim()).filter(Boolean),
     allowed_dirs: directoryLines(val('allowed_dirs')),
+    follow_up_on_unclear_answers: !!f.querySelector('input[name="follow_up_on_unclear_answers"]')?.checked,
     // Add-ons missing from the library stay attached; this form can't show them.
     addons: [...$$('input[name="addons"]:checked', f).map((i) => i.value), ...(base?.addons || []).filter((id) => !known.has(id))],
     // GitHub connections, when the form showed them (agent has a home project).
@@ -2800,6 +2808,7 @@ export function agentChanges(base, v) {
   if (!sameList(v.mcp_off, base.mcp_off)) out.mcp_off = v.mcp_off;
   if (!sameList(v.addons, base.addons)) out.addons = v.addons;
   if (!sameList(v.allowed_dirs, base.allowed_dirs)) out.allowed_dirs = v.allowed_dirs;
+  if (v.follow_up_on_unclear_answers !== (base.follow_up_on_unclear_answers !== false)) out.follow_up_on_unclear_answers = v.follow_up_on_unclear_answers;
   return out;
 }
 
@@ -2817,6 +2826,7 @@ export async function saveAgent(f, base, isNew, btn) {
     if (v.mcp_off.length) body.mcp_off = v.mcp_off;
     if (v.addons.length) body.addons = v.addons;
     if (v.allowed_dirs.length) body.allowed_dirs = v.allowed_dirs;
+    if (!v.follow_up_on_unclear_answers) body.follow_up_on_unclear_answers = false;
   } else {
     body = agentChanges(base, v);
     if (!Object.keys(body).length) {

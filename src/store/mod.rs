@@ -1148,6 +1148,8 @@ impl Store {
         for (table, column, kind) in [
             ("workspaces", "allowed_dirs", "TEXT"),
             ("agents", "allowed_dirs", "TEXT"),
+            // #11: re-ask when a grouped answer is unclear; on for every agent until switched off.
+            ("agents", "follow_up_on_unclear_answers", "INTEGER NOT NULL DEFAULT 1"),
             ("tasks", "outcome", "TEXT"),
             ("tasks", "workflow_step_run_id", "INTEGER"),
             ("tasks", "stance", "TEXT"),

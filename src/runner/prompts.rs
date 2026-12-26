@@ -105,15 +105,16 @@ pub fn direct_start(names: &Names, prompt: &str, s: &SessionRow, profile: bool) 
     )
 }
 
-pub fn answers(names: &Names, set: &QuestionSet) -> String {
+pub fn answers(names: &Names, set: &QuestionSet, follow_up: bool) -> String {
     let body = set
         .answers_text(set.round)
         .lines()
         .filter(|l| !l.starts_with("Next:") && !l.starts_with("The operator"))
         .collect::<Vec<_>>()
         .join("\n");
+    let note = if follow_up { format!("\n\n{FOLLOW_UP_NOTE}") } else { String::new() };
     format!(
-        "{} answered your questions (\"{}\").\n{body}\n\nDecided answers are final; do not ask them again. A question marked skipped is not decided: proceed on its stated assumption and ask it again in the next round. Ask only about something new besides those.\n\nContinue the work with these decisions. If something new needs {}, publish it as the next round (krino-publish_questions with setId {}). Only if you were asked to plan before implementing, call krino-settle_questions with a summary and an implementation brief instead.",
+        "{} answered your questions (\"{}\").\n{body}\n\nDecided answers are final; do not ask them again. A question marked skipped is not decided: proceed on its stated assumption and ask it again in the next round. Ask only about something new besides those.{note}\n\nContinue the work with these decisions. If something new needs {}, publish it as the next round (krino-publish_questions with setId {}). Only if you were asked to plan before implementing, call krino-settle_questions with a summary and an implementation brief instead.",
         names.quoted_operator(), set.title, names.quoted_operator(), set.id
     )
 }
@@ -186,6 +187,7 @@ pub fn resume(names: &Names, text: Option<&str>, interrupted: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{json, Value};
 
     fn session(permissions: &str) -> SessionRow {
         SessionRow {
@@ -371,7 +373,7 @@ mod tests {
             mission_start(&names, &task, &session("guarded"), true),
             task_start(&names, &task, &session("guarded")),
             direct_start(&names, "Continue", &session("guarded"), false),
-            answers(&names, &questions),
+            answers(&names, &questions, true),
             implementation(&names, &questions),
             messages(&names, &["Continue".into()]),
             nudge(&names, &task),
@@ -444,8 +446,42 @@ mod tests {
             brief: None,
             questions: vec![],
         };
-        assert!(answers(&names("Krino", "Ada"), &set).contains(
+        assert!(answers(&names("Krino", "Ada"), &set, true).contains(
             "Decided answers are final; do not ask them again. A question marked skipped is not decided: proceed on its stated assumption and ask it again in the next round."
         ));
+    }
+
+    #[test]
+    fn grouped_answer_asks_again_only_when_the_setting_is_on() {
+        let row = |id: &str, answer: Value| QuestionRow {
+            id: id.into(),
+            round: 1,
+            body: json!({"headline": format!("Question {id}")}),
+            answer: Some(answer),
+            withdrawn: None,
+        };
+        let set = QuestionSet {
+            id: "questions-1".into(),
+            session_id: "session-1".into(),
+            title: "Scope".into(),
+            intro: None,
+            file: None,
+            round: 1,
+            state: "answered".into(),
+            summary: None,
+            brief: None,
+            questions: vec![
+                row("q1", json!({"kind": "own", "words": "maybe both"})),
+                row("q2", json!({"kind": "agent"})),
+                row("q3", json!({"kind": "skipped"})),
+            ],
+        };
+        let who = names("Krino", "Ada");
+        let on = answers(&who, &set, true);
+        assert!(on.contains(FOLLOW_UP_NOTE), "{on}");
+        assert!(on.contains("in their own words: \"maybe both\""), "{on}");
+        assert!(on.contains("delegated to you (Let the agent decide)"), "{on}");
+        assert!(on.contains("skipped, NOT decided"), "{on}");
+        assert!(!answers(&who, &set, false).contains("ambiguous"));
     }
 }

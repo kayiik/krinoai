@@ -1460,7 +1460,8 @@ async fn answer_questions(State(app): State<Shared>, h: HeaderMap, Path(set): Pa
         let names = a.store.settings()?.names();
         let session = a.store.question_set(&set)?.session_id;
         let running = a.runner.is_running(&session);
-        let (set, delivery) = a.store.answer_and_deliver(&set, &answers, running, publish, |s| prompts::answers(&names, s))?;
+        let follow_up = a.store.session_follow_up_on_unclear_answers(&session)?;
+        let (set, delivery) = a.store.answer_and_deliver(&set, &answers, running, publish, |s| prompts::answers(&names, s, follow_up))?;
         let _ = a.store.add_event(Some(&set.session_id), None, json!({"type": "CUSTOM", "name": "krino.answers",
             "value": {"set_id": set.id, "round": set.round, "allow_publish": publish, "delivery": delivery}}));
         Ok(Json(json!({"set": set.to_json(), "delivery": delivery})))
