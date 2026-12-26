@@ -8009,6 +8009,28 @@ impl Store {
         Ok(self.workflow_runs_page(workflow_id, workspace_id, limit, 0)?.0)
     }
 
+    /// The desk's run feed: every run that has not finished, whatever its age,
+    /// plus the most recent finished runs up to `finished_limit`. Newest first.
+    pub fn desk_workflow_runs(&self, finished_limit: usize) -> Result<Vec<Value>> {
+        const FINISHED: &str = "('done','succeeded','failed','cancelled')";
+        let c = self.db();
+        let mut st = c.prepare(&format!(
+            "SELECT {RUN_COLS} FROM workflow_runs
+            WHERE status NOT IN {FINISHED} OR id IN (
+                SELECT id FROM workflow_runs WHERE status IN {FINISHED}
+                ORDER BY created_at DESC,id DESC LIMIT ?1)
+            ORDER BY created_at DESC,id DESC"
+        ))?;
+        let rows = st
+            .query_map(params![finished_limit as i64], run_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let runs = rows
+            .iter()
+            .map(|row| Self::workflow_run_json_in(&c, row))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(runs)
+    }
+
     /// One page of runs, newest first, skipping `offset` runs. The flag says
     /// whether another page follows.
     pub fn workflow_runs_page(
@@ -8735,6 +8757,27 @@ mod tests {
         assert_eq!(listed.len(), 105, "no run is repeated or skipped across pages");
         assert_eq!(s.workflow_runs(Some(&def.id), None, 100).unwrap().len(), 100);
         assert!(s.workflow_runs_page(Some(&def.id), None, 100, 105).unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn desk_keeps_an_old_open_run_beyond_the_recent_finished_runs() {
+        let (s, dir) = route_store();
+        let def = routed(&s, json!({"steps":[mission("source", &[])]}));
+        let ids: Vec<String> = (1..=106)
+            .map(|i| s.start_workflow_run(&def.id, dir.path().to_str().unwrap(), &json!({}), &format!("r{i}"), i).unwrap().id)
+            .collect();
+        let old_open = ids[0].clone();
+        {
+            let c = s.db();
+            c.execute("UPDATE workflow_runs SET status='done' WHERE id!=?1", [&old_open]).unwrap();
+            c.execute("UPDATE workflow_runs SET status='running' WHERE id=?1", [&old_open]).unwrap();
+        }
+        let desk = s.desk().unwrap();
+        let listed: Vec<String> = desk["workflow_runs"].as_array().unwrap().iter()
+            .map(|r| r["id"].as_str().unwrap().to_owned()).collect();
+        assert!(listed.contains(&old_open), "the old open run stays in the desk feed");
+        assert_eq!(listed.len(), 101, "the 100 most recent finished runs plus the open one");
+        assert_eq!(listed[0], ids[105], "newest first");
     }
 
     #[test]

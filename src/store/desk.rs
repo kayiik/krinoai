@@ -394,7 +394,7 @@ impl Store {
             "standing_queues":self.standing_queues(None, None)?,
             "workflows":self.workflows(false)?.iter().map(WorkflowRow::to_json).collect::<Vec<_>>(),
             "workflow_blueprints":self.workflow_blueprints()?,
-            "workflow_runs":self.workflow_runs(None,None,100)?,
+            "workflow_runs":self.desk_workflow_runs(100)?,
             "approvals":approvals.iter().map(ApprovalRow::to_json).collect::<Vec<_>>(),
             "watches":self.list_watches(false)?.iter().map(WatchRow::to_json).collect::<Vec<_>>(),
             "assistant": {"agent_id": assistant, "session_id": self.assistant_session()?},
