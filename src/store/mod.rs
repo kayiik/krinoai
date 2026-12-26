@@ -410,7 +410,7 @@ CREATE TABLE IF NOT EXISTS task_acceptances(
   result TEXT, outcome TEXT, verdict_id TEXT, reopened_at INTEGER, ended_reason TEXT,
   -- 1 for a row snapshotted lazily from an acceptance that predates this
   -- table: who and when are then only what existing evidence supports
-  -- (accepted_by and accepted_at are the latest verdict's evaluator and time, NULL without a verdict).
+  -- (accepted_by NULL, accepted_at the latest verdict's time or NULL).
   legacy INTEGER NOT NULL DEFAULT 0,
   -- What the operator said needs to change when they reopened this acceptance.
   -- NULL: not ended by an explicit reopen. Empty: reopened without direction.

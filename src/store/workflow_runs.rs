@@ -491,7 +491,10 @@ pub fn render_step_template(
     rendered
 }
 
-const RUN_COLS: &str = "id,workflow_id,definition_revision,definition,workspace_id,request_id,inputs,status,error,created_at,updated_at,completed_at,trigger,parent_run_id,mission_id,handoff";
+/// Run statuses with no further transition (see `validate_run_transition`).
+pub(crate) const RUN_TERMINAL: &[&str] = &["completed", "failed", "cancelled"];
+
+const RUN_COLS: &str ="id,workflow_id,definition_revision,definition,workspace_id,request_id,inputs,status,error,created_at,updated_at,completed_at,trigger,parent_run_id,mission_id,handoff";
 const STEP_COLS: &str = "id,run_id,step_key,kind,generation,attempt,status,task_id,decision_id,note,output_summary,created_at,updated_at,completed_at,refs,route,revises_task_id,iteration,branch_key,parent_step_key,input,artifact_id,artifact_version,review_task_id,review_proposal";
 
 fn json_column<T: serde::de::DeserializeOwned>(r: &rusqlite::Row, i: usize) -> rusqlite::Result<T> {
@@ -1403,7 +1406,7 @@ impl Store {
         let role = role.trim();
         let was_blocked = self.tx(|c| {
             let run = run_in(c, run_id)?;
-            if matches!(run.status.as_str(), "completed" | "failed" | "cancelled") {
+            if RUN_TERMINAL.contains(&run.status.as_str()) {
                 return Err(conflict(
                     "RUN_TERMINAL",
                     format!("A {} run's roles cannot be rebound", run.status),
@@ -8012,17 +8015,17 @@ impl Store {
     /// The desk's run feed: every run that has not finished, whatever its age,
     /// plus the most recent finished runs up to `finished_limit`. Newest first.
     pub fn desk_workflow_runs(&self, finished_limit: usize) -> Result<Vec<Value>> {
-        const FINISHED: &str = "('done','succeeded','failed','cancelled')";
+        let finished = RUN_TERMINAL.iter().map(|s| format!("'{s}'")).collect::<Vec<_>>().join(",");
         let c = self.db();
         let mut st = c.prepare(&format!(
             "SELECT {RUN_COLS} FROM workflow_runs
-            WHERE status NOT IN {FINISHED} OR id IN (
-                SELECT id FROM workflow_runs WHERE status IN {FINISHED}
+            WHERE status NOT IN ({finished}) OR id IN (
+                SELECT id FROM workflow_runs WHERE status IN ({finished})
                 ORDER BY created_at DESC,id DESC LIMIT ?1)
             ORDER BY created_at DESC,id DESC"
         ))?;
         let rows = st
-            .query_map(params![finished_limit as i64], run_row)?
+            .query_map(params![i64::try_from(finished_limit).unwrap_or(i64::MAX)], run_row)?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let runs = rows
             .iter()
@@ -8050,7 +8053,7 @@ impl Store {
         // One extra row tells whether the next page has anything in it.
         let mut rows = st
             .query_map(
-                params![workflow_id, workspace_id, (limit + 1) as i64, offset as i64],
+                params![workflow_id, workspace_id, (limit + 1) as i64, i64::try_from(offset).unwrap_or(i64::MAX)],
                 run_row,
             )?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -8769,7 +8772,7 @@ mod tests {
         let old_open = ids[0].clone();
         {
             let c = s.db();
-            c.execute("UPDATE workflow_runs SET status='done' WHERE id!=?1", [&old_open]).unwrap();
+            c.execute("UPDATE workflow_runs SET status='completed' WHERE id!=?1", [&old_open]).unwrap();
             c.execute("UPDATE workflow_runs SET status='running' WHERE id=?1", [&old_open]).unwrap();
         }
         let desk = s.desk().unwrap();

@@ -1199,7 +1199,10 @@ async function loadProjectWorkflowRuns(more = false) {
     const data = await api('GET', path);
     if (seq !== projectPage.seq) return;
     const page = (data.workflow_runs || []).filter((r) => String(r.workspace_id) === String(id));
-    projectPage.workflowRuns = more ? [...(projectPage.workflowRuns || []), ...page] : page;
+    // A run started between pages shifts the offsets, so appended pages can repeat a run already listed.
+    const listed = more ? projectPage.workflowRuns || [] : [];
+    const seen = new Set(listed.map((r) => r.id));
+    projectPage.workflowRuns = more ? [...listed, ...page.filter((r) => !seen.has(r.id))] : page;
     projectPage.workflowNext = data.next_offset ?? null;
     projectPage.workflowError = null;
   } catch (err) {

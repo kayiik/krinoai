@@ -112,10 +112,9 @@ impl Store {
     /// An acceptance that predates `task_acceptances` has no row, and the next
     /// transition (reassign clears `result`, a new attempt overwrites it)
     /// would lose its outcome. Snapshot it from the CURRENT task row before
-    /// any transition that ends or replaces acceptance. Only existing evidence is used:
-    /// `accepted_by` and `accepted_at` are the latest verdict's evaluator and
-    /// time (NULL when there is no verdict), the same values the read fallback
-    /// shows, and the row is flagged `legacy`. The migration snapshots these
+    /// any transition that ends or replaces acceptance. Nothing is invented:
+    /// `accepted_by` is NULL, `accepted_at` is the latest verdict's time or
+    /// NULL, and the row is flagged `legacy`. The migration snapshots these
     /// first, so this lazy call is normally a no-op.
     pub(crate) fn snapshot_legacy_acceptance_in(c: &Connection, task: i64) -> Result<()> {
         if Self::has_open_acceptance_in(c, task)? {
@@ -127,15 +126,8 @@ impl Store {
             return Ok(());
         }
         c.execute(
-            "INSERT INTO task_acceptances(task_id,accepted_by,accepted_at,result,outcome,verdict_id,legacy) VALUES(?1,?2,?3,?4,?5,?6,1)",
-            params![
-                task,
-                latest.as_ref().map(|v| v.evaluator.clone()),
-                latest.as_ref().map(|v| v.decided_at),
-                t.result,
-                t.outcome,
-                latest.map(|v| v.id)
-            ],
+            "INSERT INTO task_acceptances(task_id,accepted_by,accepted_at,result,outcome,verdict_id,legacy) VALUES(?1,NULL,?2,?3,?4,?5,1)",
+            params![task, latest.as_ref().map(|v| v.decided_at), t.result, t.outcome, latest.map(|v| v.id)],
         )?;
         Ok(())
     }
@@ -617,11 +609,7 @@ mod tests {
             &json!([{"criterion_id":"done_when","result":"not_achieved"}]), "not_achieved", now_ms()).unwrap();
         let a = acceptance(&s, id);
         assert_eq!(a["accepted"], false);
-        // The snapshot keeps the verdict's evaluator, as the read fallback showed it.
-        let e = &a["earlier_accepted_outcome"];
-        assert_eq!((e["result"].clone(), e["legacy"].clone(), e["accepted_by"].clone(), e["ended_reason"].clone()),
-            (json!("Old accepted result"), json!(true), json!("Ada"), json!("not_achieved")));
-        assert_eq!(a["reopened"], true);
+        assert_legacy_earlier(&a, "Old accepted result", "not_achieved");
         assert!(a["earlier_accepted_outcome"]["verdict_id"].is_string(), "the verdict that accepted it is linked");
         assert!(a["earlier_accepted_outcome"]["accepted_at"].is_string(), "time is the verdict's, the only evidence");
     }
@@ -659,14 +647,21 @@ mod tests {
     }
 
     #[test]
-    fn reads_never_write_a_legacy_acceptance() {
+    fn migration_writes_legacy_acceptance_rows_before_any_read_or_transition() {
         let (s, d) = test_store();
         let id = legacy_accepted(&s, d.path(), "Old accepted result");
+        let root = d.path().join("state");
+        drop(s);
+
+        // Opening the store runs the migration; nothing has read or changed the task since.
+        let s = Store::open(&root).unwrap();
+        let (open_rows, legacy_rows): (i64, i64) = s.db().query_row(
+            "SELECT COUNT(*), COALESCE(SUM(legacy),0) FROM task_acceptances WHERE task_id=?1 AND reopened_at IS NULL",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!((open_rows, legacy_rows), (1, 1), "the legacy acceptance is already a row before any read");
         assert_eq!(acceptance(&s, id)["accepted"], true);
-        s.tasks().unwrap();
-        s.desk().unwrap();
-        s.task_attempts(id).unwrap();
-        assert!(acceptance_table(&s).is_empty(), "a read must not snapshot the legacy acceptance");
     }
 
     #[test]
@@ -679,7 +674,7 @@ mod tests {
         s.db().execute("UPDATE tasks SET reviewed=1 WHERE id=?1", [verified]).unwrap();
         verdict(&s, verified, "evaluator-a");
         s.db().execute("DELETE FROM task_acceptances WHERE task_id=?1", [verified]).unwrap();
-        // Accepted without a verdict: no evidence of who, so accepted_by stays NULL.
+        // Accepted without a verdict: nothing at all to show who or when.
         let plain = legacy_accepted(&s, d.path(), "Plain accepted result");
         let open_task = task(&s, d.path(), "Still open", false);
         assert!(acceptance_table(&s).is_empty());
@@ -695,14 +690,14 @@ mod tests {
         assert_eq!(rows.len(), 2, "the two accepted legacy tasks are snapshotted, not the open one: {rows:?}");
         let a = acceptance(&s, verified);
         assert_eq!(a["accepted"], true);
-        assert_eq!(a["accepted_by"], before["accepted_by"], "same evaluator the fallback showed");
-        assert_eq!(a["accepted_at"], before["accepted_at"], "same time the fallback showed");
+        assert!(a["accepted_by"].is_null(), "no evidence of who: not invented");
+        assert_eq!(a["accepted_at"], before["accepted_at"], "the time is the verdict's, as the fallback showed");
         assert_eq!(a["accepted_outcome"]["result"], "Old accepted result");
         assert_eq!(a["accepted_outcome"]["legacy"], true);
         let p = acceptance(&s, plain);
         assert_eq!(p["accepted"], true);
         assert_eq!(p["accepted_outcome"]["result"], "Plain accepted result");
-        assert!(p["accepted_by"].is_null(), "no verdict, no evidence of who");
+        assert!(p["accepted_by"].is_null() && p["accepted_at"].is_null(), "no verdict, no evidence of who or when");
         assert_eq!(acceptance(&s, open_task)["accepted"], false);
         drop(s);
 
