@@ -2244,7 +2244,7 @@ a.ov-title:hover { color: var(--accent-text); }
 .tl-prompt-more[open] > summary { margin-bottom: var(--sp-2); }
 
 /* ---------- Settings: hierarchy only ---------- */
-#view-settings .settings-panel { max-width: 860px; display: grid; gap: var(--sp-3); }
+#view-settings .settings-panel { display: grid; gap: var(--sp-3); }
 #view-settings .settings-panel > .card { padding: var(--sp-4) var(--sp-5); }
 #view-settings .settings-panel h2 { font-size: 16px; }
 #view-settings .settings-panel .hint { max-width: 72ch; }
@@ -2373,6 +2373,10 @@ details.disclosure > summary:hover, details.technical > summary:hover { color: v
 .settings-shell > .tabs-line [role="tab"][aria-selected="true"]::after { display: none; }
 .settings-shell > .tab-body { grid-column: 2; grid-row: 1; min-width: 0; margin-top: 0; }
 #sp-clis.settings-panel { max-width: 960px; }
+#sp-defaults.settings-panel, #sp-models.settings-panel, #sp-personalization.settings-panel, #sp-access.settings-panel, #sp-advanced.settings-panel { max-width: 720px; }
+.advanced-row { display: grid; gap: 6px; padding: 4px 2px; }
+.cli-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.disclosure > summary { cursor: pointer; color: var(--text-2); }
 @media (max-width: 760px) {
   .settings-shell { grid-template-columns: minmax(0, 1fr); gap: 16px; }
   .settings-shell > .tabs-line { grid-row: 1; position: static; flex-direction: row; overflow-x: auto; scrollbar-width: none; }

@@ -2420,7 +2420,7 @@ class MissionMessageTests(WorkbenchHarness):
         self.assertLessEqual(composer["y"] + composer["height"], progress["y"])
 
 
-TABS = ["Personalization", "Models", "CLIs", "Defaults", "Advanced"]
+TABS = ["Personalization", "Models", "CLIs", "Defaults", "Access", "Advanced"]
 UNSET = "isn't set up. Set it in Settings → Models, or pick another model."
 
 
@@ -2579,7 +2579,7 @@ class SettingsPageTests(WorkbenchHarness):
     def save(self, name="Save"):
         self.page.get_by_role("button", name=name, exact=True).click()
 
-    def test_settings_is_a_page_with_five_tabs(self):
+    def test_settings_is_a_page_with_six_tabs(self):
         self.open("#/settings")
         expect(self.page.locator("#view-settings")).to_be_visible()
         self.assertEqual(self.page.locator("dialog[open]").count(), 0)
@@ -2591,7 +2591,7 @@ class SettingsPageTests(WorkbenchHarness):
         expect(tabs.nth(1)).to_have_attribute("aria-selected", "true")
         expect(self.page.get_by_role("tabpanel")).to_contain_text("Workhorse")
         self.open("#/settings/advanced")
-        expect(self.page.locator("#view-settings [role=tab]").nth(4)).to_have_attribute("aria-selected", "true")
+        expect(self.page.locator("#view-settings [role=tab]").nth(5)).to_have_attribute("aria-selected", "true")
         expect(self.page.locator("#rail a.rail-link[aria-current=page]")).to_contain_text("Settings")
         self.page.locator("#btn-settings").click()
         expect(self.page).to_have_url(re.compile(r"#/settings"))
@@ -3003,6 +3003,7 @@ class SettingsPageTests(WorkbenchHarness):
         checkins = self.page.locator("#watches-list")
         expect(checkins).to_contain_text("T-7")
         expect(self.page.get_by_role("heading", name="Assistant watches")).to_be_visible()
+        self.page.locator("#deny-disclosure summary").click()
         deny = self.field("Extra deny rules")
         expect(deny).to_have_value("shell(rm -rf)")
         deny.fill("shell(rm -rf)\nshell(curl)")

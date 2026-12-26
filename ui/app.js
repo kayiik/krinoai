@@ -275,7 +275,7 @@ function parseRoute() {
   if (m) return { view: 'agent', id: safeDecode(m[1]) };
   m = hash.match(/^#\/projects\/([^/?#]+)(?:\/(conversations|workflows))?/);
   if (m) return { view: 'project', id: safeDecode(m[1]), tab: m[2] };
-  m = hash.match(/^#\/settings(?:\/(personalization|models|clis|defaults|advanced))?\/?$/);
+  m = hash.match(/^#\/settings(?:\/(personalization|models|clis|defaults|access|advanced))?\/?$/);
   if (m) return { view: 'settings', tab: m[1] || 'personalization' };
   // GitHub OAuth returns to #/connections?code=…&state=… (the query
   // lands inside the fragment); accept it as the connections route.
