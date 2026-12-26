@@ -1334,10 +1334,10 @@ class WorkbenchTests(WorkbenchHarness):
         self.assertEqual(request.value.post_data_json["workspace"], r"C:\w")
         self.wait_for_held_route(held, "hold project A's reviewed start")
 
+        scope.select_option(r"C:\second")
         page.get_by_role("link", name="Talk to Assistant").click()
         chat = page.locator("#sv-msg")
         expect(chat).to_be_visible()
-        scope.select_option(r"C:\second")
         chat.fill("Unsent Assistant message")
         held[0].fulfill(json={"run": {"id": "project-a-run"}})
 

@@ -76,4 +76,6 @@ jobs:
             dom_item_system_notices.ItemSystemNoticeTests \
             dom_item_title_bar.ItemTitleBarTests \
             dom_settings_polish.SettingsPolishTests \
-            dom_item_reopen_draft.ItemReopenDraftTests
+            dom_item_reopen_draft.ItemReopenDraftTests \
+            dom_form_folder.FormFolderTests \
+            dom_timeline_repeat.TimelineRepeatTests
