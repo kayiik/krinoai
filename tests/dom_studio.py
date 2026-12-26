@@ -443,7 +443,7 @@ DECISIONS = {
     "review": ["Accept", "Send back…"],
     "approval": ["Approve", "Deny…"],
     "attention": ["Reply…", "Open link: example.com", "Dismiss"],
-    "stalled": ["Resume", "Send back…", "Stop"],
+    "stalled": ["Retry", "Send back…"],
     "blocked": ["Fix and resume…", "Send back…", "Cancel mission"],
     "routine": ["Resume"],
 }
@@ -478,6 +478,10 @@ class InboxDecisionTests(WorkbenchHarness):
                 self.assertEqual(boxes, sorted(boxes))
                 if "destructive" in roles:
                     self.assertEqual(roles[-1], "destructive")
+                if name == "stalled":
+                    more = self.page.locator("#needs-list .need-stalled .need-more")
+                    more.locator("summary").click()
+                    expect(more.get_by_role("button", name="Stop", exact=True)).to_have_count(1)
 
     def test_extra_actions_sit_under_more_and_are_not_decision_buttons(self):
         self.show("review")
@@ -755,7 +759,7 @@ class InboxDecisionTests(WorkbenchHarness):
     def test_gate_and_result_cards_carry_the_table_kind_tags(self):
         self.show("gate", "review")
         kinds = self.page.locator("#needs-list .need-kind").all_inner_texts()
-        self.assertEqual(sorted(t.strip() for t in kinds), ["GATE", "RESULT"])
+        self.assertEqual(sorted(t.strip() for t in kinds), ["Gate", "Result"])
         for card, tag in (("need-workflow-gate", "Gate"), ("need-review", "Result")):
             self.assertEqual(self.page.locator(f"#needs-list .{card} .need-kind").evaluate("(e) => e.textContent"), tag)
 
@@ -1108,7 +1112,7 @@ class InboxDecisionTests(WorkbenchHarness):
         self.show("stalled", stalled={"reason": "blocked"})
         card = self.page.locator("#needs-list .need-stalled")
         self.assertEqual([t.strip() for t in card.locator("[data-decision]").all_inner_texts()],
-                         ["Fix and resume…", "Send back…", "Stop"])
+                         ["Fix and resume…", "Send back…"])
         card.get_by_role("button", name="Fix and resume…", exact=True).click()
         expect(card.get_by_label("Recovery action")).to_be_visible()
         card.locator(".need-more summary").click()
@@ -1121,7 +1125,7 @@ class InboxDecisionTests(WorkbenchHarness):
         self.show("stalled", stalled={"reason": "ended"})
         card = self.page.locator("#needs-list .need-stalled")
         self.assertEqual([t.strip() for t in card.locator("[data-decision]").all_inner_texts()],
-                         ["Resume", "Send back…", "Stop"])
+                         ["Resume", "Send back…"])
 
     def blocked_send_back(self, target):
         self.set_missions({"id": 7, "code": "T-7", "status": "blocked", "owner_session": "asst"})
