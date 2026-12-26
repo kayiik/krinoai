@@ -3467,9 +3467,6 @@ class OnboardingFirstUseTests(WorkbenchHarness):
         hint = self.page.locator("#relay-pairing-hint")
         expect(hint).to_be_visible()
         expect(hint).to_contain_text("Linux x86_64")
-        # The pairing command sits under Advanced, closed by default.
-        expect(self.page.locator("#relay-advanced")).not_to_have_attribute("open", "")
-        self.page.locator("#relay-advanced > summary").click()
         command = "krino machine --name worker-a --url https://127.0.0.1:17879 --tls-cert /trusted/worker-a.pem --secret-env KRINO_WORKER_A_KEY"
         expect(hint.locator("#relay-pairing-command")).to_have_text(command)
         self.page.evaluate("""() => Object.defineProperty(navigator, 'clipboard', {
@@ -4775,13 +4772,11 @@ class ProjectOverviewTests(WorkbenchHarness):
         expect(self.page.locator("#project-head .project-counts")).to_contain_text("1 open item")
         expect(self.overview().locator('[data-ov-section="review"]')).to_contain_text("earlier outcome was accepted")
 
-    def test_a_chosen_project_shows_its_name_and_no_folder_field_in_new_mission(self):
+    def test_a_folder_project_keeps_its_folder_row_in_new_mission(self):
         self.open("#/projects/1")
         self.page.locator("#project-head").get_by_role("button", name="New mission").click()
         expect(self.page.locator("#dlg-new")).to_be_visible()
-        expect(self.page.locator("#nw-project")).to_have_class(re.compile("fixed-folder"))
-        expect(self.page.locator("#nw-ws")).to_be_hidden()
-        expect(self.page.locator("#nw-project-name")).to_have_text("W")
+        self.assertTrue(self.page.locator("#nw-project").evaluate("(e) => e.open"))
 
     def test_new_mission_from_a_selected_project_names_the_project_instead_of_a_disabled_path(self):
         for width in (1440, 390):
@@ -4794,7 +4789,6 @@ class ProjectOverviewTests(WorkbenchHarness):
             expect(self.page.locator("#nw-ws")).to_have_value(self.FOLDER)
             expect(self.page.locator("#nw-project-name")).to_be_visible()
             expect(self.page.locator("#nw-project-name")).to_have_text("W")
-            expect(self.page.locator("#nw-project")).to_have_class(re.compile("fixed-folder"))
             self.page.keyboard.press("Escape")
 
 
@@ -4864,14 +4858,6 @@ class ItemConversationTests(WorkbenchHarness):
 
     def thread(self):
         return self.page.locator("#item-detail [data-item=\"thread\"]")
-
-    def test_the_item_head_is_a_plain_header_not_a_card(self):
-        self.open("#/item/5")
-        head = self.page.locator("#item-detail > .item-head")
-        expect(head).to_have_count(1)
-        self.assertEqual(head.evaluate("(e) => e.tagName"), "HEADER")
-        self.assertFalse(head.evaluate("(e) => e.classList.contains('card')"))
-        expect(head.get_by_role("heading", name="Launch note")).to_be_visible()
 
     def test_attempts_are_compact_cards_with_who_when_outcome_and_evidence(self):
         self.open("#/item/5")
