@@ -69,6 +69,8 @@ jobs:
             dom_workbench.GitHubProjectsSetupTests \
             dom_workbench.SessionChatTests \
             dom_workbench.FoundationsTests \
+            dom_workbench.AcceptedAndReopenedUiTests \
+            dom_workbench.SendBackNeverAcceptsTests \
             dom_workbench.AnswerFollowUpSettingTests \
             dom_assistant_scope.AssistantScopeTests \
             dom_conversation_copy.ConversationCopyTests \
