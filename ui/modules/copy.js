@@ -60,6 +60,9 @@ export const REFUSAL = {
   TRACKER_SUPERSEDED: 'A newer result replaced this one, so this GitHub update was skipped.',
   TRACKER_WORKSPACE_MISMATCH: 'That connection belongs to a different project. Choose a connection from this project.',
   BAD_REQUEST: 'Something in the request isn’t valid. Check the id and try again.',
+  NOT_FOUND: 'That item, board or connection no longer exists. Refresh the page and choose it again.',
+  UNAUTHORIZED: 'Sign in again with your Krino access code to continue.',
+  FORBIDDEN: 'Krino only answers requests from its own page on this computer. Open Krino from there and try again.',
 };
 
 export const REFUSAL_FALLBACK = 'Krino couldn’t complete this. Try again, or check the connection.';

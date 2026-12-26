@@ -6108,14 +6108,31 @@ class GitHubProjectsSetupTests(WorkbenchHarness):
     def test_every_refusal_code_the_backend_returns_has_a_plain_sentence(self):
         root = pathlib.Path(__file__).resolve().parents[1]
         codes = set()
-        for rel in ["src/store/board.rs", "src/store/tracker.rs", "src/web/tracker.rs", "src/store/connections.rs", "src/github/mod.rs"]:
+        def non_test(rel):
             text = (root / rel).read_text(encoding="utf-8")
             cut = text.find("#[cfg(test)]\nmod tests")
-            if cut != -1:
-                text = text[:cut]
+            return text[:cut] if cut != -1 else text
+
+        # Board, tracker and connection modules: every code they raise literally.
+        for rel in ["src/store/board.rs", "src/store/tracker.rs", "src/web/tracker.rs",
+                    "src/store/connections.rs", "src/github/mod.rs"]:
+            text = non_test(rel)
             codes.update(re.findall(r'(?:board_err|Error::new)\(\s*[^,()]+,\s*"([A-Z][A-Z_]*[A-Z])"', text))
             codes.update(re.findall(r'\b[45]\d\d,\s*"([A-Z][A-Z_]*[A-Z])"', text))
+            # The helpers carry their code: not_found() is NOT_FOUND, bad() is BAD_REQUEST.
+            if re.search(r"\bnot_found\(", text):
+                codes.add("NOT_FOUND")
+            if re.search(r"\bbad\(", text):
+                codes.add("BAD_REQUEST")
+        # The task lookup on the tracker path (store/tasks.rs) is only checked for its helper code.
+        if re.search(r"\bnot_found\(", non_test("src/store/tasks.rs")):
+            codes.add("NOT_FOUND")
+        # The operator gate's refusals (web/mod.rs), read from the function body.
+        web = (root / "src/web/mod.rs").read_text(encoding="utf-8")
+        start = web.index("\nfn operator(")
+        codes.update(re.findall(r'"([A-Z][A-Z_]*[A-Z])"', web[start:web.index("\n}\n", start)]))
         self.assertIn("BOARD_ACCESS_DENIED", codes, "the code scan found the board refusals")
+        self.assertTrue({"NOT_FOUND", "UNAUTHORIZED", "FORBIDDEN"} <= codes, "the helper and operator codes were found")
         copy_src = (root / "ui/modules/copy.js").read_text(encoding="utf-8")
         table = copy_src[copy_src.index("export const REFUSAL = {"):]
         table = table[:table.index("\n};")]

@@ -24,11 +24,11 @@ async function attempt(btn, status, run, ok) {
 
 // The boards a connection's account owns. A failed read is not cached, so the next open asks again.
 async function loadBoards(connectionId) {
-  if (boardCache.has(connectionId)) return { boards: boardCache.get(connectionId) };
+  if (boardCache.has(connectionId)) return { ...boardCache.get(connectionId) };
   try {
-    const { boards = [] } = await api('GET', `/api/connections/${enc(connectionId)}/boards`);
-    boardCache.set(connectionId, boards);
-    return { boards };
+    const { boards = [], truncated = false } = await api('GET', `/api/connections/${enc(connectionId)}/boards`);
+    boardCache.set(connectionId, { boards, truncated });
+    return { boards, truncated };
   } catch (error) {
     return { error };
   }
@@ -43,7 +43,7 @@ function boardPicker(c, status, onDone, label) {
   const select = h('select', { name: 'board', 'aria-label': 'GitHub Projects board' }, h('option', { value: '' }, 'Loading boards…'));
   const go = h('button', { type: 'button', class: 'btn btn-primary btn-sm', disabled: true, 'data-board-link': '' }, label);
   const note = h('p', { class: 'hint' }, 'Only boards this connection can see are listed.');
-  void loadBoards(c.id).then(({ boards, error }) => {
+  void loadBoards(c.id).then(({ boards, error, truncated }) => {
     if (error) { status.replaceChildren(refusalNotice(error, 'boards')); select.replaceChildren(h('option', { value: '' }, 'No boards')); return; }
     if (!boards.length) {
       select.replaceChildren(h('option', { value: '' }, 'No boards'));
@@ -51,6 +51,7 @@ function boardPicker(c, status, onDone, label) {
       return;
     }
     select.replaceChildren(h('option', { value: '' }, 'Choose a board'), ...boards.map((b) => h('option', { value: b.project_id }, boardLabel(b))));
+    if (truncated) note.textContent = 'Only the first 1000 boards are listed. This account has more.';
     go.disabled = false;
   });
   go.addEventListener('click', async () => {

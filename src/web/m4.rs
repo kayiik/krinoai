@@ -671,7 +671,11 @@ async fn unmap_connection_board(
 /// The GitHub Projects boards the connection's account owns, for choosing one to map.
 async fn connection_boards(State(app): State<Shared>, h: HeaderMap, Path(id): Path<String>) -> ApiResult {
     operator(&app, &h)?;
-    blocking(move || Ok(Json(json!({"boards": app.store.connection_boards(&id)?})))).await
+    blocking(move || {
+        let (boards, truncated) = app.store.connection_boards(&id)?;
+        Ok(Json(json!({"boards": boards, "truncated": truncated})))
+    })
+    .await
 }
 
 /// Items on the mapped board (exact item ids). A `project_id` other
