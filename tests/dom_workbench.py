@@ -6037,5 +6037,58 @@ class AnswerFollowUpSettingTests(WorkbenchHarness):
         expect(self.page.locator("#conn")).to_have_attribute("data-state", "live")
         expect(self.page.locator("#ae-form").get_by_label("Ask again when an answer is unclear", exact=True)).not_to_be_checked()
 
+class SettingsFormsTests(WorkbenchHarness):
+    """Settings layout: a left sub-nav, capped forms, advanced CLI details closed by default, no disabled path fields."""
+
+    SECTIONS = ("personalization", "models", "clis", "defaults", "advanced")
+
+    def test_sub_nav_sits_beside_the_section_and_stacks_its_sections(self):
+        self.open("#/settings/defaults")
+        nav = self.page.locator("#settings-tabs")
+        body = self.page.locator("#sp-defaults")
+        expect(nav).to_be_visible()
+        expect(body).to_be_visible()
+        nav_box, body_box = nav.bounding_box(), body.bounding_box()
+        self.assertLess(nav_box["x"] + nav_box["width"], body_box["x"])
+        tops = [self.page.locator(f"#st-{s}").bounding_box() for s in self.SECTIONS]
+        self.assertTrue(all(abs(t["x"] - tops[0]["x"]) < 1 for t in tops))
+        self.assertTrue(all(a["y"] < b["y"] for a, b in zip(tops, tops[1:])))
+        self.page.locator("#st-clis").click()
+        expect(self.page.locator("#sp-clis")).to_be_visible()
+        expect(self.page.locator("#sp-defaults")).to_be_hidden()
+        self.assertEqual(self.page.locator("#st-clis").get_attribute("aria-selected"), "true")
+        self.page.set_viewport_size({"width": 390, "height": 844})
+        mobile = [self.page.locator(f"#st-{s}").bounding_box() for s in self.SECTIONS[:2]]
+        self.assertLess(abs(mobile[0]["y"] - mobile[1]["y"]), 1)
+        self.assertLess(mobile[0]["x"], mobile[1]["x"])
+
+    def test_form_widths_stay_within_the_layout_caps(self):
+        self.open("#/settings/defaults")
+        expect(self.page.locator("#form-defaults")).to_be_visible()
+        self.assertLessEqual(self.page.locator("#form-defaults").bounding_box()["width"], 720.5)
+        self.page.locator("#st-clis").click()
+        expect(self.page.locator("#sp-clis")).to_be_visible()
+        self.assertLessEqual(self.page.locator("#sp-clis").bounding_box()["width"], 960.5)
+
+    def test_advanced_claude_print_block_is_a_closed_disclosure(self):
+        self.open("#/settings/clis")
+        box = self.page.locator("#claude-print-box")
+        expect(box.locator("summary")).to_contain_text("Advanced: Claude Code print")
+        self.assertFalse(box.evaluate("(e) => e.open"))
+        expect(self.page.locator("#form-clis input[name=generic_executable]")).to_be_hidden()
+        box.locator("summary").click()
+        expect(self.page.locator("#form-clis input[name=generic_executable]")).to_be_visible()
+
+    def test_settings_forms_have_no_disabled_path_field(self):
+        self.open("#/settings/defaults")
+        for section in self.SECTIONS:
+            self.page.locator(f"#st-{section}").click()
+            expect(self.page.locator(f"#sp-{section}")).to_be_visible()
+            disabled = self.page.locator(
+                "#view-settings input[disabled][name*=path], #view-settings input[disabled][name*=folder], "
+                "#view-settings input[disabled][name*=workspace], #view-settings input[disabled][name*=executable]")
+            self.assertEqual(disabled.count(), 0, section)
+
+
 if __name__ == "__main__":
     unittest.main()

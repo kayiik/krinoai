@@ -141,6 +141,7 @@
     <div class="page-head">
       <div class="grow"><h1>Settings</h1><p class="page-sub">Make the app yours, choose the models and CLIs agents use, and set defaults for new missions.</p></div>
     </div>
+    <div class="settings-shell">
     <div class="tabs tabs-line" role="tablist" aria-label="Settings sections" id="settings-tabs">
       <button type="button" role="tab" id="st-personalization" aria-controls="sp-personalization" data-tab="personalization">Personalization</button>
       <button type="button" role="tab" id="st-models" aria-controls="sp-models" data-tab="models">Models</button>
@@ -220,7 +221,7 @@
         </div>
         <p class="hint">Register local CLIs (Copilot, Agency, OpenCode ACP, or custom ACP tools) and as many remote OpenCode servers as you like. Each entry has its own credentials, models, and tier mappings.</p>
         <details class="technical" data-technical id="clis-technical">
-          <summary>Technical details</summary>
+          <summary>Details</summary>
           <p class="hint">Local OpenCode ACP keeps its generated config in Krino’s runtimes folder. OpenCode servers connect outbound over loopback HTTP or remote HTTPS and expose their live model catalog on test.</p>
         </details>
         <div id="relay-pairing-hint" class="relay-pairing-hint" hidden>
@@ -235,8 +236,8 @@
         <p role="status" id="harness-status" class="hint"></p>
       </section>
 
-      <details class="card panel" id="claude-print-box">
-        <summary><strong>Claude Code print (one-shot text only)</strong></summary>
+      <details class="card panel disclosure advanced-disclosure" id="claude-print-box">
+        <summary><strong>Advanced: Claude Code print</strong> <span class="hint">one-shot text only</span></summary>
         <form class="form-grid" id="form-clis" data-settings-form novalidate style="margin-top:12px">
           <p class="hint">Optional trusted local Claude executable and literal model for one-time text tasks in Missions. No tools, MCP, project context or continuations. Clear the path to disable.</p>
           <label class="field"><span>Claude executable</span><input name="generic_executable" autocomplete="off" spellcheck="false"></label>
@@ -309,7 +310,7 @@
         <h2 id="h-watches">Assistant watches</h2>
         <p class="hint">Updates the assistant asked to hear about when a mission changes. Each one is used once. Delete one to stop it.</p>
         <details class="technical" data-technical id="watches-technical">
-          <summary>Technical details</summary>
+          <summary>Details</summary>
           <p class="hint">At most 20 active watches. Each matching mission change uses its watch, even when automatic check-ins are paused.</p>
         </details>
         <div id="watches-list" class="feed"></div>
@@ -347,6 +348,7 @@
         </div>
       </section>
       <p class="hint" id="settings-port"></p>
+    </div>
     </div>
   </div>
 
