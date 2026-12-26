@@ -1489,38 +1489,37 @@ class BoardProjectSearchTests(WorkbenchHarness):
 
     def project_tabs(self):
         self.open("#/projects/1")
-        tabs = self.page.locator("#project-tabs [role=tab]")
-        expect(tabs).to_have_text(["Missions", "Channel", "Routines", "Memory", "Conversations", "Workflows"])
-        return tabs
+        expect(self.page.locator("#project-tabs > [role=tab]")).to_have_count(3)
+        expect(self.page.locator("#project-more-menu [role=tab]")).to_have_text(["Channel", "Routines", "Memory", "Workflows"])
+        return self.page.locator("#project-tabs [role=tab]")
 
     def test_project_page_has_channel_routines_memory_tabs(self):
+        # Channel, Routines, Memory and Workflows sit under More, so each one is opened through that menu.
         tabs = self.project_tabs()
         expect(tabs.nth(0)).to_have_attribute("aria-selected", "true")
         expect(self.page.locator('#project-overview [data-ov-item="task:21"]')).to_have_count(1)
-        for hidden in ("#project-channel", "#project-routines", "#project-q"):
+        for hidden in ("#project-channel", "#project-routines", "#project-q", "#project-more-menu"):
             expect(self.page.locator(hidden)).not_to_be_visible()
-        tabs.nth(0).focus()
-        self.page.keyboard.press("ArrowRight")
-        expect(tabs.nth(1)).to_be_focused()
+        self.open_project_tab("Channel")
         expect(self.page.locator("#project-channel-form")).to_be_attached()
         expect(self.page.locator("#project-messages")).to_be_visible()
         expect(self.page.locator("#project-overview")).not_to_be_visible()
-        tabs.nth(2).click()
+        self.open_project_tab("Routines")
         expect(self.page.locator("#project-routines")).to_contain_text("Weekly sweep")
         expect(self.page.locator("#project-routines")).not_to_contain_text("Legacy nightly")
         self.assertEqual(self.page.locator("#view-project").get_by_text("Legacy nightly").count(), 0)
-        tabs.nth(3).click()
+        self.open_project_tab("Memory")
         with self.page.expect_request(lambda r: "/api/knowledge" in r.url and "workspace=" in r.url):
             self.page.locator("#project-q").fill("cache")
         self.assertEqual(self.page.locator("#project-tabs [role=tab][aria-selected=true]").count(), 1)
         for width in (1440, 390):
             self.page.set_viewport_size({"width": width, "height": 900})
-            for i in range(6):
-                tabs.nth(i).click()
-                self.assertLessEqual(self.overflow(), 0, f"tab {i} overflows at {width}px")
+            for name in ("Missions", "Conversations", "Settings", "Channel", "Routines", "Memory", "Workflows"):
+                self.open_project_tab(name)
+                self.assertLessEqual(self.overflow(), 0, f"{name} tab overflows at {width}px")
         self.page.goto("https://krino.test/#/projects")
         self.page.goto("https://krino.test/#/projects/1")
-        expect(self.page.locator("#project-tabs [role=tab][aria-selected=true]")).to_have_text("Missions")
+        expect(self.page.locator("#project-tabs [role=tab][aria-selected=true]")).to_contain_text("Missions")
 
     def memory_fixture(self):
         self.desk["workspaces"].append({"id": 2, "name": "Other", "path": "C:\\other"})
@@ -1585,7 +1584,8 @@ class BoardProjectSearchTests(WorkbenchHarness):
         self.open("#/missions")
         body = self.page.locator("#view-missions").inner_text()
         self.assertIsNone(re.search(r"post to board|board posts?", body, re.I), body)
-        self.project_tabs().nth(1).click()
+        self.project_tabs()
+        self.open_project_tab("Channel")
         self.page.locator("#project-channel-add summary").click()
         expect(self.page.locator("#project-channel-form").get_by_role("button", name="Post to channel", exact=True)).to_be_visible()
         project = self.page.locator("#view-project").inner_text()
@@ -3401,7 +3401,7 @@ class PlainCopyTests(WorkbenchHarness):
         self.desk["standing_queues"] = [{"agent_id": "coder", "project_id": 1, "revision": 2, "paused": True,
                                          "reason": "Paused by you", "entries": []}]
         self.open("#/projects/1")
-        self.page.get_by_role("tab", name="Routines").click()
+        self.open_project_tab("Routines")
         expect(self.page.locator("#project-routines")).to_contain_text("Weekly")
         self.assert_folded("a DST gap skips the slot", "separate worker routes")
         self.assertNotIn("host local time", self.visible())
@@ -3500,7 +3500,7 @@ class PlainCopyTests(WorkbenchHarness):
         self.assertNotIn("wakes used up", self.page.locator("#sv-head").text_content())
         self.desk["sessions"][-1]["message_budget"] = {"used": 2, "limit": 10, "remaining": 8}
         self.open("#/projects/1")
-        self.page.get_by_role("tab", name="Routines").click()
+        self.open_project_tab("Routines")
         expect(self.page.locator("#project-queues .queue-lane")).to_have_count(0)
         self.open("#/agents/coder")
         expect(self.page.locator("#ae-form")).to_be_visible()

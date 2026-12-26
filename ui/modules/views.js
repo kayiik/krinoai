@@ -1079,7 +1079,13 @@ export function enterProject(id, tab) {
   loadProject();
 }
 
-export const PROJECT_TABS = ['missions', 'channel', 'routines', 'memory', 'conversations', 'workflows'];
+// Missions, Conversations and Settings are always shown; the rest sit under More.
+export const PROJECT_TABS = ['missions', 'conversations', 'settings', 'channel', 'routines', 'memory', 'workflows'];
+const PROJECT_MORE = ['channel', 'routines', 'memory', 'workflows'];
+function setProjectMore(open) {
+  $('#project-more-menu').hidden = !open;
+  $('#project-more-toggle').setAttribute('aria-expanded', String(open));
+}
 let requestedProjectTab = null;
 
 export function selectProjectTab(tab, focus) {
@@ -1087,6 +1093,8 @@ export function selectProjectTab(tab, focus) {
   if (tab !== 'conversations') staleConversationDirectory();
   projectPage.tab = tab;
   paintTabs($('#project-tabs'), 'ppanel', PROJECT_TABS, tab, focus);
+  $('#project-more-toggle').classList.toggle('on', PROJECT_MORE.includes(tab));
+  setProjectMore(false);
   if (tab === 'conversations' && projectPage.detail) renderProjectConversations(projectPage.detail.project.path);
   if (tab === 'workflows' && projectPage.detail) renderProjectWorkflows(projectPage.detail.project);
 }
@@ -1154,21 +1162,25 @@ export function renderProject() {
     if (project.managed) loadProjectIdentities();
     const objective = project.managed ? objectiveOf({ ws: project.id }) : '';
     const openCount = openItemCount(project, data.missions);
-    const underway = inProgressCount(project, data.missions);
-    if (head.dataset.sig !== sigOf(project, objective, openCount, underway) && !busy(head)) {
-      head.dataset.sig = sigOf(project, objective, openCount, underway);
-      head.replaceChildren(h('div', { class: 'card project-head' },
-        h('div', { class: 'page-head' },
-          h('div', { class: 'grow' }, h('h1', null, projectPage.title),
-            project.managed ? h('p', { class: 'hint' }, LOGICAL_ABOUT) : null,
-            project.managed ? objectiveEl({ ws: project.id }) : null,
-            project.managed ? renameControl({ ws: project.id }, projectPage.title, loadProject) : null),
-          h('button', { type: 'button', class: 'btn btn-sm', onclick: () => openNewWork(project.path) }, icon('plus'), 'New mission')),
-        project.about ? md(project.about) : objective ? null : h('p', { class: 'muted' }, 'No description yet.'),
-        h('div', { class: 'project-counts' }, h('span', null, plural(openCount, 'open item')), h('span', null, `${underway} working`)),
-        h('div', { class: 'project-tech-row' }, project.managed ? null : h('details', { class: 'project-tech' }, h('summary', null, 'Folder'),
-          h('p', { class: 'project-folder mono' }, project.path)), projectDirsEditor(project))));
+    // Header: name, goal and New mission only. Counts sit on the Missions tab; folder and grants live under Settings.
+    if (head.dataset.sig !== sigOf(project, objective) && !busy(head)) {
+      head.dataset.sig = sigOf(project, objective);
+      head.replaceChildren(h('div', { class: 'page-head project-head' },
+        h('div', { class: 'grow' }, h('h1', null, projectPage.title),
+          project.managed ? h('p', { class: 'hint' }, LOGICAL_ABOUT) : null,
+          project.managed ? objectiveEl({ ws: project.id }) : null,
+          project.managed ? renameControl({ ws: project.id }, projectPage.title, loadProject) : null,
+          project.about ? md(project.about) : objective ? null : h('p', { class: 'page-sub muted' }, 'No description yet.')),
+        h('button', { type: 'button', class: 'btn btn-sm', onclick: () => openNewWork(project.path) }, icon('plus'), 'New mission')));
     }
+    const settings = $('#project-settings');
+    if (settings.dataset.sig !== sigOf(project) && !busy(settings)) {
+      settings.dataset.sig = sigOf(project);
+      settings.replaceChildren(h('div', { class: 'project-settings-row' },
+        project.managed ? null : h('div', { class: 'project-folder-row' }, h('span', { class: 'muted' }, 'Folder'), h('p', { class: 'project-folder mono' }, project.path)),
+        projectDirsEditor(project)));
+    }
+    $('#ptab-missions-count').textContent = String(openCount);
     $('#project-spaces').hidden = false;
     if (projectPage.tab === 'conversations') renderProjectConversations(project.path);
     if (projectPage.tab === 'workflows') renderProjectWorkflows(project);
@@ -1312,6 +1324,9 @@ export function setupProjects() {
     if (projectPage.id) history.replaceState(null, '', `#/projects/${enc(projectPage.id)}${['conversations', 'workflows'].includes(tab) ? '/' + tab : ''}`);
   });
   selectProjectTab('missions', false);
+  $('#project-more-toggle').addEventListener('click', (e) => { e.stopPropagation(); setProjectMore($('#project-more-menu').hidden); });
+  document.addEventListener('click', (e) => { if (!e.target.closest('#project-more')) setProjectMore(false); });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') setProjectMore(false); });
   $('#project-conversation-add').addEventListener('click', () => {
     if (projectPage.detail) openNewWork(projectPage.detail.project.path, true);
   });

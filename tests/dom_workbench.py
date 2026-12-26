@@ -207,6 +207,15 @@ class WorkbenchHarness(unittest.TestCase):
         self.page.goto("https://krino.test/" + fragment)
         expect(self.page.locator("#conn")).to_have_attribute("data-state", "live")
 
+    def open_project_tab(self, name):
+        """Channel, Routines, Memory and Workflows sit under More on the project page; the others are direct tabs."""
+        direct = self.page.locator("#project-tabs > [role=tab]").filter(has_text=name)
+        if direct.count():
+            direct.first.click()
+            return
+        self.page.locator("#project-more-toggle").click()
+        self.page.locator("#project-more-menu").get_by_role("tab", name=name, exact=True).click()
+
     def open_activity(self):
         self.open("#/")
         if not self.page.locator("#inspector").evaluate("(e) => e.open"):
@@ -608,8 +617,8 @@ class WorkbenchTests(WorkbenchHarness):
         self.open("#/projects/1")
         project_row = page.locator('#project-overview [data-ov-group] [data-reviewed-run="older-run"]')
         expect(project_row).to_have_count(1)
-        expect(project_row).to_contain_text("Reader")
-        project_row.locator("a.ov-title").click()
+        expect(project_row.locator('[data-ov="who"]')).to_have_text("Author")
+        project_row.locator("a.row-title").click()
         expect(page).to_have_url("https://krino.test/#/workflow-run/older-run")
         page.reload()
         detail = page.locator("#workflow-run-detail")
@@ -3663,7 +3672,7 @@ class RoutineDraftTests(WorkbenchHarness):
             self.desk["tasks"].append(task)
             self.api_get[f"/api/tasks/{i}"] = (200, {"task": task, "subtasks": [], "artifacts": []})
         self.open("#/projects/1")
-        self.page.locator("#ptab-routines").click()
+        self.open_project_tab("Routines")
         card = self.page.locator("#project-routines [data-routine-id='weekly-link']")
         with self.page.expect_request("**/api/tasks/71"):
             card.get_by_role("button", name="T-71", exact=True).click()
@@ -3741,7 +3750,7 @@ class ProjectWorkflowTests(WorkbenchHarness):
 
     def test_project_selection_required_inputs_cancel_and_scoped_retry(self):
         self.open("#/projects/1")
-        self.page.get_by_role("tab", name="Workflows", exact=True).click()
+        self.open_project_tab("Workflows")
         expect(self.page).to_have_url("https://krino.test/#/projects/1/workflows")
         expect(self.page.locator("#project-workflows")).not_to_contain_text("Archived workflow")
         dialog = self.start()
@@ -3963,7 +3972,7 @@ class ProjectOverviewTests(WorkbenchHarness):
         self.open("#/projects/1")
         expect(self.overview().locator("[data-ov-item]").first).to_be_attached()
         self.assertEqual(self.keys("active"), ["task:1", "task:11", "task:16", "task:18"])
-        expect(self.overview().locator('[data-ov-item="task:18"] [data-ov="sentence"]')).to_contain_text("1 of 2 parts finished.")
+        expect(self.overview().locator('[data-ov-item="task:18"] .row-title')).to_contain_text("Mission 18")
         self.assertEqual(self.keys("planned"), ["task:12", "task:14", "task:15", "task:17", "task:2", "task:3", "task:4", "task:5"])
         # A result with no review yet, a declared-criteria mission without a verdict, and a reviewed run's decision.
         self.assertEqual(self.keys("review"), ["run:run-1", "task:6", "task:8"])
@@ -3985,35 +3994,38 @@ class ProjectOverviewTests(WorkbenchHarness):
         states = {e.get_attribute("data-ov-item"): e.get_attribute("data-planned-state") for e in found.all()}
         self.assertEqual(states, {"task:2": "queued", "task:3": "blocked", "task:4": "unassigned", "task:5": "not started",
                                   "task:12": "not started", "task:14": "blocked", "task:15": "blocked", "task:17": "not started"})
-        expect(self.overview().locator('[data-ov-item="task:17"]')).to_contain_text("An earlier outcome was accepted")
+        expect(self.overview().locator('[data-ov-item="task:17"]')).to_have_count(1)
         expect(self.overview().locator('[data-ov-item="task:3"]')).to_contain_text("waits on T-2")
-        expect(self.overview().locator('[data-ov-item="task:4"]')).to_contain_text("Nobody is assigned yet.")
+        expect(self.overview().locator('[data-ov-item="task:4"]')).to_have_count(1)
         expect(self.overview().locator('[data-ov-item="task:15"]')).to_contain_text("stopped before it finished")
 
-    def test_rows_show_who_and_one_plain_sentence_and_keep_runtime_out(self):
+    def test_rows_show_who_and_one_line_and_keep_runtime_out(self):
         self.open("#/projects/1")
         active = self.overview().locator('[data-ov-item="task:1"]')
         expect(active.locator('[data-ov="who"]')).to_have_text("Coder")
-        expect(active.locator('[data-ov="sentence"]')).to_have_text("Drafting the report. 0 of 1 parts finished.")
-        expect(active.locator('[data-ov="intended"]')).to_contain_text("Report drafted")
-        expect(active.locator('[data-ov="evidence"]')).to_contain_text("Outline saved")
+        expect(active.locator(".row-meta time")).to_have_count(1)
+        # One line: no second line, goal, evidence or progress sentence on an ordinary row.
+        expect(active.locator(".row-preview")).to_have_count(0)
+        for label in ("Goal:", "Outline saved", "Drafting the report", "Report drafted"):
+            self.assertNotIn(label, active.inner_text())
         expect(self.overview().locator('[data-ov-item="task:12"] [data-ov="who"]')).to_have_text("Ada")
         text = self.overview().inner_text().lower()
         for leaked in ("copilot", "gpt-5", "model", "runtime", "machine"):
             self.assertNotIn(leaked, text)
 
-    def test_before_acceptance_shows_intended_result_and_evidence_after_shows_the_outcome(self):
+    def test_before_acceptance_and_after_rows_keep_the_same_one_line(self):
         self.open("#/projects/1")
         review = self.overview().locator('[data-ov-item="task:6"]')
-        expect(review.locator('[data-ov="intended"]')).to_contain_text("A report")
-        expect(review.locator('[data-ov="evidence"]')).to_have_text("Draft report attached.")
-        expect(review.locator('[data-ov="sentence"]')).to_have_text("The result is ready for your review.")
+        expect(review).to_have_count(1)
+        expect(review.locator(".row-preview")).to_have_count(0)
+        expect(review.locator('[data-ov="evidence"]')).to_have_count(0)
+        expect(review.locator('[data-ov="intended"]')).to_have_count(0)
         accepted = self.overview().locator('[data-ov-item="task:7"]')
-        expect(accepted.locator('[data-ov="accepted"]')).to_contain_text("Published at /reports/7")
-        expect(accepted.locator('[data-ov="intended"]')).to_have_count(0)
-        # A reopened mission is active again; the earlier accepted outcome is not shown as a new success.
+        expect(accepted).to_have_count(1)
+        expect(accepted.locator('[data-ov="accepted"]')).to_have_count(0)
+        # A reopened mission is active again; the earlier accepted outcome stays on the item, not on the row.
         reopened = self.overview().locator('[data-ov-item="task:11"]')
-        expect(reopened.locator('[data-ov="sentence"]')).to_contain_text("An earlier outcome was accepted")
+        expect(reopened).to_have_count(1)
         expect(reopened.locator('[data-ov="accepted"]')).to_have_count(0)
 
     def test_accepted_is_collapsed_and_planned_always_shows_its_count(self):
@@ -4078,12 +4090,12 @@ class ProjectOverviewTests(WorkbenchHarness):
         expect(self.overview().locator("[data-ov-count]").first).to_be_attached()
         groups = ("needs", "active", "review", "planned")
         counts = {g: int(self.overview().locator(f'[data-ov-count="{g}"]').inner_text()) for g in groups}
-        head = self.page.locator("#project-head .project-counts")
+        head = self.page.locator("#ptab-missions-count")
         # T-16 waits on the manager, so it sits in Needs you and not in Working.
         expect(self.overview().locator('[data-ov-group="needs"] [data-ov-item="task:16"]')).to_have_count(1)
         expect(self.overview().locator("details.ov-section").first).to_contain_text("Needs you")
-        expect(head).to_contain_text(f"{counts['active']} working")
-        expect(head).to_contain_text(f"{sum(counts.values())} open items")
+        expect(self.overview().locator('[data-ov-group="active"] [data-ov-count="active"]')).to_have_text(str(counts['active']))
+        expect(head).to_have_text(str(sum(counts.values())))
 
     def test_another_persons_assignment_never_needs_you_but_the_managers_own_does(self):
         theirs = self.task(12, "open", owner_kind="person", assigned_to="Ada", agent_id=None, agent_name=None)
@@ -4093,8 +4105,8 @@ class ProjectOverviewTests(WorkbenchHarness):
         self.serve_item(theirs)
         self.serve_item(mine)
         self.open("#/projects/1")
-        expect(self.overview().locator('[data-ov-item="task:12"] .pill')).to_have_text("Planned")
-        expect(self.overview().locator('[data-ov-item="task:44"] .pill')).to_have_text("Needs you")
+        expect(self.overview().locator('[data-ov-group="planned"] [data-ov-item="task:12"]')).to_have_count(1)
+        expect(self.overview().locator('[data-ov-group="needs"] [data-ov-item="task:44"]')).to_have_count(1)
         self.open("#/item/12")
         expect(self.page.locator('[data-item="status"]')).to_have_text("Planned")
         self.open("#/item/44")
@@ -4119,7 +4131,7 @@ class ProjectOverviewTests(WorkbenchHarness):
         self.api_get["/api/projects/1"] = (200, {"project": self.project, "missions": [stopped, nobody]})
         self.open("#/projects/1")
         for task_id in (42, 43):
-            expect(self.overview().locator(f'[data-ov-item="task:{task_id}"] .pill')).to_have_text("Blocked")
+            expect(self.overview().locator(f'[data-ov-item="task:{task_id}"] .row-preview')).to_contain_text("stopped before it finished")
             expect(self.overview().locator(f'[data-ov-group="active"] [data-ov-item="task:{task_id}"]')).to_have_count(0)
 
     def test_inbox_reviewed_but_unaccepted_result_offers_a_fresh_review_only(self):
@@ -4649,7 +4661,7 @@ class ProjectOverviewTests(WorkbenchHarness):
         expect(overview.locator("[data-ov-item]").first).to_be_attached()
         for section in ("active", "planned", "review", "accepted"):
             self.assertGreater(overview.locator(f"[data-ov-section=\"{section}\"]").count(), 0, section)
-        expect(overview.locator("[data-ov-item=\"task:14\"] [data-ov=\"accepted\"]")).to_contain_text("changelog-2.4.md")
+        expect(overview.locator("[data-ov-item=\"task:14\"]")).to_have_count(1)
 
 
     # ---- manager UX QA fixes ----
@@ -4674,8 +4686,7 @@ class ProjectOverviewTests(WorkbenchHarness):
     def test_a_tool_name_is_never_shown_as_progress(self):
         next(s for s in self.desk["sessions"] if s["id"] == "s-a")["activity"] = "read"
         self.open("#/projects/1")
-        row = self.overview().locator('[data-ov-item="task:1"] [data-ov="sentence"]')
-        expect(row).to_contain_text("Reading files.")
+        expect(self.overview().locator('[data-ov-item="task:1"]')).to_have_count(1)
         self.assertNotIn("Read.", self.overview().inner_text())
 
     def test_new_mission_in_a_private_project_hides_the_internal_folder(self):
@@ -4693,10 +4704,9 @@ class ProjectOverviewTests(WorkbenchHarness):
         self.desk["tasks"] = [t]
         self.api_get["/api/projects/1"] = (200, {"project": self.project, "missions": [t]})
         self.open("#/projects/1")
-        expect(self.page.locator(".project-counts")).to_contain_text("1 open item")
+        expect(self.page.locator("#ptab-missions-count")).to_have_text("1")
         expect(self.overview().locator('[data-ov-section="review"]')).to_have_count(1)
-        expect(self.overview().locator('[data-ov="evidence"]')).to_contain_text("Draft v2 is ready for you.")
-        self.assertNotIn("completed", self.overview().locator('[data-ov="evidence"]').inner_text())
+        expect(self.overview().locator('[data-ov-item="task:22"] .row-title')).to_contain_text("Mission 22")
         expect(self.overview().locator("details.ov-section").last).to_contain_text("No current accepted result")
         self.assertNotIn("Nothing has been accepted yet", self.overview().inner_text())
         expect(self.overview().locator('[data-ov-group="review"] [data-ov-item="task:22"]')).to_have_count(1)
@@ -4708,7 +4718,7 @@ class ProjectOverviewTests(WorkbenchHarness):
         self.desk["tasks"] = [t]
         self.api_get["/api/projects/1"] = (200, {"project": self.project, "missions": [t]})
         self.open("#/projects/1")
-        expect(self.overview().locator('[data-ov-item="task:23"] [data-ov="sentence"]')).to_contain_text("Starting")
+        expect(self.overview().locator('[data-ov-item="task:23"]')).to_have_count(1)
         self.assertNotIn("stopped before it finished", self.overview().inner_text())
 
 
@@ -4769,8 +4779,8 @@ class ProjectOverviewTests(WorkbenchHarness):
         self.open("#/projects")
         expect(self.page.locator('[data-project-card="1"] .project-counts')).to_contain_text("1 open item")
         self.open("#/projects/1")
-        expect(self.page.locator("#project-head .project-counts")).to_contain_text("1 open item")
-        expect(self.overview().locator('[data-ov-section="review"]')).to_contain_text("earlier outcome was accepted")
+        expect(self.page.locator("#ptab-missions-count")).to_have_text("1")
+        expect(self.overview().locator('[data-ov-group="review"] [data-ov-item="task:22"]')).to_have_count(1)
 
     def test_a_folder_project_keeps_its_folder_row_in_new_mission(self):
         self.open("#/projects/1")
@@ -4813,10 +4823,69 @@ class ProjectOverviewTests(WorkbenchHarness):
         expect(self.overview()).to_contain_text("Nightly sync")
         open_rows = self.page.locator('#project-overview [data-ov-item]:not([data-ov-section="accepted"])').count()
         active_rows = self.page.locator('#project-overview [data-ov-group="active"] [data-ov-item]').count()
-        head = self.page.locator("#project-head .project-counts")
-        expect(head).to_contain_text(f"{open_rows} open items")
-        expect(head).to_contain_text(f"{active_rows} working")
-        expect(head).not_to_contain_text("open missions")
+        head = self.page.locator("#ptab-missions-count")
+        expect(head).to_have_text(str(open_rows))
+        expect(self.overview().locator('[data-ov-count="active"]')).to_have_text(str(active_rows))
+
+class ProjectHeaderTabsTests(ProjectOverviewTests):
+    """The project page header, the More menu and one-line mission rows (spec 4.3)."""
+
+    # Reuse the overview fixture without running its tests a second time.
+    for _name in [n for n in dir(ProjectOverviewTests) if n.startswith("test_")]:
+        locals()[_name] = None
+    del _name
+
+    def test_header_has_no_card_and_offers_new_mission(self):
+        self.open("#/projects/1")
+        head = self.page.locator("#project-head .project-head")
+        expect(head).to_have_count(1)
+        self.assertEqual(head.evaluate("(e) => e.tagName"), "DIV")
+        self.assertFalse(head.evaluate("(e) => e.classList.contains('card')"))
+        expect(head.locator("h1")).to_have_text("W")
+        expect(head.get_by_role("button", name="New mission")).to_be_visible()
+        # Folder and directory grants are not in the header; they live under Settings.
+        expect(head.locator(".project-counts, .project-tech, .project-folder")).to_have_count(0)
+
+    def test_more_menu_holds_the_four_secondary_tabs(self):
+        self.open("#/projects/1")
+        expect(self.page.locator("#project-tabs > [role=tab]")).to_have_count(3)
+        expect(self.page.locator("#project-tabs > [role=tab]").nth(0)).to_contain_text("Missions")
+        menu = self.page.locator("#project-more-menu")
+        expect(menu).to_be_hidden()
+        expect(self.page.locator("#project-more-toggle")).to_have_attribute("aria-expanded", "false")
+        self.page.locator("#project-more-toggle").click()
+        expect(menu).to_be_visible()
+        expect(menu.get_by_role("tab")).to_have_text(["Channel", "Routines", "Memory", "Workflows"])
+        self.page.keyboard.press("Escape")
+        expect(menu).to_be_hidden()
+        self.open_project_tab("Memory")
+        expect(self.page.locator("#ppanel-memory")).to_be_visible()
+        expect(self.page.locator("#project-more-toggle")).to_have_class(re.compile("\\bon\\b"))
+        self.assertEqual(self.page.locator("#project-tabs [role=tab][aria-selected=true]").count(), 1)
+
+    def test_a_mission_row_is_one_line_with_dot_code_title_and_who_and_time(self):
+        self.open("#/projects/1")
+        row = self.overview().locator('[data-ov-item="task:1"]')
+        expect(row).to_have_class(re.compile("list-row"))
+        expect(row.locator(".sdot")).to_have_count(1)
+        expect(row.locator(".row-title")).to_contain_text("T-1")
+        expect(row.locator(".row-title")).to_contain_text("Mission 1")
+        expect(row.locator(".row-meta")).to_contain_text("Coder")
+        expect(row.locator(".row-meta time")).to_have_count(1)
+        expect(row.locator(".row-preview")).to_have_count(0)
+        for label in ("Goal:", "Waiting for your answer", "Outline saved", "Brief 1"):
+            self.assertNotIn(label, row.inner_text())
+        # A blocked mission keeps its one quiet second line, because the reason is the point.
+        blocked = self.overview().locator('[data-ov-item="task:3"]')
+        expect(blocked.locator(".row-preview")).to_contain_text("waits on T-2")
+
+    def test_settings_tab_holds_the_folder_and_directory_grants(self):
+        self.open("#/projects/1")
+        self.open_project_tab("Settings")
+        expect(self.page.locator("#ppanel-settings")).to_be_visible()
+        expect(self.page.locator("#project-settings .project-folder")).to_contain_text(self.FOLDER)
+        expect(self.page.locator("#project-head")).not_to_contain_text(self.FOLDER)
+
 
 class ItemConversationTests(WorkbenchHarness):
     """The item conversation: one thread per result, attempts as compact cards, raw detail on demand."""
@@ -5014,7 +5083,7 @@ class ItemConversationTests(WorkbenchHarness):
     def test_an_overview_row_opens_the_item_conversation_not_the_mission_dialog(self):
         self.api_get["/api/projects/1"] = (200, {"project": {"id": 1, "path": self.FOLDER, "name": "W"}, "missions": [self.task]})
         self.open("#/projects/1")
-        self.page.locator("#project-overview [data-ov-item=\"task:5\"] .ov-title").click()
+        self.page.locator("#project-overview [data-ov-item=\"task:5\"] .row-title").click()
         expect(self.page).to_have_url("https://krino.test/#/item/5")
         expect(self.page.locator("#item-detail h1")).to_have_text("Launch note")
         expect(self.page.locator("#dlg-task")).not_to_be_visible()
@@ -5463,7 +5532,8 @@ class AcceptedAndReopenedUiTests(WorkbenchHarness):
         self.open("#/projects/1")
         row = page.locator('#project-overview [data-ov-item="task:5"]')
         expect(row).to_have_count(1)
-        expect(row.locator('[data-ov="accepted"]')).to_have_count(1 if accepted_text else 0)
+        # A row is one line now; an accepted row is listed under Accepted, and its outcome is read on the item.
+        expect(page.locator('#project-overview [data-ov-group="accepted"] [data-ov-item="task:5"]')).to_have_count(1 if accepted_text else 0)
         self.open("#/item/5")
         expect(page.locator("#item-detail h1")).to_have_text("Launch note")
         expect(page.locator('[data-item="accepted"]')).to_have_count(1 if accepted_text else 0)
