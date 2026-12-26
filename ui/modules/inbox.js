@@ -744,7 +744,12 @@ function previewClamp(content, key) {
     btn.setAttribute('aria-expanded', String(open));
     if (open) expanded.add(key); else expanded.delete(key);
   });
-  const fit = () => { if (!wrap.classList.contains('open')) btn.hidden = !(wrap.scrollHeight > wrap.clientHeight + 1); };
+  // Only a clipped preview gets the fade and the Show more link.
+  const fit = () => {
+    const clipped = wrap.scrollHeight > wrap.clientHeight + 1;
+    wrap.classList.toggle('clipped', clipped);
+    if (!wrap.classList.contains('open')) btn.hidden = !clipped;
+  };
   requestAnimationFrame(fit);
   return h('div', null, wrap, btn);
 }

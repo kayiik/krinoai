@@ -330,6 +330,7 @@ main { outline: none; }
 /* A review preview is four lines of text; Show more appears only when it is clipped. */
 .clamp-4 { line-height: 1.5; }
 .clamp-4:not(.open) { max-height: 6em; }
+.clamp-4:not(.clipped)::after { display: none; }
 .clamp.open::after { display: none; }
 .more { margin-top: 4px; font-size: 12.5px; }
 
