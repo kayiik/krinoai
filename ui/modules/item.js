@@ -53,11 +53,11 @@ const line = (s, n = 200) => truncate(firstLine(s), n);
 
 // The one message component. `kind` only picks a label and a data attribute; the layout is the same
 // for every entry. `actions` is a slot for per-message controls added by other features.
-export function conversationMessage({ key, kind, who, whoHref, at, summary, evidence, body, extra, details: more, detailsLabel = 'Details', actions }) {
+export function conversationMessage({ key, kind, who, whoHref, at, summary, evidence, body, extra, details: more, detailsLabel = 'Details', actions, label }) {
   const head = h('div', { class: 'item-msg-head' },
     icon(kind === 'message' ? 'message' : kind === 'acceptance' ? 'check' : 'bot', 'ico-sm'),
     who ? (whoHref ? h('a', { class: 'who', href: whoHref }, who) : h('span', { class: 'who' }, who)) : null,
-    h('span', { class: 'chip chip-outline' }, KIND_LABEL[kind] || 'Update'),
+    h('span', { class: 'chip chip-outline' }, label || KIND_LABEL[kind] || 'Update'),
     at ? timeEl(at) : null);
   return h('article', { class: 'feed-item item-msg', 'data-msg-kind': kind, ...(key ? { 'data-msg': key } : {}) },
     head,
@@ -94,10 +94,12 @@ function attemptEntry(t, a, latest, evidenceCount) {
     result ? h('div', null, h('strong', null, 'Full result'), md(result)) : null,
     a.error ? h('div', null, h('strong', null, 'Error text'), h('pre', { class: 'pre' }, a.error)) : null,
   ];
+  const draft = latest && done && t.status === 'done' && t.acceptance?.reopened === true && !t.acceptance?.accepted;
   return { at: a.ended_at || a.started_at, order: 1, node: () => conversationMessage({
     key: `attempt:${a.id}`, kind: 'attempt', at: a.ended_at || a.started_at,
     summary: sentence, evidence,
-    body: done && result && result !== evidence ? result : '', extra: onRecord, details: more }) };
+    body: done && result && result !== evidence ? result : '', extra: onRecord, details: more,
+    label: draft ? ITEM.draftChip : undefined }) };
 }
 
 // A quiet divider before each attempt of an item that has more than one. If the item was reopened between the
@@ -188,7 +190,9 @@ function stateCard(t) {
       line(outcomeText(acc.accepted_outcome)) ? [': ', line(outcomeText(acc.accepted_outcome))] : null));
   } else if (acc.reopened) {
     const earlier = acc.earlier_accepted_outcome || {};
-    lines.push(h('p', { 'data-item': 'reopened' }, h('strong', null, 'Reopened.'), ' An earlier outcome was accepted and stays on record',
+    const draft = t.status === 'done';
+    lines.push(h('p', { 'data-item': 'reopened', 'data-reopened': draft ? 'draft' : 'working' },
+      h('strong', null, draft ? ITEM.reopenedDraft : ITEM.reopenedWorking), ' ', ITEM.earlierOnRecord,
       line(outcomeText(earlier)) ? [': ', line(outcomeText(earlier))] : '.'));
   }
   const n = Number(acc.attempt_count) || 0;
