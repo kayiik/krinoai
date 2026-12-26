@@ -296,6 +296,7 @@ export const inboxProject = () => {
 };
 
 export function renderProjectScope() {
+  $('#scope').hidden = route.view === 'assistant';
   const project = inboxProject();
   const sel = $('#project-filter');
   const list = projectList().slice().sort(byName);

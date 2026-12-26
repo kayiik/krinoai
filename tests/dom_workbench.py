@@ -4715,7 +4715,7 @@ class ProjectOverviewTests(WorkbenchHarness):
     def test_a_session_route_puts_the_scope_on_the_session_project_but_the_assistant_stays_global(self):
         self.page.add_init_script("localStorage.setItem('krino.project', JSON.stringify('C:\\\\other'))")
         self.open("#/assistant")
-        expect(self.page.locator("#project-filter")).to_have_value("C:\\other")
+        expect(self.page.locator("#scope")).to_be_hidden()
         self.open("#/session/s-a")
         expect(self.page.locator("#project-filter")).to_have_value(self.FOLDER)
 
