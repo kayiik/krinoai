@@ -145,13 +145,15 @@ export class Timeline {
     this.group = null;
     // Identical system lines back to back (same words, same moment) show once with a count; every event stays in the data.
     const prev = this.list.lastElementChild;
-    if (this.rows && prev && /^tl-(note|run err)\b/.test(el.className) && prev.className === el.className
+    if (this.rows && prev && /^tl-(note|run err|msg prompt sys)\b/.test(el.className) && prev.className === el.className
         && (prev.dataset.line ?? prev.textContent) === el.textContent) {
       prev.dataset.line ??= prev.textContent;
       const n = Number(prev.dataset.repeat || 1) + 1;
       prev.dataset.repeat = String(n);
-      let badge = prev.querySelector(':scope > .tl-repeat');
-      if (!badge) { badge = h('span', { class: 'tl-repeat', title: 'The same event was recorded more than once' }); prev.appendChild(badge); }
+      // A generated prompt keeps its count in the header row; other rows carry it on the row itself.
+      const host = prev.querySelector(':scope > .tl-msg-head') || prev;
+      let badge = host.querySelector(':scope > .tl-repeat');
+      if (!badge) { badge = h('span', { class: 'tl-repeat', title: COPY.repeatedEvent }); host.appendChild(badge); }
       badge.textContent = `×${n}`;
       return prev;
     }
