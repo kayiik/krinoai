@@ -2257,3 +2257,95 @@ a.ov-title:hover { color: var(--accent-text); }
   .dialog-foot { justify-content: flex-end; }
   .dialog-foot .topbar-spacer { display: none; }
 }
+
+/* ---------- Foundations: shared components (status pill, list row, disclosure, page header, caps) ---------- */
+
+:root {
+  --pill-blue: #0f6cbd;
+  --pill-blue-soft: #e5f2fc;
+  --pill-grey: #5f6775;
+  --pill-grey-soft: #f0f1f5;
+}
+
+/* Sidebar: the dark column runs the whole height of the page, not just the first screen. */
+body { position: relative; }
+body::before { content: ""; position: absolute; inset: 0 auto 0 0; width: var(--rail-w); background: #191e32; z-index: 30; pointer-events: none; }
+#rail { bottom: 0; height: 100vh; height: 100dvh; }
+
+/* One status pill, one colour map. */
+.pill { display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 10px; border-radius: 999px; font-size: 12.5px; font-weight: 500; line-height: 1; white-space: nowrap; flex: none; }
+.pill::before { content: ""; width: 6px; height: 6px; flex: none; border-radius: 50%; background: currentColor; }
+.pill-needs { color: var(--status-needs); background: var(--status-needs-soft); }
+.pill-working { color: var(--pill-blue); background: var(--pill-blue-soft); }
+.pill-review { color: var(--accent-text); background: var(--accent-soft); }
+.pill-planned, .pill-queued, .pill-cancelled, .pill-blocked { color: var(--pill-grey); background: var(--pill-grey-soft); }
+.pill-planned::before { background: transparent; box-shadow: inset 0 0 0 1.5px currentColor; }
+.pill-blocked::before { width: 9px; height: 9px; background: linear-gradient(135deg, transparent 42%, currentColor 42%, currentColor 58%, transparent 58%); box-shadow: inset 0 0 0 1.5px currentColor; }
+.pill-failed { color: var(--status-failed); background: var(--status-failed-soft); }
+.pill-accepted { color: var(--status-done); background: var(--status-done-soft); }
+.sdot { width: 8px; height: 8px; flex: none; border-radius: 50%; display: inline-block; background: var(--idle-dot); }
+.sdot-needs { background: var(--warn-dot); }
+.sdot-working { background: var(--info-dot); box-shadow: 0 0 0 3px var(--pill-blue-soft); }
+.sdot-review { background: var(--accent); }
+.sdot-planned, .sdot-queued, .sdot-blocked, .sdot-cancelled { background: transparent; box-shadow: inset 0 0 0 1.5px var(--idle-dot); }
+.sdot-failed { background: var(--danger-dot); }
+.sdot-accepted { background: var(--run-dot); }
+
+/* One list row: status dot, title, an optional one-line preview, quiet metadata on the right. */
+.list-row { display: flex; align-items: flex-start; gap: 12px; padding: 11px 12px; border-bottom: 1px solid var(--divider); list-style: none; }
+.list-row:last-child { border-bottom: 0; }
+.list-row:hover { background: var(--surface-2); }
+.list-row > .sdot { margin-top: 7px; }
+.row-body { flex: 1 1 auto; min-width: 0; }
+.row-title { display: block; font-weight: 500; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+a.row-title:hover { text-decoration: underline; text-underline-offset: 3px; }
+.row-preview { margin: 1px 0 0; font-size: 13px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row-meta { flex: none; margin-top: 1px; font-size: 13px; color: var(--muted); white-space: nowrap; }
+
+/* "Details": a muted, closed-by-default disclosure. */
+details.disclosure, details.technical { border: 0; background: transparent; box-shadow: none; padding: 0; }
+details.disclosure > summary, details.technical > summary { display: inline-flex; align-items: center; gap: 4px; padding: 2px 0; font-size: 13px; font-weight: 400; color: var(--muted); cursor: pointer; list-style: none; }
+details.disclosure > summary::-webkit-details-marker, details.technical > summary::-webkit-details-marker { display: none; }
+details.disclosure > summary::after, details.technical > summary::after { content: "▸"; font-size: 11px; }
+details.disclosure[open] > summary::after, details.technical[open] > summary::after { content: "▾"; }
+details.disclosure > summary:hover, details.technical > summary:hover { color: var(--text); }
+
+/* One label style: sentence case, 13px, muted. */
+.eyebrow, .need-kind, .need-quote .quote-label, .q-group, .tl-tool-body .lbl, .mention-kind, .runtime-label,
+.wf-section-label, .task-sec > .lbl, .done-when .lbl, .tchip-done .lbl, .ae-sec > legend, .pv-lbl {
+  font-size: 13px; font-weight: 500; letter-spacing: 0; text-transform: none; color: var(--muted);
+}
+.need-review .need-kind, .need-settled .need-kind, .need-stalled.reason-failed .need-kind { color: var(--muted); }
+.tchip-code { color: var(--muted); font-weight: 500; }
+
+/* One card style: no coloured left border as a second status system, no card inside a card. */
+.need::before { display: none; }
+.need { padding-left: var(--sp-4); }
+.ov-need, .ov-need[class] { border-left-width: 1px; border-left-color: var(--border); }
+.queued-orphan { border-left: 0; }
+.need .need, .need .card { border: 0; box-shadow: none; background: transparent; padding-inline: 0; }
+
+/* Connection: silent while connected; a banner only when it is lost. */
+.conn-banner { position: sticky; top: var(--topbar-h); z-index: 19; display: flex; justify-content: center; padding: 6px 16px; font-size: 13px; font-weight: 500; background: var(--warn-soft); color: var(--warn); border-bottom: 1px solid var(--warn-border); }
+.conn-banner[hidden] { display: none; }
+.conn-banner.mock { background: var(--accent-soft); color: var(--accent-text); border-bottom-color: var(--accent-border); }
+
+/* Header: the avatar is the account and settings entry. */
+.avatar-btn { width: 34px; height: 34px; flex: none; display: inline-grid; place-items: center; border: 0; border-radius: 50%; background: var(--accent-soft); color: var(--accent-text); font: inherit; font-size: 13px; font-weight: 700; cursor: pointer; }
+.avatar-btn:hover { background: var(--accent-border); }
+.avatar-btn:disabled { opacity: .5; cursor: default; }
+
+/* Layout caps: lists about 960px, reading about 720px. */
+.page { max-width: 960px; }
+.page.page-wide { max-width: 1290px; }
+.session-view { max-width: 1100px; }
+.sv-grid { grid-template-columns: minmax(0, 720px) minmax(320px, 380px); justify-content: center; }
+.sv-grid:not(:has(.sv-side > :not(:empty))) { grid-template-columns: minmax(0, 720px); }
+.tl-msg { max-width: min(720px, 100%); }
+@media (max-width: 960px) {
+  .sv-grid, .sv-grid:not(:has(.sv-side > :not(:empty))) { grid-template-columns: minmax(0, 1fr); }
+}
+.rail-label-head { margin: 20px 0 8px 12px; font-size: 13px; color: #a2abc5; }
+@media (max-height: 940px) { .rail-wordmark { padding-block: 18px 20px; } }
+.tl-run .disclosure { margin-top: 2px; }
+.tl-run-detail { margin: 4px 0 0; max-width: 100%; overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.4 var(--mono); color: var(--text-2); }

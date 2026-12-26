@@ -1,6 +1,9 @@
 import { $, $$, names as personal, plainProgress, resolveModelSpec, ApiError, K, MOCK, PERM_LABEL, TOOL_LABEL, WAITING_TEXT, act, cancelMissionRequest, activeProject, add, addonById, allProjects, agentById, agentChip, agentLabel, api, assistantName, assistantSessionId, auth, busy, byName, cap, clockEl, confirmBtn, count, deliveryText, desk, details, emptyEl, enc, expandable, expanded, extLink, firstLine, focusVisible, getDraft, h, icon, inProject, inline, isAssistantSession, isDefaultAgent, isLong, isSignedIn, loadingEl, ls, md, missionAgents, modelPicker, normPath, permLabel, plural, pollSoon, projectList, reconcile, render, route, runtimeList, runtimeTiers, safeUrl, scheduleById, sessionById, sessionName, sessionProject, sessionTitle, setDraft, setSig, sigOf, splitName, stateBadge, store, taskById, taskCode, technicalDetails, timeEl, toMs, toast, toolLabel, truncate, ui, wsName, wsPath } from './core.js';
 import { blockedRecoveryForm, doneWhenEl, isLimit, openSessionBtn, reassignForm, sessLink, stopBtn, terminalBtn } from './inbox.js';
 import { prettyJson } from './session.js';
+import { statusPill } from './components.js';
+import { STATUS } from './copy.js';
+import { taskStatusKind } from './overview.js';
 import { ap, loadAgent, m4Dialog, projectPage, requestProjectTab, selectProjectTab } from './views.js';
 import { connectionSummary, loadConnections } from './connections.js';
 import { canPreviewRef, latestAttempt, refPreviewControls } from './workflows.js';
@@ -188,10 +191,10 @@ export function activityText(s) {
 
   if (s.waiting === 'reply' && !['running', 'stopped'].includes(s.state)) return WAITING_TEXT.reply;
   if (s.activity) return plainPreview(plainProgress(s.activity));
-  if (s.state === 'needs_you') return WAITING_TEXT[s.waiting] || 'Waiting for you';
+  if (s.state === 'needs_you') return WAITING_TEXT[s.waiting] || 'Needs you';
   if (s.state === 'running') return 'Working…';
   if (s.state === 'stopped') return 'Stopped';
-  return 'Turn finished';
+  return 'Idle';
 }
 
 export function agentMeta(s) {
@@ -658,7 +661,7 @@ export function taskFoot(t, col) {
   const foot = (cls, ...kids) => h('div', { class: `tchip-foot${cls ? ` ${cls}` : ''}` }, agent ? [h('span', { class: 'tchip-agent' }, agent), ' · '] : null,
     reopenedNow(t) ? [h('span', { class: 'tchip-reopened', 'data-acceptance': 'reopened' }, 'Reopened · earlier outcome kept'), ' · '] : null, kids);
   if (col === 'ready') {
-    if (t.ready) return foot('', t.auto ? 'Ready · starts soon' : 'Ready · not started');
+    if (t.ready) return foot('', t.auto ? 'Queued · starts soon' : 'Planned');
     if (Array.isArray(t.waiting_on) && t.waiting_on.length) return foot('', `waits on ${t.waiting_on.map(taskCode).join(', ')}`);
     if (t.handoff) return foot('', 'Handed off · waiting for the next owner');
     return foot('', 'Open');
@@ -674,7 +677,7 @@ export function taskFoot(t, col) {
   }
   if (col === 'needs') {
     const owner = sessionById(t.owner_session);
-    return foot('warn', h('a', {href:'#/inbox'}, 'Waiting for you in the Inbox'),
+    return foot('warn', h('a', {href:'#/inbox'}, 'Needs you in the Inbox'),
       owner?.draining || owner?.quarantine_reason ? ` · ${activityText(owner)}` : '');
   }
   if (col === 'blocked') return foot('warn', firstLine(t.note) || (Array.isArray(t.waiting_on) && t.waiting_on.length ? `waits on ${t.waiting_on.map(taskCode).join(', ')}` : 'Blocked'));
@@ -2106,8 +2109,7 @@ export function handoffBlock(hv) {
     !hv.summary && !hv.next_action ? h('pre', { class: 'pre' }, prettyJson(hv)) : null);
 }
 
-export const TASK_STATUS_CLS = { active: 'badge-running', blocked: 'badge-needs', done: 'badge-done', cancelled: 'badge-stopped' };
-export const taskStatusLabel = (t) => (t.status === 'done' && t.acceptance && !t.acceptance.accepted ? 'Ready for review' : t.status === 'open' && t.owner_kind === 'person' ? 'Waiting for you' : t.status === 'open' ? (t.ready ? 'Ready' : 'Waiting') : cap(t.status || 'open'));
+export const taskStatusLabel = (t) => STATUS[taskStatusKind(t)];
 export const ORIGIN_LABEL = { operator: 'From you', agent: 'Delegated by an agent', schedule: 'From a schedule' };
 
 // A person-owned task is never dispatched to an agent: the person does
@@ -2184,7 +2186,7 @@ export function renderTaskDialog() {
   if (body.dataset.sig === sig || busy(body)) return;
   body.dataset.sig = sig;
   const code = t.code || `T-${t.id}`;
-  const facts = [h('span', { class: `badge ${TASK_STATUS_CLS[t.status] || 'badge-info'}` }, taskStatusLabel(t))];
+  const facts = [statusPill(taskStatusKind(t))];
   const agent = agentLabel(t);
   if (isHumanTask(t)) facts.push(h('span', { class: 'chip', title: 'Owned by a person, not an agent' }, icon('user', 'ico-xs'), `Assigned to ${humanAssignee(t)}`));
   else if (agent) facts.push(agentChip(t.agent_id, agent));
@@ -2247,7 +2249,7 @@ export function renderTaskDialog() {
   if (branches.length) kids.push(taskSection(`Sub-missions (${branchCount(branches)})`, taskTree(branches)));
   if (t.brief || t.done_when) kids.push(details(`task-brief:${t.id}`, !result, 'more', 'Mission brief', h('div', { class: 'more-body stack' },
     t.brief ? taskSection('Brief', expandable(md(t.brief), `tbrief:${t.id}`, isLong(t.brief, 14, 1400))) : null,
-    t.done_when ? taskSection('Done when', h('div', { class: 'md' }, h('p', null, inline(String(t.done_when))))) : null)));
+    t.done_when ? taskSection('Goal', h('div', { class: 'md' }, h('p', null, inline(String(t.done_when))))) : null)));
   const tool = owner?.tool || t.tool, model = owner?.model || t.model, permissions = owner?.permissions || t.permissions;
   const usage = missionUsageBlock(t);
   kids.push(technicalDetails('Technical details', h('div', { class: 'stack' },

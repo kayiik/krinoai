@@ -205,7 +205,7 @@ class WorkbenchHarness(unittest.TestCase):
 
     def open(self, fragment="#/"):
         self.page.goto("https://krino.test/" + fragment)
-        expect(self.page.locator("#conn")).to_contain_text("Live")
+        expect(self.page.locator("#conn")).to_have_attribute("data-state", "live")
 
     def open_activity(self):
         self.open("#/")
@@ -637,7 +637,7 @@ class WorkbenchTests(WorkbenchHarness):
         self.page.locator("#nw-reviewer").select_option("peer")
         self.desk["agents"][-1]["archived"] = True
         self.page.reload()
-        expect(self.page.locator("#conn")).to_contain_text("Live")
+        expect(self.page.locator("#conn")).to_have_attribute("data-state", "live")
         self.page.locator("#btn-new").click()
         expect(self.page.locator("#nw-review")).to_be_checked()
         expect(self.page.locator("#nw-start")).to_be_disabled()
@@ -1176,7 +1176,7 @@ class WorkbenchTests(WorkbenchHarness):
             return drafts[b] && !drafts[a];
         }""", arg=[refs_a, refs_b])
         page.reload()
-        expect(page.locator("#conn")).to_contain_text("Live")
+        expect(page.locator("#conn")).to_have_attribute("data-state", "live")
         form = page.locator("#home-brief form")
         brief = form.get_by_label("Your brief")
         expect(form.get_by_label("Project folder")).to_have_value(r"C:\second")
@@ -1320,7 +1320,7 @@ class WorkbenchTests(WorkbenchHarness):
         toggle.click()
         expect(self.page.locator("#inspector-body")).to_be_visible()
         self.page.reload()
-        expect(self.page.locator("#conn")).to_contain_text("Live")
+        expect(self.page.locator("#conn")).to_have_attribute("data-state", "live")
         expect(self.page.locator("#inspector-body")).to_be_visible()
         toggle.click()
         expect(self.page.locator("#inspector-body")).to_be_hidden()
@@ -1564,7 +1564,7 @@ class WorkbenchTests(WorkbenchHarness):
         expect(partial.locator(".badge")).to_contain_text("Partial")
         expect(partial).to_contain_text("Push was denied; remote checks not run.")
         stopped = inbox.locator(".need-stalled")
-        expect(stopped).to_contain_text("Turn failed")
+        expect(stopped).to_contain_text("Couldn’t finish")
         expect(stopped).to_contain_text("Required folder unavailable; cannot run checks.")
         expect(stopped.get_by_role("button", name="Resume", exact=True)).to_be_visible()
         self.assertEqual(self.posts, decisions)
@@ -2323,7 +2323,7 @@ class WorkbenchTests(WorkbenchHarness):
                 # Visiting the very same fragment need not reload; that would
                 # retain the open send-back form and our click would CLOSE it.
                 self.page.reload()
-                expect(self.page.locator("#conn")).to_contain_text("Live")
+                expect(self.page.locator("#conn")).to_have_attribute("data-state", "live")
             detail = self.page.locator("#workflow-run-detail")
             summary = detail.locator(".reviewed-mission-summary")
             expect(summary).to_be_visible()
@@ -2430,7 +2430,7 @@ class WorkbenchTests(WorkbenchHarness):
         outcome = summary.locator(".reviewed-section",
                                   has=self.page.get_by_role("heading", name="Outcome", exact=True))
         expect(outcome).to_contain_text("Lead couldn’t finish")
-        expect(outcome).to_contain_text("The lead couldn’t finish: its agent run exited with code 1. Inspect its conversation for what went wrong.")
+        expect(outcome).to_contain_text("The lead couldn’t finish. The agent stopped before finishing. Inspect its conversation for what went wrong.")
         expect(outcome).not_to_contain_text("No lead result available yet.")
         expect(outcome).not_to_contain_text("T-7")
         expect(outcome).not_to_contain_text("native run")
@@ -3372,7 +3372,7 @@ class OnboardingFirstUseTests(WorkbenchHarness):
         expect(banner).to_be_hidden()
         self.assertEqual(self.page.evaluate("localStorage.getItem('krino.firstUse')"), "false")
         self.page.reload()
-        expect(self.page.locator("#conn")).to_contain_text("Live")
+        expect(self.page.locator("#conn")).to_have_attribute("data-state", "live")
         expect(self.page.locator("#setup-banner")).to_contain_text(
             "Finish setup: add your first agent so missions can run.")
         expect(self.page.locator("#setup-banner")).not_to_contain_text("Optional next steps")
@@ -3921,7 +3921,7 @@ class ProjectOverviewTests(WorkbenchHarness):
         self.open("#/projects/1")
         review = self.overview().locator('[data-ov-item="task:6"]')
         expect(review.locator('[data-ov="intended"]')).to_contain_text("A report")
-        expect(review.locator('[data-ov="evidence"]')).to_have_text("Latest evidence: Draft report attached.")
+        expect(review.locator('[data-ov="evidence"]')).to_have_text("Draft report attached.")
         expect(review.locator('[data-ov="sentence"]')).to_have_text("The result is ready for your review.")
         accepted = self.overview().locator('[data-ov-item="task:7"]')
         expect(accepted.locator('[data-ov="accepted"]')).to_contain_text("Published at /reports/7")
@@ -3945,6 +3945,7 @@ class ProjectOverviewTests(WorkbenchHarness):
         expect(accepted).to_contain_text("Mission 7")
 
     def test_needs_you_strip_groups_this_projects_cards_and_scopes_the_inbox(self):
+        next(x for x in self.desk["sessions"] if x["id"] == "s-b")["state"] = "running"  # only Inbox cards count here
         question = {"kind": "questions", "set_id": "q1", "round": 1, "task_id": 1, "code": "T-1", "title": "Which format?",
                     "session_id": "s-a", "created_at": STAMP, "questions": [{"id": "a", "headline": "Which?", "choices": []}]}
         second = {**question, "set_id": "q2", "title": "Which tone?"}
@@ -3973,9 +3974,89 @@ class ProjectOverviewTests(WorkbenchHarness):
         expect(self.page.locator("#needs-list")).not_to_contain_text("Elsewhere")
 
     def test_a_project_with_nothing_needing_you_says_so(self):
+        # T-16's conversation is the only thing waiting on the manager; once it runs again nothing is.
+        next(x for x in self.desk["sessions"] if x["id"] == "s-b")["state"] = "running"
         self.open("#/projects/1")
         expect(self.overview().locator(".ov-needs")).to_contain_text("Nothing needs you in this project.")
         expect(self.overview().locator(".ov-needs .count-pill")).to_have_text("0")
+
+    def test_overview_list_and_count_agree_on_what_needs_you(self):
+        self.open("#/projects/1")
+        self.page.locator("#project-tabs [role=tab]", has_text="Missions").first.click()
+        listed = self.page.locator("#project-missions .mini-row")
+
+        def pill(code):
+            return listed.filter(has=self.page.locator(".tchip-code", has_text=re.compile(rf"^{code}$"))).locator(".pill")
+
+        # T-16: its conversation is waiting for the manager. T-15: its conversation is gone. T-6: done, never accepted.
+        expect(pill("T-16")).to_have_text("Needs you")
+        expect(pill("T-15")).to_have_text("Blocked")
+        expect(pill("T-6")).to_have_text("Ready for review")
+        expect(pill("T-1")).to_have_text("Working")
+        expect(self.overview().locator('[data-ov-item="task:16"] .pill')).to_have_text("Needs you")
+        expect(self.overview().locator('[data-ov-item="task:15"] .pill')).to_have_text("Blocked")
+        # The count comes from the same mapping: T-16 is the one mission waiting on the manager.
+        expect(self.overview().locator(".ov-needs .count-pill")).to_have_text("1")
+        expect(self.overview().locator(".ov-needs")).to_contain_text("1 mission waiting for you")
+        expect(self.overview().locator(".ov-needs")).not_to_contain_text("Nothing needs you")
+
+    def serve_item(self, task):
+        self.api_get[f"/api/tasks/{task['id']}"] = (200, {"task": task, "subtasks": [], "messages": [], "evidence": []})
+        self.api_get[f"/api/tasks/{task['id']}/attempts"] = (200, {"task_id": task["id"], "attempt_count": 0, "history": [], "latest_attempt": None, "attempts": []})
+
+    def test_header_counts_match_the_overview_groups(self):
+        self.open("#/projects/1")
+        expect(self.overview().locator("[data-ov-count]").first).to_be_attached()
+        counts = {g: int(self.overview().locator(f'[data-ov-count="{g}"]').inner_text()) for g in ("active", "planned", "review")}
+        head = self.page.locator("#project-head .project-counts")
+        # T-16 waits on the manager and sits in the first group, so that group is "In progress", not "Working".
+        expect(self.overview().locator('[data-ov-section="active"][data-ov-item="task:16"]')).to_have_count(1)
+        expect(self.overview().locator("details.ov-section").first).to_contain_text("In progress")
+        expect(head).to_contain_text(f"{counts['active']} in progress")
+        expect(head).to_contain_text(f"{sum(counts.values())} open missions")
+
+    def test_another_persons_assignment_never_needs_you_but_the_managers_own_does(self):
+        theirs = self.task(12, "open", owner_kind="person", assigned_to="Ada", agent_id=None, agent_name=None)
+        mine = self.task(44, "open", owner_kind="person", assigned_to=None, agent_id=None, agent_name=None)
+        self.desk["tasks"] = [theirs, mine]
+        self.api_get["/api/projects/1"] = (200, {"project": self.project, "missions": [theirs, mine]})
+        self.serve_item(theirs)
+        self.serve_item(mine)
+        self.open("#/projects/1")
+        self.page.locator("#project-tabs [role=tab]", has_text="Missions").first.click()
+        rows = self.page.locator("#project-missions .mini-row")
+        expect(rows.filter(has_text="T-12").locator(".pill")).to_have_text("Planned")
+        expect(rows.filter(has_text="T-44").locator(".pill")).to_have_text("Needs you")
+        self.open("#/item/12")
+        expect(self.page.locator('[data-item="status"]')).to_have_text("Planned")
+        self.open("#/item/44")
+        expect(self.page.locator('[data-item="status"]')).to_have_text("Needs you")
+
+    def test_a_finished_mission_is_accepted_only_when_the_server_says_so(self):
+        done = self.task(40, "done", result="Report", reviewed=False)
+        self.assertFalse(done["acceptance"]["accepted"])
+        accepted = self.task(41, "done", reviewed=True, result="Report")
+        self.assertTrue(accepted["acceptance"]["accepted"])
+        self.desk["tasks"] = [done, accepted]
+        self.api_get["/api/projects/1"] = (200, {"project": self.project, "missions": [done, accepted]})
+        self.open("#/projects/1")
+        self.page.locator("#project-tabs [role=tab]", has_text="Missions").first.click()
+        rows = self.page.locator("#project-missions .mini-row")
+        expect(rows.filter(has_text="T-40").locator(".pill")).to_have_text("Ready for review")
+        expect(rows.filter(has_text="T-41").locator(".pill")).to_have_text("Accepted")
+
+    def test_an_active_mission_is_not_working_when_its_conversation_stopped_or_is_missing(self):
+        stopped = self.task(42, "active", owner_session="s-stop")
+        nobody = self.task(43, "active", owner_session=None)
+        self.desk["sessions"].append({"id": "s-stop", "agent_id": "coder", "agent_name": "Coder", "state": "stopped", "workspace": self.FOLDER})
+        self.desk["tasks"] = [stopped, nobody]
+        self.api_get["/api/projects/1"] = (200, {"project": self.project, "missions": [stopped, nobody]})
+        self.open("#/projects/1")
+        self.page.locator("#project-tabs [role=tab]", has_text="Missions").first.click()
+        rows = self.page.locator("#project-missions .mini-row")
+        for code in ("T-42", "T-43"):
+            expect(rows.filter(has_text=code).locator(".pill")).not_to_have_text("Working")
+            expect(rows.filter(has_text=code).locator(".pill")).to_have_text("Blocked")
 
     def test_inbox_reviewed_but_unaccepted_result_offers_a_fresh_review_only(self):
         reviewed = {"kind": "review", "task_id": 8, "code": "T-8", "title": "Mission 8", "result": "Done, but nobody recorded a verdict",
@@ -4017,6 +4098,7 @@ class ProjectOverviewTests(WorkbenchHarness):
             "per_criterion": [{"criterion_id": "C1", "result": "achieved", "evidence": [{"artifact_id": "a8", "version": "1"}]}]})
 
     def test_an_explicit_project_id_decides_alone_in_the_strip_and_the_inbox_filter(self):
+        next(x for x in self.desk["sessions"] if x["id"] == "s-b")["state"] = "running"  # only Inbox cards count here
         sub = "C:\\w\\sub"
         self.desk["workspaces"] += [{"id": 3, "name": "Sub", "path": sub}]
         self.desk["tasks"].append(self.task(31, "active", workspace=sub))
@@ -4223,6 +4305,7 @@ class ProjectOverviewTests(WorkbenchHarness):
         self.assertEqual(self.posts, [])
 
     def test_attention_and_other_cards_are_never_hidden_by_the_strip(self):
+        next(x for x in self.desk["sessions"] if x["id"] == "s-b")["state"] = "running"  # only Inbox cards count here
         attention = {"kind": "attention", "session_id": "s-a", "message": "Come and look", "created_at": STAMP}
         loose = {"kind": "attention", "session_id": "nobody", "message": "Unplaced note", "created_at": STAMP}
         self.desk["needs_you"] = [attention, loose]
@@ -4379,7 +4462,7 @@ class ProjectOverviewTests(WorkbenchHarness):
         expect(self.overview().locator("details.ov-section").last).to_contain_text("No current accepted result")
         self.assertNotIn("Nothing has been accepted yet", self.overview().inner_text())
         self.page.locator("#project-tabs [role=tab]", has_text="Missions").first.click()
-        badge = self.page.locator("#project-missions .badge")
+        badge = self.page.locator("#project-missions .pill")
         expect(badge).to_have_text("Ready for review")
 
     def test_an_active_item_whose_conversation_is_not_loaded_yet_is_starting(self):
@@ -4432,7 +4515,7 @@ class ProjectOverviewTests(WorkbenchHarness):
         self.open("#/projects/7")
         self.page.evaluate("location.hash = '#/item/41'")
         self.page.reload()
-        expect(self.page.locator("#conn")).to_contain_text("Live")
+        expect(self.page.locator("#conn")).to_have_attribute("data-state", "live")
         self._review_lands_in_beta()
 
     def test_leaving_the_item_for_the_rail_inbox_keeps_the_earlier_scope(self):
@@ -4589,10 +4672,10 @@ class ItemConversationTests(WorkbenchHarness):
     def test_the_status_badge_follows_the_item_projection(self):
         session = next(s for s in self.desk["sessions"] if s["id"] == "s-a")
         cases = (
-            (dict(status="active", result=None), "needs_you", "Waiting for you"),
+            (dict(status="active", result=None), "needs_you", "Needs you"),
             (dict(status="active", result=None), "running", "Working"),
             (dict(status="open", owner_session=None, ready=True, auto=True, result=None), "stopped", "Queued"),
-            (dict(status="open", owner_session=None, ready=False, auto=False, result=None), "stopped", "Not started"),
+            (dict(status="open", owner_session=None, ready=False, auto=False, result=None), "stopped", "Planned"),
             (dict(status="blocked", owner_session=None, result=None), "stopped", "Blocked"),
             (dict(status="done"), "stopped", "Ready for review"),
         )
@@ -4602,7 +4685,7 @@ class ItemConversationTests(WorkbenchHarness):
             self.serve()
             self.open("#/item/5")
             self.page.reload()
-            expect(self.page.locator("#conn")).to_contain_text("Live")
+            expect(self.page.locator("#conn")).to_have_attribute("data-state", "live")
             expect(self.page.locator("[data-item=\"status\"]")).to_have_text(word)
 
     def test_the_attempt_card_follows_the_item_without_a_reload(self):
@@ -4650,7 +4733,7 @@ class ItemConversationTests(WorkbenchHarness):
                                      "reopened_at": None, "ended_reason": None, "current": True}]
         self.serve()
         self.page.reload()
-        expect(self.page.locator("#conn")).to_contain_text("Live")
+        expect(self.page.locator("#conn")).to_have_attribute("data-state", "live")
         expect(self.page.locator("[data-item=\"accepted\"]")).to_contain_text("Accepted by Pat")
         expect(self.page.locator("[data-item=\"accepted\"]")).to_contain_text("Published at /notes/5")
         expect(self.thread().locator("[data-msg-kind=\"acceptance\"]")).to_have_count(1)
@@ -5016,7 +5099,7 @@ class PromoteTests(WorkbenchHarness):
         self.logical_projects()
         self.desk["tasks"] = []
         self.page.reload()
-        expect(self.page.locator("#conn")).to_contain_text("Live")
+        expect(self.page.locator("#conn")).to_have_attribute("data-state", "live")
         self.make(31, project="Launch plan")
         expect(self.page.locator("[data-promote=\"31\"]")).to_contain_text("Already an item")
         self.assertEqual(self.posts.count(("POST", "/api/project-identities/L1/workspace")), 1)
@@ -5499,7 +5582,7 @@ class LogicalProjectSeamTests(WorkbenchHarness):
         expect(head.locator("[data-project-objective]")).to_have_text("Ship v1 to fifty customers")
         self.assertEqual(self.bodies["/api/project-identities/L9"], {"name": "Quiet launch", "objective": "Ship v1 to fifty customers"})
         self.page.reload()
-        expect(self.page.locator("#conn")).to_contain_text("Live")
+        expect(self.page.locator("#conn")).to_have_attribute("data-state", "live")
         expect(self.page.locator("#project-head h1")).to_have_text("Quiet launch")
         expect(self.page.locator("#project-head [data-project-objective]")).to_have_text("Ship v1 to fifty customers")
         self.page.locator("#view-project .back").click()
@@ -5552,7 +5635,7 @@ class GitHubOAuthReturnTests(WorkbenchHarness):
         self.assertEqual(self.bodies["/api/connections/oauth/callback"], {"state": "y", "code": "x"})
         self.assertEqual(len(self.callbacks()), 1)
         self.page.reload()
-        expect(self.page.locator("#conn")).to_contain_text("Live")
+        expect(self.page.locator("#conn")).to_have_attribute("data-state", "live")
         self.assertEqual(len(self.callbacks()), 1)
 
     def test_the_legacy_hash_return_still_completes(self):
@@ -5597,6 +5680,58 @@ class SendBackNeverAcceptsTests(AcceptedAndReopenedUiTests):
         expect(detail.locator('[data-msg-kind="acceptance"]')).to_have_count(0)
         for text in ("earlier outcome was accepted", "Accepted the outcome", "Reopened"):
             self.assertNotIn(text, detail.inner_text())
+
+
+class FoundationsTests(WorkbenchHarness):
+    """Shared chrome: connection is silent while live, the sidebar spans the page, the pill uses one vocabulary."""
+
+    def run_events(self, result):
+        self.session_events["asst"] = [
+            {"id": 1, "type": "RUN_STARTED", "runId": "r1", "at": STAMP},
+            {"id": 2, "type": "RUN_FINISHED", "runId": "r1", "at": STAMP, "result": result}]
+
+    def test_a_failed_run_says_it_stopped_and_keeps_the_real_error_in_details(self):
+        self.run_events({"exitCode": 1, "error": "ENOENT: spawn failed", "usage": {"input": 12}})
+        self.open("#/session/asst")
+        line = self.page.locator("#tl-list .tl-run.err")
+        expect(line).to_contain_text("The agent stopped before finishing")
+        expect(line).not_to_contain_text("exit")
+        fold = line.locator("details.disclosure")
+        self.assertFalse(fold.evaluate("(e) => e.open"))
+        expect(fold.locator("pre")).not_to_be_visible()
+        fold.locator("summary").click()
+        expect(fold.locator("pre")).to_contain_text("Exit code 1")
+        expect(fold.locator("pre")).to_contain_text("ENOENT: spawn failed")
+        expect(fold.locator("pre")).to_contain_text("input: 12")
+
+    def test_a_successful_run_has_no_details_fold(self):
+        self.run_events({"exitCode": 0})
+        self.open("#/session/asst")
+        expect(self.page.locator("#tl-list .tl-run.ok")).to_contain_text("Worked")
+        expect(self.page.locator("#tl-list .tl-run details")).to_have_count(0)
+
+    def test_a_working_connection_shows_nothing(self):
+        self.open("#/")
+        expect(self.page.locator("#conn")).to_be_hidden()
+        self.assertNotIn("Live", self.page.locator("header.topbar").inner_text())
+
+    def test_the_sidebar_spans_the_full_page_height(self):
+        self.page.set_viewport_size({"width": 1440, "height": 500})
+        self.open("#/inbox")
+        self.assertGreater(self.page.evaluate("document.documentElement.scrollHeight"), 500)
+        column = self.page.evaluate("parseFloat(getComputedStyle(document.body, '::before').height)")
+        self.assertGreaterEqual(column, self.page.evaluate("document.documentElement.scrollHeight") - 1)
+        self.assertEqual(self.page.locator("#rail").bounding_box()["height"], 500)
+
+    def test_status_pills_only_use_the_agreed_words(self):
+        self.open("#/")
+        words = self.page.evaluate("""async () => {
+            const { statusPill } = await import('/ui/modules/components.js');
+            return ['needs', 'working', 'queued', 'blocked', 'review', 'planned', 'failed', 'accepted', 'cancelled', 'nonsense']
+                .map((k) => statusPill(k).textContent);
+        }""")
+        self.assertEqual(words, ["Needs you", "Working", "Queued", "Blocked", "Ready for review", "Planned",
+                                 "Failed", "Accepted", "Cancelled", "Planned"])
 
 
 if __name__ == "__main__":

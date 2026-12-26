@@ -190,7 +190,9 @@ export function renderIdentity() {
   $('#rail-assistant .rail-label').textContent = assistant;
   const name = operator === 'the operator' ? 'Operator' : operator;
   $('#operator-name').textContent = name;
-  $('#operator-initials').textContent = name.split(/\s+/).slice(0, 2).map((word) => Array.from(word)[0]?.toUpperCase()).join('');
+  const initials = name.split(/\s+/).slice(0, 2).map((word) => Array.from(word)[0]?.toUpperCase()).join('');
+  $('#operator-initials').textContent = initials;
+  $('#top-avatar').textContent = initials;
   $('#home-byline').textContent = assistant === 'Assistant' ? `${product} assistant` : assistant;
   $('#handoff-assistant').textContent = assistant;
   for (const el of $$('.back-home')) el.textContent = home;
@@ -220,15 +222,18 @@ export async function renderGlossary() {
 
 export function renderConn() {
   const el = $('#conn');
-  let cls = 'conn';
-  let text = 'Connecting…';
-  if (MOCK) { cls += ' mock'; text = 'Mock data'; }
-  else if (store.status === 'live') { cls += ' live'; text = 'Live'; }
-  else if (store.status === 'offline') { cls += ' offline'; text = 'Reconnecting…'; }
-  el.title = store.error || text;
-  if (!setSig(el, sigOf(cls, text))) return;
-  el.className = cls;
-  el.replaceChildren(h('span', { class: 'conn-text' }, text));
+  // Connection is only news when it is lost: a working connection shows nothing at all.
+  let state = 'connecting';
+  let text = '';
+  if (MOCK) { state = 'mock'; text = 'Showing sample data'; }
+  else if (store.status === 'live') state = 'live';
+  else if (store.status === 'offline') { state = 'offline'; text = 'You’re offline. Reconnecting…'; }
+  el.title = text ? store.error || text : '';
+  if (!setSig(el, sigOf(state, text))) return;
+  el.className = `conn-banner ${state}`;
+  el.dataset.state = state;
+  el.hidden = !text;
+  el.replaceChildren(...(text ? [h('span', { class: 'conn-text' }, text)] : []));
 }
 
 export function renderDatalist() {

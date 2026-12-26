@@ -1,11 +1,13 @@
 import { $, $$, names as personal, caselessName, ApiError, DRIVER_LABEL, K, MOCK, applyAccent, PERM_LABEL, POLL_MS, TOOL_LABEL, act, activeProject, add, addonById, addonList, agentById, agentChip, agentList, api, assistantSessionId, auth, basename, busy, byName, cap, confirmBtn, count, desk, details, emptyEl, enc, expanded, firstLine, getDraft, h, icon, inline, isDefaultAgent, isSignedIn, isWindows, loadingEl, ls, md, missionAgents, mock, modelPicker, normPath, permLabel, plural, pollSoon, readRun, reconcile, render, route, runtimeById, runtimeCaps, runtimeList, runtimeModels, runtimeTiers, resolveModelSpec, safeDecode, safeUrl, sessionTitle, setDraft, setSig, sigOf, stateBadge, store, taskById, taskCode, technicalDetails, tierList, timeEl, toMs, toast, toolLabel, truncate, ui, wsName, wsPath } from './core.js';
 import { allowedDirsField, directoryLines, loadGateWorkflowName, needKey, projectDirsEditor, stepKeys, workflowGateCard } from './inbox.js';
 import { talkToAssistant } from './session.js';
+import { statusPill } from './components.js';
+import { COPY } from './copy.js';
 import { renderNav, updateTitle } from './shell.js';
-import { openMissionCount, renderProjectOverview } from './overview.js';
+import { inProgressCount, openMissionCount, renderProjectOverview, taskStatusKind } from './overview.js';
 import { createProject, loadProjectIdentities, objectiveEl, objectiveOf, onProjectsChanged, openProject, projectEntry, projectHref, projectIdentities, renameControl } from './projects.js';
 import { runtimeDestination } from './composer.js';
-import { TASK_STATUS_CLS, automationAction, callout, formValue, isQueued, knowledgeItem, missionRows, reviewedLead, reviewedRunLink, reviewedStage, boardStatus, WORK_COLS, modelText, newWorkBtn, openEditMission, openNewWork, openTask, paintTabs, projectRoutines, queueItem, renderAgentQueues, renderMailFeed, renderProjectConversations, staleConversationDirectory, renderRoutineList, renderSchedules, renderWatches, routineEditor, taskStatusLabel, taskView, toolText, wireTablist, workflows } from './work.js';
+import { automationAction, callout, formValue, isQueued, knowledgeItem, missionRows, reviewedLead, reviewedRunLink, reviewedStage, boardStatus, WORK_COLS, modelText, newWorkBtn, openEditMission, openNewWork, openTask, paintTabs, projectRoutines, queueItem, renderAgentQueues, renderMailFeed, renderProjectConversations, staleConversationDirectory, renderRoutineList, renderSchedules, renderWatches, routineEditor, taskStatusLabel, taskView, toolText, wireTablist, workflows } from './work.js';
 import { connectionCheckboxField, connectionSelectField, grantTrustForRevision, loadConnections, loadTrustGrant, openBindConnectionDialog, workspaceIdForPath, connectionSummary } from './connections.js';
 import { attemptLabel, attemptOrder, attemptRecord, attemptsOf, canPreviewRef, flattenSteps, latestAttempt, localPreviewKey, receiptView, resetStepInspector, runNumber, runTelemetry, selectStep, selectedStep, inspectorVersion, statusLabel, stepInspector, stepsTable, workflowDag } from './workflows.js';
 
@@ -369,7 +371,7 @@ function reviewedFailure(r, lead, review) {
   if (noReport) return { label: `${subject} stopped`, message: `${who} stopped without reporting a result. Inspect its conversation for what went wrong.` };
   if (nativeExit) {
     return { label: `${subject} couldn’t finish`,
-      message: `${who} couldn’t finish: its agent run exited with code ${nativeExit[1]}. Inspect its conversation for what went wrong.` };
+      message: `${who} couldn’t finish. ${COPY.stoppedEarly}. Inspect its conversation for what went wrong.` };
   }
   if (step) return { label: `${subject} failed`, message: `${who} couldn’t finish: ${reason}` };
   if (raw) {
@@ -1010,7 +1012,7 @@ export function projectCard(project) {
     logical ? renameControl({ ws: project.id }, name, loadProjects) : null,
     project.about ? h('p', { class: 'project-about' }, truncate(firstLine(project.about), 240))
       : logical && objectiveOf({ ws: project.id }) ? null : h('p', { class: 'project-about' }, 'No description yet.'),
-    h('div', { class: 'project-counts' }, h('span', null, plural(Math.max(count(project.missions_open), openMissionCount((desk().tasks || []).filter((t) => normPath(t.workspace) === normPath(project.path)))), 'open mission')), h('span', null, `${count(project.working)} working`)),
+    h('div', { class: 'project-counts' }, h('span', null, plural(Math.max(count(project.missions_open), openMissionCount((desk().tasks || []).filter((t) => normPath(t.workspace) === normPath(project.path)))), 'open mission')), h('span', null, `${inProgressCount(project, (desk().tasks || []).filter((t) => normPath(t.workspace) === normPath(project.path)))} in progress`)),
     // The folder is a technical detail: it stays one click away instead of leading the card.
     logical ? null : h('details', { class: 'project-tech' }, h('summary', null, 'Folder'), h('p', { class: 'project-folder mono' }, project.path)));
 }
@@ -1147,8 +1149,9 @@ export function renderProject() {
     if (project.managed) loadProjectIdentities();
     const objective = project.managed ? objectiveOf({ ws: project.id }) : '';
     const openCount = openMissionCount(data.missions);
-    if (head.dataset.sig !== sigOf(project, objective, openCount) && !busy(head)) {
-      head.dataset.sig = sigOf(project, objective, openCount);
+    const underway = inProgressCount(project, data.missions);
+    if (head.dataset.sig !== sigOf(project, objective, openCount, underway) && !busy(head)) {
+      head.dataset.sig = sigOf(project, objective, openCount, underway);
       head.replaceChildren(h('div', { class: 'card project-head' },
         h('div', { class: 'page-head' },
           h('div', { class: 'grow' }, h('h1', null, projectPage.title),
@@ -1157,7 +1160,7 @@ export function renderProject() {
             project.managed ? renameControl({ ws: project.id }, projectPage.title, loadProject) : null),
           h('button', { type: 'button', class: 'btn btn-sm', onclick: () => openNewWork(project.path) }, icon('plus'), 'New mission')),
         project.about ? md(project.about) : objective ? null : h('p', { class: 'muted' }, 'No description yet.'),
-        h('div', { class: 'project-counts' }, h('span', null, plural(openCount, 'open mission')), h('span', null, `${count(project.working)} working`)),
+        h('div', { class: 'project-counts' }, h('span', null, plural(openCount, 'open mission')), h('span', null, `${underway} in progress`)),
         h('div', { class: 'project-tech-row' }, project.managed ? null : h('details', { class: 'project-tech' }, h('summary', null, 'Folder'),
           h('p', { class: 'project-folder mono' }, project.path)), projectDirsEditor(project))));
     }
@@ -2956,7 +2959,7 @@ export function missionRow(t) {
     h('button', { type: 'button', class: 'mini-row', onclick: () => openTask(t.id), title: t.title || code },
       h('span', { class: 'tchip-code' }, code),
       h('span', { class: 'mr-title' }, t.title || firstLine(t.brief) || 'Untitled mission'),
-      h('span', { class: `badge ${t.status === 'done' && t.acceptance && !t.acceptance.accepted ? 'badge-needs' : TASK_STATUS_CLS[t.status] || 'badge-info'}` }, taskStatusLabel(t))),
+      statusPill(taskStatusKind(t))),
     isQueued(t) ? h('button', { type: 'button', class: 'btn btn-xs btn-ghost mini-edit', title: `Edit ${code} before an agent takes it`, 'aria-label': `Edit ${code}`, onclick: () => openEditMission(t.id) }, icon('edit', 'ico-xs'), 'Edit') : null);
 }
 
