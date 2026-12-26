@@ -1,4 +1,4 @@
-import { $, $$, K, MOCK, activeProject, allProjects, api, applyAccent, basename, byName, desk, emptyEl, enc, h, icon, inProject, isAssistantSession, isEditing, ls, names, normPath, projectList, render, route, sessionById, sessionProject, setSig, sigOf, store, taskById, toMs, ui } from './core.js';
+import { $, $$, K, MOCK, activeProject, allProjects, api, applyAccent, basename, byName, desk, emptyEl, enc, h, icon, inboxHref, inProject, isAssistantSession, isEditing, ls, names, normPath, projectList, render, route, sessionById, sessionProject, setSig, sigOf, store, taskById, toMs, ui } from './core.js';
 import { assistantConversation, sv, talkToAssistant } from './session.js';
 import { itemPage } from './item.js';
 import { ap, projectPage, requestProjectTab, selectProjectTab, workflowRunPage } from './views.js';
@@ -287,8 +287,13 @@ export function reconcileRouteScope() {
   ls.set(K.project, path);
 }
 
-// The Inbox scope: this visit's explicit project if any, else the chosen filter.
-export const inboxProject = () => (route.view === 'inbox' && ui.inboxScope && allProjects().some((w) => normPath(w.path) === normPath(ui.inboxScope)) ? ui.inboxScope : activeProject());
+// The Inbox scope. A route that names a project carries it; an unknown or removed id is all projects.
+// A bare Inbox keeps the chosen filter for this visit.
+export const inboxProject = () => {
+  if (route.view !== 'inbox') return activeProject();
+  if (route.project !== undefined) return allProjects().find((w) => String(w.id) === String(route.project))?.path || '';
+  return ui.inboxScope && allProjects().some((w) => normPath(w.path) === normPath(ui.inboxScope)) ? ui.inboxScope : activeProject();
+};
 
 export function renderProjectScope() {
   const project = inboxProject();
@@ -303,7 +308,12 @@ export function renderProjectScope() {
 }
 
 export function setupProjectScope() {
-  $('#project-filter').addEventListener('change', (e) => setProject(e.currentTarget.value));
+  $('#project-filter').addEventListener('change', (e) => {
+    const path = e.currentTarget.value;
+    setProject(path);
+    // On the Inbox the chosen scope is part of the route, so a reload or a shared link keeps it.
+    if (route.view === 'inbox') location.hash = path ? inboxHref(path) : '#/inbox?project=';
+  });
 }
 
 // ---------- quick jump palette (Ctrl+K, Cmd+K on macOS) ----------

@@ -286,7 +286,10 @@ function parseRoute() {
     const q = new URLSearchParams(location.search);
     if (q.get('code') && q.get('state')) return { view: 'connections' };
   }
-  for (const view of ['assistant', 'agents', 'projects', 'addons', 'workflows', 'inbox', 'missions', 'glossary']) {
+  // The Inbox scope rides in the route: #/inbox?project=<id>. An empty value means all projects; a bare Inbox has none.
+  m = hash.match(/^#\/inbox\/?(?:\?([^#]*))?$/);
+  if (m) return { view: 'inbox', project: new URLSearchParams(m[1] || '').get('project') ?? undefined };
+  for (const view of ['assistant', 'agents', 'projects', 'addons', 'workflows', 'missions', 'glossary']) {
     if (new RegExp(`^#/${view}/?$`).test(hash)) return { view };
   }
   m = hash.match(/^#\/workflow-run\/([^/?#]+)/);
@@ -313,7 +316,7 @@ function applyRoute() {
   if (isOnboardingPending()) { showView('onboarding'); render(); return; }
   const prev = route.view;
   const prevId = route.id;
-  Object.assign(route, { id: undefined, tab: undefined }, parseRoute());
+  Object.assign(route, { id: undefined, tab: undefined, project: undefined }, parseRoute());
   closeRail();
   if (route.view !== 'assistant') ui.focusAsk = false;
   if (prev === 'workflow-run' && (route.view !== prev || route.id !== prevId)) leaveWorkflowRun();
