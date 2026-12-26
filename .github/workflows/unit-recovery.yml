@@ -23,6 +23,19 @@ jobs:
       - run: cargo test --locked project_workflow_start_pins_confirmed_revision_and_replays_accepted_request
       - run: cargo test --locked github_connection_verification_uses_token_appropriate_endpoint
       - run: cargo test --locked a_connection_lists_its_account_boards_without_mapping_any
+      - name: Check follow-up setting, connection revoke and system notices
+        run: >
+          cargo test --locked --
+          grouped_answer_asks_again_only_when_the_setting_is_on
+          follow_up_on_unclear_answers_defaults_on_and_saves_with_the_agent
+          oauth_revoke_ github_app_revoke_ a_failed_grant_revoke_ without_a_client_secret_no_github_call_is_made
+          system_notice_ a_routine_result_notice_is_linked_to_the_routine_item
+      - name: Check acceptance migration, writeback fault injection and run listing
+        run: >
+          cargo test --locked --
+          migration_writes_legacy_acceptance_rows migration_snapshots_legacy_acceptances_once
+          writeback_fault injected_writeback_fault
+          run_listing_pages_past_one_hundred_runs desk_keeps_an_old_open_run
       - name: Check mission assignment in Chromium
         working-directory: tests
         run: |
@@ -54,4 +67,15 @@ jobs:
             dom_workbench.ProjectHeaderTabsTests \
             dom_workbench.SettingsFormsTests \
             dom_workbench.GitHubProjectsSetupTests \
-            dom_workbench.SessionChatTests
+            dom_workbench.SessionChatTests \
+            dom_workbench.FoundationsTests \
+            dom_workbench.AnswerFollowUpSettingTests \
+            dom_assistant_scope.AssistantScopeTests \
+            dom_conversation_copy.ConversationCopyTests \
+            dom_item_attempt_dividers.ItemAttemptDividerTests \
+            dom_item_system_notices.ItemSystemNoticeTests \
+            dom_item_title_bar.ItemTitleBarTests \
+            dom_settings_polish.SettingsPolishTests \
+            dom_item_reopen_draft.ItemReopenDraftTests \
+            dom_form_folder.FormFolderTests \
+            dom_timeline_repeat.TimelineRepeatTests

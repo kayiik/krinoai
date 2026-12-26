@@ -52,19 +52,19 @@ class TimelineRepeatTests(WorkbenchHarness):
     def test_identical_generated_prompts_render_once_with_a_count(self):
         self.session_events["t1"] = [sys_prompt(1), sys_prompt(2)]
         self.open("#/session/t1")
-        expect(self.page.locator("#tl-list .tl-msg.prompt.sys")).to_have_count(1)
-        badge = self.page.locator("#tl-list .tl-msg.prompt.sys .tl-msg-head .tl-repeat")
+        expect(self.page.locator("#tl-list .tl-note.tl-generated")).to_have_count(1)
+        badge = self.page.locator("#tl-list .tl-note.tl-generated > .tl-repeat")
         expect(badge).to_have_text("×2")
         self.assertEqual(badge.get_attribute("title"), REPEATED_TITLE)
 
     def test_different_or_separated_generated_prompts_are_kept(self):
         self.session_events["t1"] = [sys_prompt(1, "a"), sys_prompt(2, "b")]
         self.open("#/session/t1")
-        expect(self.page.locator("#tl-list .tl-msg.prompt.sys")).to_have_count(2)
+        expect(self.page.locator("#tl-list .tl-note.tl-generated")).to_have_count(2)
 
         self.session_events["t1"] = [sys_prompt(1), *reply(), sys_prompt(3)]
         self.open("#/session/t1")
-        expect(self.page.locator("#tl-list .tl-msg.prompt.sys")).to_have_count(2)
+        expect(self.page.locator("#tl-list .tl-note.tl-generated")).to_have_count(2)
 
     def test_repeated_messages_from_the_person_are_two_turns(self):
         self.session_events["t1"] = [said(1, "Status?"), said(2, "Status?")]

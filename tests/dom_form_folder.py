@@ -21,6 +21,7 @@ class FormFolderTests(WorkbenchHarness):
 
     def test_editing_a_routine_shows_no_folder_field(self):
         self.open("#/projects/1")
+        self.page.locator("#project-more-toggle").click()
         self.page.get_by_role("tab", name="Routines").click()
         self.page.locator("#project-routines").get_by_role("button", name="Edit").first.click()
         editor = self.page.locator("#routine-editor")
@@ -32,6 +33,7 @@ class FormFolderTests(WorkbenchHarness):
 
     def test_a_new_routine_still_asks_for_the_folder(self):
         self.open("#/projects/1")
+        self.page.locator("#project-more-toggle").click()
         self.page.get_by_role("tab", name="Routines").click()
         self.page.locator("#project-routine-add").click()
         field = self.page.locator("#routine-editor").get_by_label("Project folder")
