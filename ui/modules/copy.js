@@ -26,6 +26,8 @@ export const COPY = {
   // "Not started" / "Ready. It has not been started."
   planned: STATUS.planned,
   details: 'Details',
+  // Raw audit rows stay stored; the timeline shows an identical consecutive row once with a count.
+  repeatedEvent: 'The same event was recorded more than once',
 };
 
 // Refusals from the GitHub Projects board, item link and Result field endpoints, keyed by the code the
