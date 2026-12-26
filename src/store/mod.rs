@@ -653,6 +653,8 @@ pub struct Store {
     /// a restart drops every live lease, and main refuses any new
     /// mint/dispatch for a dead lease. See src/relay/leases.rs.
     pub(crate) relay_leases: Mutex<std::collections::HashMap<String, crate::relay::leases::RelayLease>>,
+    /// Opt-in writeback fault injection (`KRINO_FAULT_WRITEBACK_FAILS`); see tracker.rs.
+    pub(crate) writeback_faults: tracker::WritebackFaults,
 }
 
 pub type Db = Arc<Store>;
@@ -1074,6 +1076,7 @@ impl Store {
             wake: Arc::new(Notify::new()),
             github_tokens: Mutex::new(std::collections::HashMap::new()),
             relay_leases: Mutex::new(std::collections::HashMap::new()),
+            writeback_faults: tracker::WritebackFaults::from_env(),
         }))
     }
 
