@@ -607,8 +607,12 @@ async fn revoke_connection(
 ) -> ApiResult {
     operator(&app, &h)?;
     blocking(move || {
-        let row = app.store.revoke_connection(&id, "operator")?;
-        Ok(Json(json!({"connection": app.store.connection_public_json(&row.id)?, "revoked": true})))
+        let revocation = app.store.revoke_connection(&id, "operator")?;
+        Ok(Json(json!({
+            "connection": app.store.connection_public_json(&revocation.connection.id)?,
+            "revoked": true,
+            "manual_grant_removal": revocation.manual_grant_removal,
+        })))
     })
     .await
 }
