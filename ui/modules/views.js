@@ -1,8 +1,8 @@
 import { $, $$, names as personal, caselessName, ApiError, DRIVER_LABEL, K, MOCK, applyAccent, PERM_LABEL, POLL_MS, TOOL_LABEL, act, activeProject, add, addonById, addonList, agentById, agentChip, agentList, api, assistantSessionId, auth, basename, busy, byName, cap, confirmBtn, count, desk, details, emptyEl, enc, expanded, firstLine, getDraft, h, icon, inline, isDefaultAgent, isSignedIn, isWindows, loadingEl, ls, md, missionAgents, mock, modelPicker, normPath, permLabel, plural, pollSoon, readRun, reconcile, render, route, runtimeById, runtimeCaps, runtimeList, runtimeModels, runtimeTiers, resolveModelSpec, safeDecode, safeUrl, sessionTitle, setDraft, setSig, sigOf, stateBadge, store, taskById, taskCode, technicalDetails, tierList, timeEl, toMs, toast, toolLabel, truncate, ui, wsName, wsPath } from './core.js';
 import { allowedDirsField, directoryLines, loadGateWorkflowName, needKey, projectDirsEditor, stepKeys, workflowGateCard } from './inbox.js';
 import { talkToAssistant } from './session.js';
-import { statusPill } from './components.js';
-import { COPY } from './copy.js';
+import { disclosure, statusPill } from './components.js';
+import { COPY, SETTINGS_COPY } from './copy.js';
 import { renderNav, updateTitle } from './shell.js';
 import { inProgressCount, openItemCount, renderProjectOverview, taskStatusKind } from './overview.js';
 import { createProject, loadProjectIdentities, objectiveEl, objectiveOf, onProjectsChanged, openProject, projectEntry, projectHref, projectIdentities, renameControl } from './projects.js';
@@ -977,7 +977,7 @@ export const projectsPage = { items: null, loading: false, error: null, lastLoad
 export const projectPage = {
   id: null, detail: null, loading: false, error: null, lastLoad: 0, seq: 0, title: '', tab: 'missions',
   query: '', memory: null, memoryQuery: null, memoryError: null, memoryLoading: false, memorySeq: 0, memoryTimer: 0, memoryLast: 0,
-  workflowRuns: null, workflowError: null, workflowLoading: false, workflowLast: 0,
+  workflowRuns: null, workflowNext: null, workflowError: null, workflowLoading: false, workflowLast: 0,
 };
 export const projectDraftKey = (id, kind) => `project:${id}:${kind}`;
 export const projectFormValues = (form) => Object.fromEntries(new FormData(form));
@@ -1015,7 +1015,7 @@ export function projectCard(project) {
     logical ? renameControl({ ws: project.id }, name, loadProjects) : null,
     project.about ? h('p', { class: 'project-about' }, truncate(firstLine(project.about), 240))
       : logical && objectiveOf({ ws: project.id }) ? null : h('p', { class: 'project-about' }, 'No description yet.'),
-    h('div', { class: 'project-counts' }, h('span', null, plural(openItemCount(project, projectTasks(project)), 'open item')), h('span', null, `${inProgressCount(project, projectTasks(project))} in progress`)),
+    h('div', { class: 'project-counts' }, h('span', null, plural(openItemCount(project, projectTasks(project)), 'open item')), h('span', null, `${inProgressCount(project, projectTasks(project))} working`)),
     // The folder is a technical detail: it stays one click away instead of leading the card.
     logical ? null : h('details', { class: 'project-tech' }, h('summary', null, 'Folder'), h('p', { class: 'project-folder mono' }, project.path)));
 }
@@ -1056,7 +1056,7 @@ export function enterProject(id, tab) {
   projectPage.id = id;
   projectPage.title = 'Project';
   applyRequestedTab();
-  for (const selector of ['#project-head', '#project-overview', '#project-missions', '#project-workflows', '#project-workflow-runs', '#project-conversation-directory', '#project-channel', '#project-messages', '#project-memory']) {
+  for (const selector of ['#project-head', '#project-overview', '#project-workflows', '#project-workflow-runs', '#project-conversation-directory', '#project-channel', '#project-messages', '#project-memory']) {
     const box = $(selector);
     box.replaceChildren();
     box.dataset.sig = '';
@@ -1107,7 +1107,7 @@ export function leaveProject() {
   Object.assign(projectPage, {
     id: null, detail: null, loading: false, error: null, lastLoad: 0, title: '',
     query: '', memory: null, memoryQuery: null, memoryError: null, memoryLoading: false, memoryTimer: 0, memoryLast: 0,
-    workflowRuns: null, workflowError: null, workflowLoading: false, workflowLast: 0,
+    workflowRuns: null, workflowNext: null, workflowError: null, workflowLoading: false, workflowLast: 0,
   });
   selectProjectTab('missions', false);
 }
@@ -1165,7 +1165,7 @@ export function renderProject() {
             project.managed ? renameControl({ ws: project.id }, projectPage.title, loadProject) : null),
           h('button', { type: 'button', class: 'btn btn-sm', onclick: () => openNewWork(project.path) }, icon('plus'), 'New mission')),
         project.about ? md(project.about) : objective ? null : h('p', { class: 'muted' }, 'No description yet.'),
-        h('div', { class: 'project-counts' }, h('span', null, plural(openCount, 'open item')), h('span', null, `${underway} in progress`)),
+        h('div', { class: 'project-counts' }, h('span', null, plural(openCount, 'open item')), h('span', null, `${underway} working`)),
         h('div', { class: 'project-tech-row' }, project.managed ? null : h('details', { class: 'project-tech' }, h('summary', null, 'Folder'),
           h('p', { class: 'project-folder mono' }, project.path)), projectDirsEditor(project))));
     }
@@ -1176,11 +1176,6 @@ export function renderProject() {
     reconcile($('#project-queues'), (desk().standing_queues || []).filter((l) => l.project_id === project.id && l.paused).map((l) => ({
       key: `lane:${l.agent_id}`, sig: sigOf(l), render: () => queueItem(l), // copy-lint: technical
     })));
-    const missions = missionRows(data.missions);
-    $('#project-missions-count').textContent = String(missions.length);
-    reconcile($('#project-missions'), missions.length
-      ? [{ key: 'missions', sig: sigOf(missions, missions.filter((m) => m.run_id).map((m) => [reviewedLead(m), reviewedStage(m), boardStatus(m)])), render: () => h('ul', { class: 'mini-rows' }, missions.map(missionRow)) }]
-      : [{ key: 'empty', sig: 'empty', render: () => h('p', { class: 'muted' }, 'No missions in this project yet.') }]);
     renderProjectOverview($('#project-overview'), project, data.missions || []);
     renderMailFeed($('#project-channel'), data.channel || [], 'No channel posts yet. Share a note above.');
     renderMailFeed($('#project-messages'), data.messages || [], 'No direct messages yet.', true);
@@ -1190,14 +1185,25 @@ export function renderProject() {
 }
 
 // Use the existing project-filtered run directory, not the globally bounded desk history.
-async function loadProjectWorkflowRuns() {
+// The first page refreshes everything already listed; "Show more" appends the next page.
+async function loadProjectWorkflowRuns(more = false) {
   const { id, seq, detail } = projectPage;
   if (!detail || projectPage.workflowLoading || store.authFailed) return;
+  if (more && projectPage.workflowNext == null) return;
   projectPage.workflowLoading = true;
+  const loaded = projectPage.workflowRuns?.length || 0;
+  const path = more
+    ? `/api/workflow-runs?project_id=${enc(id)}&offset=${projectPage.workflowNext}`
+    : `/api/workflow-runs?project_id=${enc(id)}&limit=${Math.min(500, Math.max(100, loaded))}`;
   try {
-    const data = await api('GET', `/api/workflow-runs?project_id=${enc(id)}`);
+    const data = await api('GET', path);
     if (seq !== projectPage.seq) return;
-    projectPage.workflowRuns = (data.workflow_runs || []).filter((r) => String(r.workspace_id) === String(id));
+    const page = (data.workflow_runs || []).filter((r) => String(r.workspace_id) === String(id));
+    // A run started between pages shifts the offsets, so appended pages can repeat a run already listed.
+    const listed = more ? projectPage.workflowRuns || [] : [];
+    const seen = new Set(listed.map((r) => r.id));
+    projectPage.workflowRuns = more ? [...listed, ...page.filter((r) => !seen.has(r.id))] : page;
+    projectPage.workflowNext = data.next_offset ?? null;
     projectPage.workflowError = null;
   } catch (err) {
     if (seq === projectPage.seq) projectPage.workflowError = err;
@@ -1226,9 +1232,11 @@ function renderProjectWorkflows(project) {
       h('a', { href: `#/workflow-run/${enc(r.id)}` }, runNumber(r) != null ? `Run ${runNumber(r)}` : 'Run'),
       ' · ', statusLabel(r.status), ' · Revision ', r.definition_revision, ' · ', timeEl(r.created_at)),
   }));
+  if (runs && projectPage.workflowNext != null) items.push({ key: 'more', sig: sigOf('more', projectPage.workflowNext),
+    render: () => h('p', null, h('button', { type: 'button', class: 'btn btn-sm', onclick: () => loadProjectWorkflowRuns(true) }, 'Show more')) });
   if (projectPage.workflowError) items.unshift({ key: 'error', sig: projectPage.workflowError.message,
     render: () => h('p', { role: 'alert' }, projectPage.workflowError.message, ' ',
-      h('button', { type: 'button', class: 'btn btn-sm', onclick: loadProjectWorkflowRuns }, 'Try again')) });
+      h('button', { type: 'button', class: 'btn btn-sm', onclick: () => loadProjectWorkflowRuns() }, 'Try again')) });
   else if (!runs) items.push({ key: 'loading', sig: 'loading', render: () => loadingEl('Loading runs…') });
   else if (!runs.length) items.push({ key: 'empty', sig: 'empty', render: () => h('p', { class: 'muted' }, 'No runs in this project yet.') });
   reconcile($('#project-workflow-runs'), items);
@@ -1361,7 +1369,7 @@ export function setupProjects() {
 
 // ---------- settings (#/settings/<tab>) ----------
 
-export const SETTINGS_TABS = ['personalization', 'models', 'clis', 'defaults', 'advanced'];
+export const SETTINGS_TABS = ['personalization', 'models', 'clis', 'defaults', 'access', 'advanced'];
 const ACCENT_SWATCHES = [['#5b5bd6', 'Indigo'], ['#7c3aed', 'Violet'], ['#2563eb', 'Blue'], ['#0ea5e9', 'Sky'], ['#0f9d8a', 'Teal'],
   ['#16a34a', 'Green'], ['#d97706', 'Amber'], ['#ef5b2f', 'Orange'], ['#e11d48', 'Rose']];
 const NAME_ERROR = 'Names must be 1–40 characters on one line';
@@ -1585,6 +1593,7 @@ export function leaveSettings() {
   Object.assign(st, { tab: null, extra: {}, version: '', focus: false });
   for (const tab of SETTINGS_TABS) {
     const f = settingsForm(tab);
+    if (!f) continue;
     f.reset();
     f.dataset.dirty = '';
     f.base = null;
@@ -1633,7 +1642,7 @@ function runtimeSummary(rt) {
     const args = Array.isArray(cfg.args) ? cfg.args.join(' ') : '';
     bits.push([cfg.executable || '(command)', args].filter(Boolean).join(' '));
   } else {
-    bits.push(cfg.executable || 'auto-detected from PATH');
+    bits.push(cfg.executable || SETTINGS_COPY.autoDetected);
   }
   return bits.join(' · ');
 }
@@ -1649,7 +1658,7 @@ function runtimeStatusText(rt) {
     const note = stObj.note || (models.length ? `${plural(models.length, 'model')} available` : '');
     return `Last ${check} passed${note ? ` · ${note}` : ''}${relay ? ' · CLI execution not tested' : ''}`;
   }
-  return rt.driver === 'opencode-server' ? 'Not tested yet — click Test to fetch models' : 'Not tested yet — click Test to verify';
+  return rt.driver === 'opencode-server' ? SETTINGS_COPY.notTestedFetch : SETTINGS_COPY.notTestedClick;
 }
 
 function syncRuntimesInState(updated) {
@@ -1741,18 +1750,17 @@ function renderRuntimes() {
         pollSoon();
       },
     });
-    return h('article', { class: 'card', style: 'padding:12px 14px' },
-      h('div', { class: 'page-head', style: 'margin-bottom:6px;gap:8px;align-items:center' },
-        h('div', { class: 'grow' },
-          h('div', { style: 'display:flex;gap:8px;align-items:center;flex-wrap:wrap' },
-            h('strong', null, rt.name),
-            h('span', { class: 'chip' }, DRIVER_LABEL[rt.driver] || rt.driver),
-            okBadge,
-            models.length ? h('span', { class: 'chip' }, plural(models.length, 'model')) : null),
-          h('p', { class: 'hint mono', style: 'margin:4px 0 0' }, runtimeSummary(rt)),
-          h('p', { class: 'hint', style: 'margin:2px 0 0' }, runtimeStatusText(rt),
-            !relayMachineUnavailable(rt) && stObj.checked_at ? [' · ', timeEl(stObj.checked_at)] : null)),
-        h('div', { class: 'page-actions', style: 'gap:6px;flex-wrap:wrap' }, testBtn, editBtn, delBtn)));
+    // One row per CLI: name, status, one quiet line. Paths and checks sit under Details.
+    return h('article', { class: 'list-row cli-row' },
+      h('div', { class: 'row-body' },
+        h('div', { class: 'cli-title' }, h('strong', null, rt.name), okBadge),
+        h('p', { class: 'row-preview' }, [DRIVER_LABEL[rt.driver] || rt.driver, models.length ? ` · ${plural(models.length, 'model')}` : ''].flat()),
+        disclosure(`cli:${rt.id}`, SETTINGS_COPY.details, [
+          h('p', { class: 'hint mono' }, runtimeSummary(rt)),
+          h('p', { class: 'hint' }, runtimeStatusText(rt),
+            !relayMachineUnavailable(rt) && stObj.checked_at ? [' · ', timeEl(stObj.checked_at)] : null),
+        ])),
+      h('div', { class: 'page-actions', style: 'gap:6px;flex-wrap:wrap' }, testBtn, editBtn, delBtn));
   });
   box.replaceChildren(...cards);
 }
@@ -2102,6 +2110,7 @@ export function setupSettings() {
   personalization.addEventListener('input', renderTold);
   for (const tab of SETTINGS_TABS) {
     const f = settingsForm(tab);
+    if (!f) continue;
     f.addEventListener('input', () => { f.dataset.dirty = '1'; });
     f.addEventListener('change', () => { f.dataset.dirty = '1'; });
     f.addEventListener('submit', async (e) => {

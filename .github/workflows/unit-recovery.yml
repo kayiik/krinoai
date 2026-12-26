@@ -22,6 +22,7 @@ jobs:
       - run: cargo test --locked conversation_directory_pages_within_the_selected_project
       - run: cargo test --locked project_workflow_start_pins_confirmed_revision_and_replays_accepted_request
       - run: cargo test --locked github_connection_verification_uses_token_appropriate_endpoint
+      - run: cargo test --locked a_connection_lists_its_account_boards_without_mapping_any
       - name: Check mission assignment in Chromium
         working-directory: tests
         run: |
@@ -50,4 +51,6 @@ jobs:
             dom_workbench.WorkbenchTests.test_expired_access_request_cannot_be_approved \
             dom_workbench.RoutineDraftTests \
             dom_workbench.ProjectWorkflowTests \
+            dom_workbench.SettingsFormsTests \
+            dom_workbench.GitHubProjectsSetupTests \
             dom_workbench.SessionChatTests

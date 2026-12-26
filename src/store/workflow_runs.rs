@@ -491,7 +491,10 @@ pub fn render_step_template(
     rendered
 }
 
-const RUN_COLS: &str = "id,workflow_id,definition_revision,definition,workspace_id,request_id,inputs,status,error,created_at,updated_at,completed_at,trigger,parent_run_id,mission_id,handoff";
+/// Run statuses with no further transition (see `validate_run_transition`).
+pub(crate) const RUN_TERMINAL: &[&str] = &["completed", "failed", "cancelled"];
+
+const RUN_COLS: &str ="id,workflow_id,definition_revision,definition,workspace_id,request_id,inputs,status,error,created_at,updated_at,completed_at,trigger,parent_run_id,mission_id,handoff";
 const STEP_COLS: &str = "id,run_id,step_key,kind,generation,attempt,status,task_id,decision_id,note,output_summary,created_at,updated_at,completed_at,refs,route,revises_task_id,iteration,branch_key,parent_step_key,input,artifact_id,artifact_version,review_task_id,review_proposal";
 
 fn json_column<T: serde::de::DeserializeOwned>(r: &rusqlite::Row, i: usize) -> rusqlite::Result<T> {
@@ -1403,7 +1406,7 @@ impl Store {
         let role = role.trim();
         let was_blocked = self.tx(|c| {
             let run = run_in(c, run_id)?;
-            if matches!(run.status.as_str(), "completed" | "failed" | "cancelled") {
+            if RUN_TERMINAL.contains(&run.status.as_str()) {
                 return Err(conflict(
                     "RUN_TERMINAL",
                     format!("A {} run's roles cannot be rebound", run.status),
@@ -8006,21 +8009,61 @@ impl Store {
         workspace_id: Option<i64>,
         limit: usize,
     ) -> Result<Vec<Value>> {
+        Ok(self.workflow_runs_page(workflow_id, workspace_id, limit, 0)?.0)
+    }
+
+    /// The desk's run feed: every run that has not finished, whatever its age,
+    /// plus the most recent finished runs up to `finished_limit`. Newest first.
+    pub fn desk_workflow_runs(&self, finished_limit: usize) -> Result<Vec<Value>> {
+        let finished = RUN_TERMINAL.iter().map(|s| format!("'{s}'")).collect::<Vec<_>>().join(",");
         let c = self.db();
         let mut st = c.prepare(&format!(
             "SELECT {RUN_COLS} FROM workflow_runs
-            WHERE (?1 IS NULL OR workflow_id=?1) AND (?2 IS NULL OR workspace_id=?2)
-            ORDER BY created_at DESC,id DESC LIMIT ?3"
+            WHERE status NOT IN ({finished}) OR id IN (
+                SELECT id FROM workflow_runs WHERE status IN ({finished})
+                ORDER BY created_at DESC,id DESC LIMIT ?1)
+            ORDER BY created_at DESC,id DESC"
         ))?;
         let rows = st
+            .query_map(params![i64::try_from(finished_limit).unwrap_or(i64::MAX)], run_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let runs = rows
+            .iter()
+            .map(|row| Self::workflow_run_json_in(&c, row))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(runs)
+    }
+
+    /// One page of runs, newest first, skipping `offset` runs. The flag says
+    /// whether another page follows.
+    pub fn workflow_runs_page(
+        &self,
+        workflow_id: Option<&str>,
+        workspace_id: Option<i64>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<Value>, bool)> {
+        let c = self.db();
+        let limit = limit.min(500);
+        let mut st = c.prepare(&format!(
+            "SELECT {RUN_COLS} FROM workflow_runs
+            WHERE (?1 IS NULL OR workflow_id=?1) AND (?2 IS NULL OR workspace_id=?2)
+            ORDER BY created_at DESC,id DESC LIMIT ?3 OFFSET ?4"
+        ))?;
+        // One extra row tells whether the next page has anything in it.
+        let mut rows = st
             .query_map(
-                params![workflow_id, workspace_id, limit.min(500) as i64],
+                params![workflow_id, workspace_id, (limit + 1) as i64, i64::try_from(offset).unwrap_or(i64::MAX)],
                 run_row,
             )?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        rows.iter()
+        let more = rows.len() > limit;
+        rows.truncate(limit);
+        let runs = rows
+            .iter()
             .map(|row| Self::workflow_run_json_in(&c, row))
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        Ok((runs, more))
     }
 
     pub(crate) fn workflow_gate_cards(&self) -> Result<Vec<Value>> {
@@ -8697,6 +8740,47 @@ mod tests {
         let listed = s.workflow_runs(Some(&def.id), None, 100).unwrap();
         let numbers: Vec<_> = listed.iter().map(|r| (r["id"].as_str().unwrap().to_owned(), r["run_number"].as_i64().unwrap())).collect();
         assert!(numbers.contains(&(first.id.clone(), 1)) && numbers.contains(&(second.id.clone(), 2)) && numbers.contains(&(third.id.clone(), 3)));
+    }
+
+    #[test]
+    fn run_listing_pages_past_one_hundred_runs() {
+        let (s, dir) = route_store();
+        let def = routed(&s, json!({"steps":[mission("source", &[])]}));
+        let ids: Vec<String> = (1..=105)
+            .map(|i| s.start_workflow_run(&def.id, dir.path().to_str().unwrap(), &json!({}), &format!("r{i}"), i).unwrap().id)
+            .collect();
+        let (first, more) = s.workflow_runs_page(Some(&def.id), None, 100, 0).unwrap();
+        assert_eq!((first.len(), more), (100, true));
+        assert_eq!(first[0]["id"], ids[104], "newest run leads the first page");
+        let (rest, more) = s.workflow_runs_page(Some(&def.id), None, 100, 100).unwrap();
+        assert_eq!((rest.len(), more), (5, false));
+        assert_eq!(rest[4]["id"], ids[0], "the oldest run closes the last page");
+        let listed: std::collections::HashSet<String> = first.iter().chain(rest.iter())
+            .map(|r| r["id"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(listed.len(), 105, "no run is repeated or skipped across pages");
+        assert_eq!(s.workflow_runs(Some(&def.id), None, 100).unwrap().len(), 100);
+        assert!(s.workflow_runs_page(Some(&def.id), None, 100, 105).unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn desk_keeps_an_old_open_run_beyond_the_recent_finished_runs() {
+        let (s, dir) = route_store();
+        let def = routed(&s, json!({"steps":[mission("source", &[])]}));
+        let ids: Vec<String> = (1..=106)
+            .map(|i| s.start_workflow_run(&def.id, dir.path().to_str().unwrap(), &json!({}), &format!("r{i}"), i).unwrap().id)
+            .collect();
+        let old_open = ids[0].clone();
+        {
+            let c = s.db();
+            c.execute("UPDATE workflow_runs SET status='completed' WHERE id!=?1", [&old_open]).unwrap();
+            c.execute("UPDATE workflow_runs SET status='running' WHERE id=?1", [&old_open]).unwrap();
+        }
+        let desk = s.desk().unwrap();
+        let listed: Vec<String> = desk["workflow_runs"].as_array().unwrap().iter()
+            .map(|r| r["id"].as_str().unwrap().to_owned()).collect();
+        assert!(listed.contains(&old_open), "the old open run stays in the desk feed");
+        assert_eq!(listed.len(), 101, "the 100 most recent finished runs plus the open one");
+        assert_eq!(listed[0], ids[105], "newest first");
     }
 
     #[test]

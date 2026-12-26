@@ -3,6 +3,8 @@ import { humanAssignee, isHumanTask, openTask, reopenControl } from './work.js';
 import { outcomeText, statusKindFor, taskItem } from './overview.js';
 import { sourceCard } from './promote.js';
 import { statusPill } from './components.js';
+import { loadConnections, workspaceIdForPath } from './connections.js';
+import { openLinkItemDialog } from './github-board.js';
 import { COPY } from './copy.js';
 
 // The three writeback states in the manager's words. The server sends the same words as `label`; these are the fallback.
@@ -172,7 +174,7 @@ function stateCard(t) {
     if (wb.state === 'failed') {
       if (wb.conflict) lines.push(conflictDetails({ field_name: itemPage.tracker.result_field?.name, result: wb.value, result_clipped: wb.value_clipped }));
       else if (wb.last_error) lines.push(h('p', { class: 'hint', 'data-item': 'writeback-error' }, wb.last_error));
-      const btn = h('button', { type: 'button', class: 'btn btn-sm', 'data-item': 'writeback-retry' }, 'Retry the GitHub update');
+      const btn = h('button', { type: 'button', class: 'btn btn-sm', 'data-item': 'writeback-retry' }, 'Retry GitHub update');
       btn.addEventListener('click', () => act(btn, () => retryWriteback(t.id), retryNote).then((r) => { if (r) { itemPage.lastLoad = 0; loadItem(); } }));
       lines.push(btn);
     }
@@ -190,12 +192,26 @@ function stateCard(t) {
       reopenControl(t, `${taskCode(t.id)} reopened`, () => { itemPage.lastLoad = 0; loadItem(); })) : null);
 }
 
+// The More menu. Its one entry links this item to a GitHub Projects item on a linked board.
+function moreMenu(t) {
+  const menu = h('details', { class: 'item-more-menu', 'data-item': 'more' },
+    h('summary', { class: 'btn btn-sm btn-quiet' }, 'More'),
+    h('div', { class: 'item-more-list', role: 'menu' },
+      h('button', { type: 'button', role: 'menuitem', 'data-item': 'link-github', onclick: () => { menu.open = false; void openLinkItem(t); } }, 'Link to GitHub item…')));
+  return menu;
+}
+
+async function openLinkItem(t) {
+  const linked = (await loadConnections(workspaceIdForPath(t.workspace))).filter((c) => c.status === 'active' && c.board);
+  openLinkItemDialog(t, itemPage.tracker, { connections: linked, onDone: () => { itemPage.lastLoad = 0; loadItem(); } });
+}
+
 function itemHead(t, code, project, item) {
   const intended = line(t.done_when);
   return h('div', { class: 'card item-head' },
     h('div', { class: 'item-head-top' },
       h('div', { class: 'task-title-row' }, h('span', { class: 'chip chip-code' }, code), h('h1', { 'data-item': 'title' }, t.title || 'Untitled mission')),
-      h('button', { type: 'button', class: 'btn btn-sm btn-quiet', 'data-item': 'manage', onclick: () => openTask(t.id) }, 'Manage this item')),
+      h('div', { class: 'item-head-actions' }, h('button', { type: 'button', class: 'btn btn-sm btn-quiet', 'data-item': 'manage', onclick: () => openTask(t.id) }, 'Manage this item'), moreMenu(t))),
     h('p', { class: 'ov-meta item-meta' }, statusBadge(t, item), h('span', { 'data-item': 'who' }, `Assigned to ${responsible(t)}`),
       t.owner_session ? [h('span', { class: 'sep', 'aria-hidden': 'true' }, '·'), h('a', { 'data-item': 'conversation', href: `#/session/${enc(t.owner_session)}` }, 'Open the current conversation')] : null,
       project ? [h('span', { class: 'sep', 'aria-hidden': 'true' }, '·'), h('a', { href: `#/projects/${enc(project.id)}` }, project.name || 'Project')] : null),

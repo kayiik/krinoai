@@ -141,11 +141,13 @@
     <div class="page-head">
       <div class="grow"><h1>Settings</h1><p class="page-sub">Make the app yours, choose the models and CLIs agents use, and set defaults for new missions.</p></div>
     </div>
+    <div class="settings-shell">
     <div class="tabs tabs-line" role="tablist" aria-label="Settings sections" id="settings-tabs">
       <button type="button" role="tab" id="st-personalization" aria-controls="sp-personalization" data-tab="personalization">Personalization</button>
       <button type="button" role="tab" id="st-models" aria-controls="sp-models" data-tab="models">Models</button>
       <button type="button" role="tab" id="st-clis" aria-controls="sp-clis" data-tab="clis">CLIs</button>
       <button type="button" role="tab" id="st-defaults" aria-controls="sp-defaults" data-tab="defaults">Defaults</button>
+      <button type="button" role="tab" id="st-access" aria-controls="sp-access" data-tab="access">Access</button>
       <button type="button" role="tab" id="st-advanced" aria-controls="sp-advanced" data-tab="advanced">Advanced</button>
       <a class="tab-link" href="#/connections">Connections</a>
     </div>
@@ -220,7 +222,7 @@
         </div>
         <p class="hint">Register local CLIs (Copilot, Agency, OpenCode ACP, or custom ACP tools) and as many remote OpenCode servers as you like. Each entry has its own credentials, models, and tier mappings.</p>
         <details class="technical" data-technical id="clis-technical">
-          <summary>Technical details</summary>
+          <summary>Details</summary>
           <p class="hint">Local OpenCode ACP keeps its generated config in Krino’s runtimes folder. OpenCode servers connect outbound over loopback HTTP or remote HTTPS and expose their live model catalog on test.</p>
         </details>
         <div id="relay-pairing-hint" class="relay-pairing-hint" hidden>
@@ -235,16 +237,6 @@
         <p role="status" id="harness-status" class="hint"></p>
       </section>
 
-      <details class="card panel" id="claude-print-box">
-        <summary><strong>Claude Code print (one-shot text only)</strong></summary>
-        <form class="form-grid" id="form-clis" data-settings-form novalidate style="margin-top:12px">
-          <p class="hint">Optional trusted local Claude executable and literal model for one-time text tasks in Missions. No tools, MCP, project context or continuations. Clear the path to disable.</p>
-          <label class="field"><span>Claude executable</span><input name="generic_executable" autocomplete="off" spellcheck="false"></label>
-          <label class="field"><span>Claude model ID</span><input name="generic_model" autocomplete="off" spellcheck="false"></label>
-          <label class="check"><input type="checkbox" name="generic_auth"> <span>Supply KRINO_CLAUDE_API_KEY to Claude</span></label>
-          <div class="form-actions"><button type="submit" class="btn btn-primary">Save</button></div>
-        </form>
-      </details>
     </div>
 
     <div class="tab-body settings-panel" role="tabpanel" id="sp-defaults" aria-labelledby="st-defaults" hidden>
@@ -271,7 +263,7 @@
       </form>
     </div>
 
-    <div class="tab-body settings-panel" role="tabpanel" id="sp-advanced" aria-labelledby="st-advanced" hidden>
+    <div class="tab-body settings-panel" role="tabpanel" id="sp-access" aria-labelledby="st-access" hidden>
       <section class="card panel" aria-labelledby="h-access">
         <div class="page-head" style="margin-bottom:6px;align-items:center">
           <h2 id="h-access" style="margin:0">Access code &amp; sign-in</h2>
@@ -287,44 +279,62 @@
           <div class="form-actions"><button type="submit" class="btn btn-primary btn-sm">Update access code</button></div>
         </form>
       </section>
-      <section class="card panel" aria-labelledby="h-mcp-steer">
+      <section class="card panel" aria-labelledby="h-mcp-key">
+        <h2 id="h-mcp-key">MCP key</h2>
+        <p class="hint">Keys let external agents (Copilot CLI, Claude Code, OpenCode, Cursor) use Krino’s MCP endpoint. What they can do is described under Advanced.</p>
         <div class="page-head" style="margin-bottom:6px;align-items:center;gap:8px">
-          <h2 id="h-mcp-steer" style="margin:0">Steer Krino via MCP</h2>
           <span class="topbar-spacer"></span>
           <button type="button" class="btn btn-primary btn-sm" id="btn-mcp-key-gen">Generate MCP key</button>
           <button type="button" class="btn btn-sm btn-ghost" id="btn-mcp-key-revoke" hidden>Revoke</button>
         </div>
-        <p class="hint">Expose Krino’s Streamable HTTP MCP endpoint so external agents (Copilot CLI, Claude Code, OpenCode, Cursor) can inspect the desk, create/manage missions, and steer live conversations.</p>
         <label class="field" style="max-width:300px"><span>Key label <small>which client is this for?</small></span><input id="mcp-key-label" maxlength="32" placeholder="default" autocomplete="off"></label>
         <p class="hint mono" id="mcp-key-status"></p>
         <div id="mcp-key-list"></div>
         <pre id="mcp-key-snippet" class="mono" style="margin-top:8px;padding:10px;overflow:auto" hidden></pre>
       </section>
-      <section class="card panel" aria-labelledby="h-technical">
-        <h2 id="h-technical">Technical details</h2>
-        <label class="check"><input type="checkbox" id="technical-default"> <span>Show technical details by default</span></label>
-        <p class="hint">Unfolds the technical details on missions, conversations and progress.</p>
-      </section>
-      <section class="card panel" aria-labelledby="h-watches">
-        <h2 id="h-watches">Assistant watches</h2>
-        <p class="hint">Updates the assistant asked to hear about when a mission changes. Each one is used once. Delete one to stop it.</p>
-        <details class="technical" data-technical id="watches-technical">
-          <summary>Technical details</summary>
-          <p class="hint">At most 20 active watches. Each matching mission change uses its watch, even when automatic check-ins are paused.</p>
-        </details>
-        <div id="watches-list" class="feed"></div>
-      </section>
+    </div>
+
+    <div class="tab-body settings-panel" role="tabpanel" id="sp-advanced" aria-labelledby="st-advanced" hidden>
       <form class="card panel form-grid" id="form-advanced" data-settings-form novalidate>
         <h2>Assistant check-ins</h2>
         <label class="check"><input type="checkbox" name="automatic_check_ins" aria-describedby="check-ins-hint"> <span>Allow automatic check-ins</span></label>
         <p class="hint" id="check-ins-hint">Lets watched mission changes wake your assistant, up to 10 automatic check-ins per rolling hour. A further matching change pauses the assistant; skipped changes are not replayed. Allow 10 more starts another fixed batch.</p>
-        <h2>Extra deny rules</h2>
+        <details class="disclosure" id="deny-disclosure">
+          <summary>Blocked commands</summary>
         <label class="field"><span>Extra deny rules</span>
           <textarea name="extra_deny" rows="3" spellcheck="false" class="mono" aria-describedby="deny-hint"></textarea>
         </label>
         <p class="hint" id="deny-hint">One rule per line, for example shell(rm -rf).</p>
+        </details>
         <div class="form-actions"><button type="submit" class="btn btn-primary">Save advanced settings</button></div>
       </form>
+      <section class="card panel" aria-labelledby="h-watches">
+        <h2 id="h-watches">Assistant watches</h2>
+        <p class="hint">Updates the assistant asked to hear about when a mission changes. Each one is used once. Delete one to stop it.</p>
+        <details class="technical" data-technical id="watches-technical">
+          <summary>Details</summary>
+          <p class="hint">At most 20 active watches. Each matching mission change uses its watch, even when automatic check-ins are paused.</p>
+        </details>
+        <div id="watches-list" class="feed"></div>
+      </section>
+      <details class="card panel disclosure" id="mcp-disclosure">
+        <summary><strong>Steer Krino via MCP</strong></summary>
+        <p class="hint">Exposes Krino’s Streamable HTTP MCP endpoint so external agents can inspect the desk, create and manage missions, and steer live conversations. Keys are created under <a href="#/settings/access">Access</a>.</p>
+      </details>
+      <details class="card panel disclosure" id="claude-print-box">
+        <summary><strong>Claude Code print</strong> <span class="hint">one-shot text only</span></summary>
+        <form class="form-grid" id="form-clis" data-settings-form novalidate style="margin-top:12px">
+          <p class="hint">Optional trusted local Claude executable and literal model for one-time text tasks in Missions. No tools, MCP, project context or continuations. Clear the path to disable.</p>
+          <label class="field"><span>Claude executable</span><input name="generic_executable" autocomplete="off" spellcheck="false"></label>
+          <label class="field"><span>Claude model ID</span><input name="generic_model" autocomplete="off" spellcheck="false"></label>
+          <label class="check"><input type="checkbox" name="generic_auth"> <span>Supply KRINO_CLAUDE_API_KEY to Claude</span></label>
+          <div class="form-actions"><button type="submit" class="btn btn-primary">Save</button></div>
+        </form>
+      </details>
+      <div class="advanced-row">
+        <label class="check"><input type="checkbox" id="technical-default"> <span>Show technical details by default</span></label>
+        <p class="hint">Unfolds the technical details on missions, conversations and progress.</p>
+      </div>
       <section class="card panel" aria-labelledby="h-legacy">
         <h2 id="h-legacy">Legacy schedules</h2>
         <label class="check"><input type="checkbox" id="legacy-toggle"> <span>Show legacy schedules</span> <span class="count-pill" id="schedules-count"></span></label>
@@ -347,6 +357,7 @@
         </div>
       </section>
       <p class="hint" id="settings-port"></p>
+    </div>
     </div>
   </div>
 
@@ -412,14 +423,6 @@
       </div>
       <div id="project-overview" class="ov" aria-label="Project overview"></div>
       <div class="tab-body project-main" role="tabpanel" id="ppanel-missions" aria-labelledby="ptab-missions">
-        <section class="card panel" aria-labelledby="project-missions-title">
-          <div class="panel-head">
-            <span class="ico-slot" data-ico="task" aria-hidden="true"></span>
-            <h2 id="project-missions-title">Missions</h2>
-            <span class="count-pill" id="project-missions-count"></span>
-          </div>
-          <div id="project-missions"></div>
-        </section>
       </div>
 
       <div class="tab-body project-main" role="tabpanel" id="ppanel-conversations" aria-labelledby="ptab-conversations" hidden>

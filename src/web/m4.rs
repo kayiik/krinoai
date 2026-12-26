@@ -46,6 +46,7 @@ pub(super) fn routes() -> Router<Shared> {
             "/api/connections/{id}/board",
             post(map_connection_board).delete(unmap_connection_board),
         )
+        .route("/api/connections/{id}/boards", get(connection_boards))
         .route("/api/connections/{id}/board/items", get(connection_board_items))
         .route("/api/connections/{id}/board/items/{item_id}", get(connection_board_item))
         .route("/api/connections/{id}/rotate-secret", post(rotate_connection_secret))
@@ -398,7 +399,23 @@ async fn workflow_runs(
         })
         .transpose()?
         .unwrap_or(100);
-    blocking(move || Ok(Json(json!({"workflow_runs":app.store.workflow_runs(q.get("workflow_id").map(String::as_str),project,limit)?})))).await
+    let offset = q
+        .get("offset")
+        .map(|s| {
+            s.parse::<i64>()
+                .ok()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| bad("offset must be an integer from 0 to 9223372036854775807"))
+        })
+        .transpose()?
+        .unwrap_or(0);
+    blocking(move || {
+        let (runs, more) = app.store.workflow_runs_page(q.get("workflow_id").map(String::as_str), project, limit, offset)?;
+        // The next offset is present only when another page exists.
+        let next_offset = more.then_some(offset.saturating_add(runs.len()));
+        Ok(Json(json!({"workflow_runs":runs,"next_offset":next_offset})))
+    })
+    .await
 }
 
 async fn workflow_run(
@@ -663,6 +680,16 @@ async fn unmap_connection_board(
     blocking(move || {
         app.store.unmap_connection_board(&id, "operator")?;
         Ok(Json(json!({"connection": app.store.connection_public_json(&id)?})))
+    })
+    .await
+}
+
+/// The GitHub Projects boards the connection's account owns, for choosing one to map.
+async fn connection_boards(State(app): State<Shared>, h: HeaderMap, Path(id): Path<String>) -> ApiResult {
+    operator(&app, &h)?;
+    blocking(move || {
+        let (boards, truncated) = app.store.connection_boards(&id)?;
+        Ok(Json(json!({"boards": boards, "truncated": truncated})))
     })
     .await
 }
@@ -2745,6 +2772,8 @@ mod tests {
                 json!({"task_id":task.id,"triggers":null}),
             ),
             ("GET", "/api/workflow-runs?limit=0", json!({})),
+            ("GET", "/api/workflow-runs?offset=-1", json!({})),
+            ("GET", "/api/workflow-runs?offset=9223372036854775808", json!({})),
             ("GET", "/api/workflow-runs?project_id=no", json!({})),
         ] {
             let (status, error) = request(&app, method, path, body, true).await;

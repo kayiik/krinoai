@@ -1,7 +1,7 @@
 // Shared presentation components: status pill, list row, disclosure and page header.
 // They only build elements; every caller decides which state a thing is in.
 import { details, h } from './core.js';
-import { STATUS } from './copy.js';
+import { STATUS, refusalSentence } from './copy.js';
 
 // A status pill. `kind` is a STATUS key; the visible word always comes from the vocabulary.
 export function statusPill(kind, attrs = {}) {
@@ -35,4 +35,14 @@ export function pageHead({ title, sub, actions }) {
   return h('div', { class: 'page-head' },
     h('div', { class: 'grow' }, h('h1', null, title), sub ? h('p', { class: 'page-sub' }, sub) : null),
     actions ? h('div', { class: 'page-actions' }, actions) : null);
+}
+
+// A refusal in plain words. The sentence is what the person reads; the code and the server's own message sit under Details.
+export function refusalNotice(err, key = 'refusal') {
+  const code = err?.code || 'unknown';
+  return h('div', { class: 'hint hint-warn refusal', role: 'alert', 'data-refusal': code },
+    h('p', { 'data-refusal-text': '' }, refusalSentence(err)),
+    disclosure(`${key}:${code}`, 'Details', h('div', { class: 'stack' },
+      h('p', { class: 'hint' }, 'Code: ', h('code', { 'data-refusal-code': '' }, code)),
+      err?.message ? h('p', { class: 'hint' }, err.message) : null)));
 }

@@ -5,6 +5,7 @@
 // returns has_* flags, and the private key / refresh token fields
 // are write-only textareas.
 import { $, activeProject, act, agentById, api, byName, confirmBtn, desk, emptyEl, enc, h, icon, loadingEl, ls, K, plural, pollSoon, sigOf, store, timeEl, toast, wsName } from './core.js';
+import { boardSection } from './github-board.js';
 
 export const connState = { list: [], loaded: false, loading: false, workspaceId: null, selected: null, detail: null, promise: null, grantNotice: null };
 
@@ -163,6 +164,17 @@ async function loadConnectionDetail(id) {
   renderConnectionsPage();
 }
 
+// Take a changed connection (or the same one, changed in place) and redraw the page.
+function applyConnection(next) {
+  if (next?.id) {
+    const i = connState.list.findIndex((x) => x.id === next.id);
+    if (i >= 0) connState.list[i] = next;
+  }
+  const box = $('#connections-list');
+  if (box) delete box.dataset.sig;
+  renderConnectionsPage();
+}
+
 function connectionDetail(id) {
   const c = connectionById(id);
   if (!c) return null;
@@ -180,6 +192,7 @@ function connectionDetail(id) {
       h('dt', null, 'Scopes'), h('dd', null, (c.scopes || []).join(', ') || '—'),
       h('dt', null, 'Repos'), h('dd', null, (c.repos || []).join(', ') || '—'),
       h('dt', null, 'Secrets on file'), h('dd', null, [c.has_app_key ? 'App private key' : null, c.has_refresh_token ? 'OAuth refresh token' : null, c.has_webhook_secret ? 'Webhook secret' : null, c.has_client_secret ? 'OAuth client secret' : null].filter(Boolean).join(', ') || 'None')),
+    boardSection(c, { onChange: applyConnection }),
     h('p', null, 'Granted agents: ', agentNames.length ? agentNames.join(', ') : 'none yet — grant agents on their Agent page.'),
     h('p', null, 'Schedules using it: ', schedules.length ? schedules.map((s) => s.name || s.id).join(', ') : 'none.'),
     c.status === 'revoked' ? h('p', { class: 'hint' }, 'This connection is revoked and kept as history. It cannot be tested or edited.') : h('div', { class: 'need-actions' },

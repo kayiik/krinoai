@@ -2244,7 +2244,7 @@ a.ov-title:hover { color: var(--accent-text); }
 .tl-prompt-more[open] > summary { margin-bottom: var(--sp-2); }
 
 /* ---------- Settings: hierarchy only ---------- */
-#view-settings .settings-panel { max-width: 860px; display: grid; gap: var(--sp-3); }
+#view-settings .settings-panel { display: grid; gap: var(--sp-3); }
 #view-settings .settings-panel > .card { padding: var(--sp-4) var(--sp-5); }
 #view-settings .settings-panel h2 { font-size: 16px; }
 #view-settings .settings-panel .hint { max-width: 72ch; }
@@ -2475,3 +2475,34 @@ details.disclosure > summary:hover, details.technical > summary:hover { color: v
 .sv-fold > div:empty { display: none; }
 .tl-hide-tools { font-size: 12px; color: var(--muted); margin: 4px 0 6px; }
 .tl-generated { color: var(--muted); font-size: 12.5px; }
+/* Settings: left sub-nav, forms capped at 720px, the CLI list at 960px. */
+.settings-shell { display: grid; grid-template-columns: 196px minmax(0, 1fr); gap: 28px; align-items: start; }
+.settings-shell > .tabs-line { grid-column: 1; grid-row: 1; position: sticky; top: 16px; flex-direction: column; align-items: stretch; gap: 2px; margin: 0; padding: 0; background: transparent; border-bottom: 0; overflow: visible; }
+.settings-shell > .tabs-line [role="tab"], .settings-shell > .tabs-line .tab-link { width: 100%; text-align: left; border-radius: 8px; padding: 8px 10px; }
+.settings-shell > .tabs-line [role="tab"][aria-selected="true"] { background: var(--accent-soft); color: var(--accent-text); box-shadow: none; }
+.settings-shell > .tabs-line [role="tab"][aria-selected="true"]::after { display: none; }
+.settings-shell > .tab-body { grid-column: 2; grid-row: 1; min-width: 0; margin-top: 0; }
+#sp-clis.settings-panel { max-width: 960px; }
+#sp-defaults.settings-panel, #sp-models.settings-panel, #sp-personalization.settings-panel, #sp-access.settings-panel, #sp-advanced.settings-panel { max-width: 720px; }
+.advanced-row { display: grid; gap: 6px; padding: 4px 2px; }
+.cli-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.disclosure > summary { cursor: pointer; color: var(--text-2); }
+@media (max-width: 760px) {
+  .settings-shell { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+  .settings-shell > .tabs-line { grid-row: 1; position: static; flex-direction: row; overflow-x: auto; scrollbar-width: none; }
+  .settings-shell > .tabs-line [role="tab"], .settings-shell > .tabs-line .tab-link { width: auto; flex: none; }
+  .settings-shell > .tab-body { grid-column: 1; grid-row: 2; }
+}
+
+/* GitHub Projects setup: board block, Result field, item link menu. */
+.item-head-actions { display: flex; align-items: center; gap: var(--sp-2); flex: none; }
+.item-more-menu { position: relative; }
+.item-more-menu > summary { list-style: none; cursor: pointer; }
+.item-more-menu > summary::-webkit-details-marker { display: none; }
+.item-more-list { position: absolute; right: 0; top: calc(100% + 4px); z-index: 20; min-width: 200px; display: grid; gap: 2px; padding: var(--sp-1); background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-sm); box-shadow: var(--shadow-lg); }
+.item-more-list [role="menuitem"] { text-align: left; background: none; border: 0; padding: 6px 8px; border-radius: var(--radius-sm); font: inherit; color: var(--text); cursor: pointer; }
+.item-more-list [role="menuitem"]:hover, .item-more-list [role="menuitem"]:focus-visible { background: var(--surface-2); }
+.board-setup h4 { margin: var(--sp-3) 0 var(--sp-1); font-size: 14px; }
+.board-picker, .result-field-picker { display: grid; gap: var(--sp-2); margin-top: var(--sp-2); }
+.board-setup .need-actions { margin-top: var(--sp-2); }
+.refusal p { margin: 0 0 4px; }
