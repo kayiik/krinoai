@@ -835,7 +835,7 @@ export function renderSessionHead(s) {
   const attCard = needs.some((n) => needKind(n) === 'attention');
   const sig = sigOf(s.name, s.state, s.waiting, s.activity, s.activity_at, s.draining, s.quarantine_reason, s.workspace, s.project, s.project_id, s.tool, s.model, s.permissions, s.origin, att, attCard,
     task && [task.code, task.title, task.status, task.done_when, task.owner_session, task.tracker?.writeback?.state, isAccepted(task), status], model, tier, currentAssistant, hasPendingSend(s.id), parent && [parent.id, parent.name], sched && sched.name, s.runs, wsName(s.workspace),
-    s.agent_id, s.agent_name, s.message_budget, s.message_budget_scope, assistant, assistant && assistantName(),
+    s.agent_id, s.agent_name, s.message_budget, s.message_budget_scope, assistant, assistant && assistantName(), assistant && assistantSessionId(),
     assistant && [s.pending, (s.queued_messages || []).length, archived, pendingDecision], original, (sv.detail?.runs || []).length, (sv.detail?.messages || []).length, needs.map(needKind).join(','));
   if (box.dataset.sig === sig || busy(box)) return;
   box.dataset.sig = sig;
@@ -904,7 +904,11 @@ export function renderSessionHead(s) {
       stopBtn(s.id, 'btn btn-sm', true, 'Retry stop')));
   }
   lines.push(h('div', { class: 'sv-activity' }, h('span', { class: 'act', title: activityText(s) }, activityText(s)), timeEl(s.activity_at || s.updated_at)));
+  // A rebuild keeps the overflow menu open: its history loads on the toggle, so a menu that was open
+  // is reopened and reloads instead of showing an empty history.
+  const wasOpen = !!box.querySelector('.sv-menu[open]');
   box.replaceChildren(h('div', { class: `sv-head-inner${assistant ? ' sv-assistant' : ''}` }, ...lines));
+  if (wasOpen) { const again = box.querySelector('.sv-menu'); if (again) again.open = true; }
 }
 
 export function renderWorkflowPanel(s) {
