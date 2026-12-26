@@ -3749,8 +3749,7 @@ class ProjectWorkflowTests(WorkbenchHarness):
         expect(dialog).to_contain_text("Required inputs: topic")
         expect(dialog).to_contain_text("Participants: Engineer")
         expect(dialog).to_contain_text("Decisions: review")
-        expect(dialog.get_by_label("Workspace")).to_have_value(self.one)
-        expect(dialog.get_by_label("Workspace")).not_to_be_editable()
+        expect(dialog.get_by_label("Workspace")).to_be_hidden()
         mission = dialog.get_by_label("Link evidence to mission")
         expect(mission.locator("option")).to_have_text(["No linked mission", "T-21 · Alpha mission"])
         dialog.get_by_label("Inputs").fill('{"topic":"cancelled draft"}')
@@ -3770,6 +3769,7 @@ class ProjectWorkflowTests(WorkbenchHarness):
         expect(self.page.locator("#project-head")).to_contain_text("Beta")
         dialog = self.start()
         expect(dialog.get_by_label("Workspace")).to_have_value(self.two)
+        expect(dialog.get_by_label("Workspace")).to_be_hidden()
         expect(dialog.get_by_label("Inputs")).to_have_value("{}")
         expect(dialog.get_by_label("Link evidence to mission").locator("option")).to_have_text(
             ["No linked mission", "T-24 · Beta mission"])
