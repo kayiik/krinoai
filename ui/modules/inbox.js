@@ -683,7 +683,7 @@ export function stalledCard(n, inSession, key = `stalled:${n.session_id}`) {
   const failed = n.reason === 'failed';
   // "Couldn't finish: <plain reason>". A bare exit code is not a reason: the real error stays under Details.
   const plain = n.detail && !EXIT_CODE_RE.test(n.detail) ? firstLine(String(n.detail)) : '';
-  const label = failed ? `${STALL_LABEL.failed}: ${plain ? truncate(plain, 140) : COPY.stoppedEarly.charAt(0).toLowerCase() + COPY.stoppedEarly.slice(1)}` : STALL_LABEL[n.reason] || 'Stalled';
+  const label = failed ? `${STALL_LABEL.failed}: ${plain ? truncate(plain, 140) : COPY.stoppedEarly}` : STALL_LABEL[n.reason] || 'Stalled';
   card.appendChild(needHead(failed ? 'alert' : 'pause', label, n));
   if (!failed) card.appendChild(h('div', { class: 'need-text' }, n.detail ? md(n.detail) : STALL_TEXT[n.reason] || 'The session stopped making progress.'));
   else if (n.detail) card.appendChild(details(`stalled-detail:${id}`, false, 'disclosure', [COPY.details], h('div', { class: 'need-text muted' }, md(n.detail))));
@@ -731,6 +731,24 @@ const REVIEW_FOLLOW_NOTES = {
   'follow-sent': { toast: 'Your note was sent', note: 'Your note was sent. Check the mission to see who picked it up.' },
 };
 
+// A review preview is four lines. "Show more" appears only when the text is actually clipped.
+function previewClamp(content, key) {
+  const isOpen = expanded.has(key);
+  const wrap = h('div', { class: isOpen ? 'clamp clamp-4 open' : 'clamp clamp-4' }, content);
+  const btn = h('button', { type: 'button', class: 'linkish more', 'aria-expanded': String(isOpen), hidden: !isOpen }, isOpen ? 'Show less' : 'Show more');
+  btn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const open = !wrap.classList.contains('open');
+    wrap.classList.toggle('open', open);
+    btn.textContent = open ? 'Show less' : 'Show more';
+    btn.setAttribute('aria-expanded', String(open));
+    if (open) expanded.add(key); else expanded.delete(key);
+  });
+  const fit = () => { if (!wrap.classList.contains('open')) btn.hidden = !(wrap.scrollHeight > wrap.clientHeight + 1); };
+  requestAnimationFrame(fit);
+  return h('div', null, wrap, btn);
+}
+
 export function reviewCard(n, key, inSession) {
   const taskId = n.task_id;
   const task = taskById(taskId);
@@ -758,7 +776,7 @@ export function reviewCard(n, key, inSession) {
       : 'This result was reviewed but no verdict was recorded. Review it again to decide.'));
   }
   card.appendChild(h('div', { class: 'need-text' }, n.result
-    ? expandable(md(n.result), `result:${taskId}`, isLong(n.result, 4, 360))
+    ? previewClamp(md(n.result), `result:${taskId}`)
     : h('p', { class: 'muted' }, 'Finished without a written result.')));
   if (n.partial_reports?.length) {
     card.appendChild(h('p', { class: 'hint-warn' }, `Accept includes these current partial reports: ${n.partial_tasks.join(', ')}.`));

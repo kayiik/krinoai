@@ -1648,7 +1648,6 @@ function loadNewWorkDraft(project, conversation, selectedAgent = '') {
 
 // The Home primary button names the action it performs; the dialog's Start is always a mission.
 const PRIMARY_LABEL = { start: 'Start mission', board: 'Save as planned', convo: 'Start conversation' };
-const ACTION_BUTTON = { start: '#nw-start', board: '#nw-board', convo: '#nw-convo' };
 // The action chosen under Home's composer; the dialog has no choice and always starts a mission.
 function homeAction() {
   const picked = $('#nw-action');
@@ -1964,7 +1963,8 @@ export function setupNewWork() {
     e.preventDefault();
     if (compose.task) saveEdit($('#nw-save'));
     else if (compose.conversation) submitNew('convo', $('#nw-convo'));
-    else { const mode = homeAction(); submitNew(mode, $(ACTION_BUTTON[mode])); }
+    // The visible primary carries the progress state whichever action it performs.
+    else submitNew(homeAction(), $('#nw-start'));
   });
   $('#nw-save').addEventListener('click', () => saveEdit($('#nw-save')));
   $('#dlg-new').addEventListener('close', () => {

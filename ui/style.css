@@ -327,6 +327,9 @@ main { outline: none; }
 .clamp { position: relative; max-height: 9.5em; overflow: hidden; }
 .clamp::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 2.4em; background: linear-gradient(to bottom, transparent, var(--clamp-bg, var(--surface))); pointer-events: none; }
 .clamp.open { max-height: none; }
+/* A review preview is four lines of text; Show more appears only when it is clipped. */
+.clamp-4 { line-height: 1.5; }
+.clamp-4:not(.open) { max-height: 6em; }
 .clamp.open::after { display: none; }
 .more { margin-top: 4px; font-size: 12.5px; }
 

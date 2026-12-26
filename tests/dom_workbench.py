@@ -1077,7 +1077,7 @@ class WorkbenchTests(WorkbenchHarness):
         self.open()
         form = self.page.locator("#home-brief form")
         expect(form.get_by_role("button", name="Start mission")).to_be_visible()
-        expect(form.get_by_role("button", name="Add to board")).to_be_hidden()
+        expect(form.get_by_role("button", name="Save as planned")).to_be_hidden()
         folder = form.get_by_label("Project folder")
         expect(folder).to_be_hidden()
         form.locator("#nw-project > summary").click()
@@ -1087,7 +1087,7 @@ class WorkbenchTests(WorkbenchHarness):
         form.locator("#nw-more > summary").click()
         form.get_by_label("Done when").fill("It includes an evidence link")
         with self.page.expect_response("**/api/tasks"):
-            form.get_by_role("button", name="Add to board").click()
+            form.get_by_role("button", name="Save as planned").click()
         self.assertEqual({k: self.bodies["/api/tasks"][k] for k in ("workspace", "brief", "done_when", "auto")},
                          {"workspace": r"C:\other-folder", "brief": "Prepare a report",
                           "done_when": "It includes an evidence link", "auto": False})
@@ -1104,6 +1104,23 @@ class WorkbenchTests(WorkbenchHarness):
         expect(primary).to_have_text("Start conversation")
         choice.get_by_text("Start now").click()
         expect(primary).to_have_text("Start mission")
+
+    def test_home_progress_state_stays_on_the_visible_primary_for_every_action(self):
+        routes = []
+        self.page.route("**/api/tasks", lambda r: routes.append(r))
+        self.open("#/")
+        form = self.page.locator("#home-brief form")
+        form.get_by_label("Your brief").fill("Plan the report")
+        primary = form.locator("#nw-start")
+        form.locator("#nw-action").get_by_text("Save as planned").click()
+        expect(primary).to_have_text("Save as planned")
+        primary.click()
+        self.wait_for_held_route(routes, "the planned request must be held")
+        expect(primary).to_have_class(re.compile("busy"))
+        expect(primary).to_be_disabled()
+        expect(form.locator("#nw-board")).not_to_have_class(re.compile("busy"))
+        routes[0].fulfill(json={"task": {"id": 9, "code": "T-9", "owner_session": None}})
+        expect(primary).to_be_enabled()
 
     def test_home_keeps_a_new_brief_typed_while_the_previous_mission_starts(self):
         self.desk["agents"].append({"id": "writer", "name": "Writer"})
@@ -4228,6 +4245,57 @@ class ProjectOverviewTests(WorkbenchHarness):
         expect(card.get_by_role("button", name="Send answers")).to_be_enabled()
         card.get_by_label("Skip for now").check()
         expect(card.locator(".q-progress")).to_have_text("0 of 1 decided, 1 skipped")
+
+    def test_inbox_filter_tabs_count_the_cards_each_tab_shows(self):
+        question = self.question_card()
+        self.desk["needs_you"] = [question, review(8), {"kind": "stalled", "session_id": "asst", "reason": "failed",
+                                                        "detail": "Required folder unavailable; cannot run checks.", "created_at": STAMP}]
+        self.open("#/inbox")
+        tabs = self.page.locator("#needs-filters button")
+        counts = []
+        for i in range(tabs.count()):
+            tabs.nth(i).click()
+            shown = tabs.nth(i).locator("[data-filter-count]").inner_text()
+            counts.append(shown)
+            expect(self.page.locator("#needs-list > .need")).to_have_count(int(shown))
+        self.assertEqual(counts, ["3", "1", "1", "0", "1"])
+
+    def test_problem_card_reads_couldnt_finish_with_the_plain_reason(self):
+        self.desk["needs_you"] = [{"kind": "stalled", "session_id": "asst", "reason": "failed",
+                                   "detail": "Required folder unavailable; cannot run checks.", "created_at": STAMP}]
+        self.desk.pop("grouped_needs", None)
+        self.open("#/inbox")
+        card = self.page.locator(".need-stalled")
+        expect(card).to_contain_text("Couldn’t finish: Required folder unavailable; cannot run checks.")
+        expect(card.get_by_role("button", name="Retry", exact=True)).to_be_visible()
+
+    def test_a_bare_exit_code_says_the_agent_stopped_and_keeps_the_code_under_details(self):
+        self.desk["needs_you"] = [{"kind": "stalled", "session_id": "asst", "reason": "failed",
+                                   "detail": "Exited with code 1", "created_at": STAMP}]
+        self.desk.pop("grouped_needs", None)
+        self.open("#/inbox")
+        card = self.page.locator(".need-stalled")
+        expect(card).to_contain_text("Couldn’t finish: The agent stopped before finishing")
+        expect(card.get_by_text("Exited with code 1")).to_be_hidden()
+        card.locator("summary", has_text="Details").click()
+        expect(card.get_by_text("Exited with code 1")).to_be_visible()
+
+    def test_review_preview_is_four_lines_and_offers_show_more_only_when_clipped(self):
+        self.desk["needs_you"] = [review(8)]
+        self.desk.pop("grouped_needs", None)
+        self.open("#/inbox")
+        card = self.page.locator(".need-review")
+        expect(card.get_by_role("button", name="Show more")).to_have_count(0)
+        long_text = " ".join(f"Finding {i} has a source and a short explanation." for i in range(40))
+        self.desk["needs_you"] = [{**review(8), "result": long_text}]
+        self.page.evaluate("async () => { window.__core = await import('/ui/modules/core.js'); __core.pollSoon(); }")
+        self.page.wait_for_function("() => __core.desk().needs_you?.[0]?.result?.length > 100")
+        clamp = card.locator(".clamp-4")
+        expect(card.get_by_role("button", name="Show more")).to_be_visible()
+        line_px = float(clamp.evaluate("el => parseFloat(getComputedStyle(el).lineHeight)"))
+        self.assertLessEqual(clamp.evaluate("el => el.clientHeight"), round(line_px * 4) + 1)
+        card.get_by_role("button", name="Show more").click()
+        expect(card.get_by_role("button", name="Show less")).to_be_visible()
 
     def test_publish_option_only_when_the_question_is_about_publishing(self):
         self.question_card()
