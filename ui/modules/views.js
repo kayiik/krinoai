@@ -977,7 +977,7 @@ export const projectsPage = { items: null, loading: false, error: null, lastLoad
 export const projectPage = {
   id: null, detail: null, loading: false, error: null, lastLoad: 0, seq: 0, title: '', tab: 'missions',
   query: '', memory: null, memoryQuery: null, memoryError: null, memoryLoading: false, memorySeq: 0, memoryTimer: 0, memoryLast: 0,
-  workflowRuns: null, workflowError: null, workflowLoading: false, workflowLast: 0,
+  workflowRuns: null, workflowNext: null, workflowError: null, workflowLoading: false, workflowLast: 0,
 };
 export const projectDraftKey = (id, kind) => `project:${id}:${kind}`;
 export const projectFormValues = (form) => Object.fromEntries(new FormData(form));
@@ -1102,7 +1102,7 @@ export function leaveProject() {
   Object.assign(projectPage, {
     id: null, detail: null, loading: false, error: null, lastLoad: 0, title: '',
     query: '', memory: null, memoryQuery: null, memoryError: null, memoryLoading: false, memoryTimer: 0, memoryLast: 0,
-    workflowRuns: null, workflowError: null, workflowLoading: false, workflowLast: 0,
+    workflowRuns: null, workflowNext: null, workflowError: null, workflowLoading: false, workflowLast: 0,
   });
   selectProjectTab('missions', false);
 }
@@ -1185,14 +1185,22 @@ export function renderProject() {
 }
 
 // Use the existing project-filtered run directory, not the globally bounded desk history.
-async function loadProjectWorkflowRuns() {
+// The first page refreshes everything already listed; "Show more" appends the next page.
+async function loadProjectWorkflowRuns(more = false) {
   const { id, seq, detail } = projectPage;
   if (!detail || projectPage.workflowLoading || store.authFailed) return;
+  if (more && projectPage.workflowNext == null) return;
   projectPage.workflowLoading = true;
+  const loaded = projectPage.workflowRuns?.length || 0;
+  const path = more
+    ? `/api/workflow-runs?project_id=${enc(id)}&offset=${projectPage.workflowNext}`
+    : `/api/workflow-runs?project_id=${enc(id)}&limit=${Math.min(500, Math.max(100, loaded))}`;
   try {
-    const data = await api('GET', `/api/workflow-runs?project_id=${enc(id)}`);
+    const data = await api('GET', path);
     if (seq !== projectPage.seq) return;
-    projectPage.workflowRuns = (data.workflow_runs || []).filter((r) => String(r.workspace_id) === String(id));
+    const page = (data.workflow_runs || []).filter((r) => String(r.workspace_id) === String(id));
+    projectPage.workflowRuns = more ? [...(projectPage.workflowRuns || []), ...page] : page;
+    projectPage.workflowNext = data.next_offset ?? null;
     projectPage.workflowError = null;
   } catch (err) {
     if (seq === projectPage.seq) projectPage.workflowError = err;
@@ -1221,9 +1229,11 @@ function renderProjectWorkflows(project) {
       h('a', { href: `#/workflow-run/${enc(r.id)}` }, runNumber(r) != null ? `Run ${runNumber(r)}` : 'Run'),
       ' · ', statusLabel(r.status), ' · Revision ', r.definition_revision, ' · ', timeEl(r.created_at)),
   }));
+  if (runs && projectPage.workflowNext != null) items.push({ key: 'more', sig: sigOf('more', projectPage.workflowNext),
+    render: () => h('p', null, h('button', { type: 'button', class: 'btn btn-sm', onclick: () => loadProjectWorkflowRuns(true) }, 'Show more')) });
   if (projectPage.workflowError) items.unshift({ key: 'error', sig: projectPage.workflowError.message,
     render: () => h('p', { role: 'alert' }, projectPage.workflowError.message, ' ',
-      h('button', { type: 'button', class: 'btn btn-sm', onclick: loadProjectWorkflowRuns }, 'Try again')) });
+      h('button', { type: 'button', class: 'btn btn-sm', onclick: () => loadProjectWorkflowRuns() }, 'Try again')) });
   else if (!runs) items.push({ key: 'loading', sig: 'loading', render: () => loadingEl('Loading runs…') });
   else if (!runs.length) items.push({ key: 'empty', sig: 'empty', render: () => h('p', { class: 'muted' }, 'No runs in this project yet.') });
   reconcile($('#project-workflow-runs'), items);

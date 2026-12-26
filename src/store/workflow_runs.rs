@@ -8006,21 +8006,39 @@ impl Store {
         workspace_id: Option<i64>,
         limit: usize,
     ) -> Result<Vec<Value>> {
+        Ok(self.workflow_runs_page(workflow_id, workspace_id, limit, 0)?.0)
+    }
+
+    /// One page of runs, newest first, skipping `offset` runs. The flag says
+    /// whether another page follows.
+    pub fn workflow_runs_page(
+        &self,
+        workflow_id: Option<&str>,
+        workspace_id: Option<i64>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<Value>, bool)> {
         let c = self.db();
+        let limit = limit.min(500);
         let mut st = c.prepare(&format!(
             "SELECT {RUN_COLS} FROM workflow_runs
             WHERE (?1 IS NULL OR workflow_id=?1) AND (?2 IS NULL OR workspace_id=?2)
-            ORDER BY created_at DESC,id DESC LIMIT ?3"
+            ORDER BY created_at DESC,id DESC LIMIT ?3 OFFSET ?4"
         ))?;
-        let rows = st
+        // One extra row tells whether the next page has anything in it.
+        let mut rows = st
             .query_map(
-                params![workflow_id, workspace_id, limit.min(500) as i64],
+                params![workflow_id, workspace_id, (limit + 1) as i64, offset as i64],
                 run_row,
             )?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        rows.iter()
+        let more = rows.len() > limit;
+        rows.truncate(limit);
+        let runs = rows
+            .iter()
             .map(|row| Self::workflow_run_json_in(&c, row))
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        Ok((runs, more))
     }
 
     pub(crate) fn workflow_gate_cards(&self) -> Result<Vec<Value>> {
@@ -8697,6 +8715,26 @@ mod tests {
         let listed = s.workflow_runs(Some(&def.id), None, 100).unwrap();
         let numbers: Vec<_> = listed.iter().map(|r| (r["id"].as_str().unwrap().to_owned(), r["run_number"].as_i64().unwrap())).collect();
         assert!(numbers.contains(&(first.id.clone(), 1)) && numbers.contains(&(second.id.clone(), 2)) && numbers.contains(&(third.id.clone(), 3)));
+    }
+
+    #[test]
+    fn run_listing_pages_past_one_hundred_runs() {
+        let (s, dir) = route_store();
+        let def = routed(&s, json!({"steps":[mission("source", &[])]}));
+        let ids: Vec<String> = (1..=105)
+            .map(|i| s.start_workflow_run(&def.id, dir.path().to_str().unwrap(), &json!({}), &format!("r{i}"), i).unwrap().id)
+            .collect();
+        let (first, more) = s.workflow_runs_page(Some(&def.id), None, 100, 0).unwrap();
+        assert_eq!((first.len(), more), (100, true));
+        assert_eq!(first[0]["id"], ids[104], "newest run leads the first page");
+        let (rest, more) = s.workflow_runs_page(Some(&def.id), None, 100, 100).unwrap();
+        assert_eq!((rest.len(), more), (5, false));
+        assert_eq!(rest[4]["id"], ids[0], "the oldest run closes the last page");
+        let listed: std::collections::HashSet<String> = first.iter().chain(rest.iter())
+            .map(|r| r["id"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(listed.len(), 105, "no run is repeated or skipped across pages");
+        assert_eq!(s.workflow_runs(Some(&def.id), None, 100).unwrap().len(), 100);
+        assert!(s.workflow_runs_page(Some(&def.id), None, 100, 105).unwrap().0.is_empty());
     }
 
     #[test]

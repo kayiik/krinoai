@@ -1387,6 +1387,8 @@ impl Store {
         }
         Self::backfill_usage_events_in(conn)?;
         Self::backfill_legacy_projects_in(&tx)?;
+        // Legacy acceptances are snapshotted here, once, so reads never write.
+        Self::snapshot_legacy_acceptances_in(&tx)?;
         conn.pragma_update(None, "user_version", 9)?;
         tx.commit()?;
         Ok(())

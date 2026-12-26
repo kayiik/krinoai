@@ -94,12 +94,28 @@ impl Store {
         )?)
     }
 
+    /// Migration: snapshot every legacy acceptance once, so reads never have to
+    /// write. A task that already has an open row, or is not accepted, is
+    /// skipped, so running this again changes nothing.
+    pub(crate) fn snapshot_legacy_acceptances_in(c: &Connection) -> Result<()> {
+        let done: Vec<i64> = {
+            let mut st = c.prepare("SELECT id FROM tasks WHERE status='done' AND reviewed=1 ORDER BY id")?;
+            let ids = st.query_map([], |r| r.get(0))?.collect::<std::result::Result<Vec<i64>, _>>()?;
+            ids
+        };
+        for task in done {
+            Self::snapshot_legacy_acceptance_in(c, task)?;
+        }
+        Ok(())
+    }
+
     /// An acceptance that predates `task_acceptances` has no row, and the next
     /// transition (reassign clears `result`, a new attempt overwrites it)
     /// would lose its outcome. Snapshot it from the CURRENT task row before
     /// any transition that ends or replaces acceptance. Nothing is invented:
     /// `accepted_by` is NULL, `accepted_at` is the latest verdict's time or
-    /// NULL, and the row is flagged `legacy`.
+    /// NULL, and the row is flagged `legacy`. The migration snapshots these
+    /// first, so this lazy call is normally a no-op.
     pub(crate) fn snapshot_legacy_acceptance_in(c: &Connection, task: i64) -> Result<()> {
         if Self::has_open_acceptance_in(c, task)? {
             return Ok(());
@@ -613,6 +629,59 @@ mod tests {
         assert_eq!(h[0]["result"], "Old accepted result");
         assert_eq!(h[1]["current"], true);
         assert_eq!(h[1]["legacy"], false);
+    }
+
+    /// Every acceptance row, in full, so a test can tell whether anything was written.
+    fn acceptance_table(s: &Store) -> Vec<String> {
+        let c = s.db();
+        let mut st = c.prepare("SELECT * FROM task_acceptances ORDER BY id").unwrap();
+        let cols = st.column_count();
+        let rows = st
+            .query_map([], |r| {
+                Ok((0..cols).map(|i| format!("{:?}", r.get::<_, rusqlite::types::Value>(i).unwrap())).collect::<Vec<_>>().join("|"))
+            })
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        rows
+    }
+
+    #[test]
+    fn reads_never_write_a_legacy_acceptance() {
+        let (s, d) = test_store();
+        let id = legacy_accepted(&s, d.path(), "Old accepted result");
+        assert_eq!(acceptance(&s, id)["accepted"], true);
+        s.tasks().unwrap();
+        s.desk().unwrap();
+        s.task_attempts(id).unwrap();
+        assert!(acceptance_table(&s).is_empty(), "a read must not snapshot the legacy acceptance");
+    }
+
+    #[test]
+    fn migration_snapshots_legacy_acceptances_once_and_a_second_run_changes_nothing() {
+        let (s, d) = test_store();
+        let id = legacy_accepted(&s, d.path(), "Old accepted result");
+        let open_task = task(&s, d.path(), "Still open", false);
+        assert!(acceptance_table(&s).is_empty());
+        let root = d.path().join("state");
+        drop(s);
+
+        // Opening the store runs the migration.
+        let s = Store::open(&root).unwrap();
+        let rows = acceptance_table(&s);
+        assert_eq!(rows.len(), 1, "only the accepted legacy task is snapshotted: {rows:?}");
+        let a = acceptance(&s, id);
+        assert_eq!(a["accepted"], true);
+        assert_eq!(a["accepted_outcome"]["result"], "Old accepted result");
+        assert_eq!(a["accepted_outcome"]["legacy"], true);
+        assert!(a["accepted_by"].is_null(), "no evidence of who: not invented");
+        assert_eq!(acceptance(&s, open_task)["accepted"], false);
+        drop(s);
+
+        // A second run finds nothing to do.
+        let s = Store::open(&root).unwrap();
+        assert_eq!(acceptance_table(&s), rows);
+        assert_eq!(acceptance(&s, id)["accepted_outcome"]["result"], "Old accepted result");
     }
 
     #[test]
