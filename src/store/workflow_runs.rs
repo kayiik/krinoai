@@ -1874,6 +1874,7 @@ fn materialise_human_task_step_in(
             on_overdue_name,
         ),
         now,
+        Some(task),
     )?;
     Ok(StepMaterialise::Created(task))
 }
@@ -4845,6 +4846,7 @@ fn start_workflow_run_in(
                 reasons.join("\n")
             ),
             now_ms,
+            None,
         )?;
     } else {
         // GitHub Connections slice: a schedule/trigger run's grant
@@ -7851,6 +7853,7 @@ impl Store {
                                 rfc3339(task.due_at.unwrap_or(now_ms))
                             ),
                             now_ms,
+                            Some(id),
                         )?;
                         Self::audit_in(
                             c,
@@ -7902,6 +7905,7 @@ impl Store {
                                     rfc3339(task.due_at.unwrap_or(now_ms))
                                 ),
                                 now_ms,
+                                Some(id),
                             )?;
                             c.execute(
                                 "UPDATE tasks SET overdue_notified_at=?2 WHERE id=?1",

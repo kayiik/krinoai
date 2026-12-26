@@ -526,6 +526,7 @@ impl Store {
                             "GitHub update failed",
                             &format!("{}: the accepted result is saved here but could not be saved to GitHub ({}). Open the item and retry.", task.code(), clip(&e.message, 200)),
                             now_ms(),
+                            Some(wb.task_id),
                         )?;
                     }
                 }
