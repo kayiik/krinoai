@@ -11,7 +11,7 @@ import { retryNote, retryWriteback } from './item.js';
 
 // ---------- session view ----------
 
-export const sv = { id: null, detail: null, tl: null, es: null, loading: false, lastDetail: 0, lastUpdated: '', notFound: false, mockTimer: 0, retryTimer: 0, fallbackTimer: 0, stallTimer: 0, streamGen: 0, title: '' };
+export const sv = { id: null, assistant: false, detail: null, tl: null, es: null, loading: false, lastDetail: 0, lastUpdated: '', notFound: false, mockTimer: 0, retryTimer: 0, fallbackTimer: 0, stallTimer: 0, streamGen: 0, title: '' };
 
 export const RUN_KIND = { start: 'start', resume: 'resume', answers: 'answers', message: 'message', nudge: 'nudge', children: 'children finished', subtasks: 'sub-missions finished', schedule: 'schedule', interactive: 'interactive' };
 export const PROMPT_KIND = {
@@ -491,23 +491,29 @@ export function setLive(state, reason) {
   el.title = reason || '';
 }
 
-export function enterSession(id) {
+// Moving from one assistant conversation to the next keeps the header in place: it is rebuilt when the new
+// detail arrives, and a title menu that was open reopens and reloads its history (renderSessionHead).
+export function enterSession(id, keepHead = false) {
   if (sv.id === id) return;
+  const kept = keepHead && sv.assistant;
   leaveSession();
   sv.id = id;
   $('#sv-technical').open = String(ls.get(K.technicalOpen, '')) === '1';
   sv.notFound = false;
   sv.tl = new Timeline($('#tl-scroll'), $('#tl-list'), $('#tl-jump'));
   for (const sel of ['#sv-head', '#sv-workflow', '#sv-children', '#sv-messages', '#sv-history', '#sv-runs', '#sv-needs']) {
+    if (kept && sel === '#sv-head') continue;
     const el = $(sel);
     el.replaceChildren();
     el.dataset.sig = '';
   }
   $('#sv-original').hidden = true;
   $('#sv-original').replaceChildren();
-  $('#sv-head').appendChild(loadingEl('Loading conversation…'));
+  if (!kept) $('#sv-head').appendChild(loadingEl('Loading conversation…'));
   $('#sv-msg').value = getDraft(`msg:${id}`) || '';
   setLive('connecting');
+  // A load still in flight belongs to the previous timeline and never clears the flag: start this one clean.
+  sv.loading = false;
   loadDetail(true);
 }
 
@@ -519,7 +525,7 @@ export function leaveSession() {
   clearTimeout(sv.stallTimer);
   clearInterval(sv.fallbackTimer);
   sv.tl?.destroy();
-  Object.assign(sv, { id: null, detail: null, tl: null, loading: false, lastDetail: 0, lastUpdated: '', notFound: false, title: '' });
+  Object.assign(sv, { id: null, assistant: false, detail: null, tl: null, loading: false, lastDetail: 0, lastUpdated: '', notFound: false, title: '' });
 }
 
 export async function loadDetail(initial) {
@@ -673,6 +679,7 @@ export function renderSession() {
     return;
   }
   const assistant = assistantConversation(id);
+  sv.assistant = assistant;
   $('#view-session').classList.toggle('is-assistant', assistant);
   renderSessionHead(s);
   renderNeedsInto($('#sv-needs'), (desk().needs_you || []).filter((n) => n.session_id === id), null, true);
