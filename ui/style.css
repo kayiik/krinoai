@@ -2135,6 +2135,7 @@ a.ov-title:hover { color: var(--accent-text); }
 .item-state-row p { margin: 0; }
 #item-detail [data-item="review"] { margin: 0; }
 #item-detail [data-item="attempts"] { margin: 0; }
+#item-detail [data-item="reopened"] { overflow-wrap: anywhere; }
 #item-detail .panel { padding: var(--sp-4) var(--sp-5); }
 .item-thread { gap: var(--sp-2); }
 .item-titlebar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }

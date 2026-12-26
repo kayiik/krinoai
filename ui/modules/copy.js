@@ -91,4 +91,8 @@ export const ITEM = {
   attempt: (n) => `Attempt ${n}`,
   reopenedWith: (n, direction) => `Attempt ${n} · reopened with: “${direction}”`,
   reopened: (n) => `Attempt ${n} · reopened`,
+  reopenedWorking: 'Reopened. Working on a new result.',
+  reopenedDraft: 'Reopened. The new result is a draft until you accept it.',
+  earlierOnRecord: 'The earlier accepted result stays on record',
+  draftChip: 'Draft',
 };
