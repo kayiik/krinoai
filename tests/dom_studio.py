@@ -1194,11 +1194,13 @@ class HomeConversationTests(WorkbenchHarness):
         expect(head.locator("h1")).to_have_text("Friday")
         expect(self.page.locator("#rail-assistant")).to_have_text("Friday")
         expect(head).to_contain_text("Your assistant · ")
-        expect(head).to_contain_text("gpt-test")
-        expect(self.page.locator("#sv-msg")).to_have_attribute("placeholder", "Ask Friday…")
+        self.page.locator("#sv-pill").click()
+        expect(self.page.locator("#sv-pill-pop")).to_contain_text("gpt-test")
+        self.page.locator("#sv-pill").click()
+        expect(self.page.locator("#sv-msg")).to_have_attribute("placeholder", "Reply to Friday…")
         head.get_by_label("More actions").click()
         expect(head.get_by_role("button", name="Open in terminal")).to_be_visible()
-        expect(head.get_by_text("Start a fresh conversation")).to_be_visible()
+        expect(head.get_by_text("Start a fresh conversation")).to_have_count(0)
 
     def test_stopped_current_assistant_is_read_without_resuming(self):
         stopped = {**self.desk["sessions"].pop(), "state": "stopped", "runs": 2}
@@ -1220,7 +1222,7 @@ class HomeConversationTests(WorkbenchHarness):
         self.page.route("**/api/sessions/asst", lambda r: r.fulfill(
             json={"session": self.desk["sessions"][0], "events": prompts, "output": [], "runs": []}))
         self.open("#/assistant")
-        return self.page.locator("#tl-list .tl-msg.prompt .tl-msg-head")
+        return self.page.locator("#tl-list .tl-generated .tl-prompt-more summary")
 
     def test_system_prompts_are_attributed_to_the_product_not_the_assistant(self):
         heads = self.prompts_page("Atlas")
@@ -1228,7 +1230,6 @@ class HomeConversationTests(WorkbenchHarness):
         texts = heads.all_inner_texts()
         self.assertTrue(any("Nudge from Atlas" in t for t in texts), texts)
         for text in texts:
-            self.assertIn("Atlas", text)
             self.assertNotIn("Friday", text)
         self.assertNotIn("Nudge from Friday", self.page.locator("#view-session").inner_text())
 
@@ -1274,7 +1275,7 @@ class HomeConversationTests(WorkbenchHarness):
         groups = self.page.locator("#tl-list .tl-steps")
         expect(groups).to_have_count(2)
         self.assertEqual([t.strip() for t in groups.locator("> summary").all_inner_texts()],
-                         ["What I did (2 steps)", "What I did (1 step)"])
+                         ["Worked · 2 steps", "Worked · 1 step"])
         self.assertEqual(groups.nth(0).locator(".tl-tool").count(), 2)
         self.assertEqual(groups.nth(1).locator(".tl-tool").count(), 1)
 
@@ -1306,12 +1307,10 @@ class FreshConversationTests(WorkbenchHarness):
     def test_idle_with_pending_decision_cannot_rotate_and_menu_returns_focus(self):
         self.desk["needs_you"] = [card_fixtures()["approval"] | {"session_id":"asst"}]
         self.open()
-        button = self.fresh_button()
-        expect(button).to_be_disabled()
-        self.assertIn("decision waiting",button.get_attribute("title"))
+        self.page.locator("#sv-head").get_by_label("More actions").click()
+        expect(self.page.locator("#sv-head").get_by_role("button", name="Start a fresh conversation")).to_have_count(0)
         self.page.keyboard.press("Escape")
         expect(self.page.locator("#sv-head summary")).to_be_focused()
-        expect(button).to_be_hidden()
 
     def test_fresh_conversation_posts_then_home_follows_the_new_one_and_keeps_history(self):
         self.api_post["/api/assistant/fresh"] = {"ok": True, "session_id": "asst2", "created": True}
@@ -1324,22 +1323,21 @@ class FreshConversationTests(WorkbenchHarness):
         self.assertEqual(self.bodies["/api/assistant/fresh"], {"session_id": "asst"})
         self.page.wait_for_function("() => document.querySelector('#sv-head')?.dataset.sig && !document.querySelector('#sv-head .sv-menu[open]')")
         self.page.locator("#sv-head").get_by_label("More actions").click()
-        expect(self.page.locator("#sv-head").get_by_text("Earlier conversations")).to_be_visible()
-        expect(self.page.locator("#sv-head").get_by_role("link", name=re.compile("Conversation from"))).to_have_attribute("href", "#/session/asst")
-        expect(self.page.locator("#sv-head").get_by_role("button", name="Start a fresh conversation")).to_be_disabled()
+        expect(self.page.locator("#sv-head .sv-history")).to_be_visible()
+        expect(self.page.locator("#sv-head .earlier-link")).to_have_attribute("href", "#/session/asst")
+        expect(self.page.locator("#sv-head").get_by_role("button", name="Start a fresh conversation")).to_have_count(0)
 
-    def test_fresh_conversation_is_disabled_while_unsafe(self):
+    def test_fresh_conversation_is_hidden_while_unsafe(self):
         self.open()
-        for patch, reason in (({"state": "running"}, "is working"), ({"pending": "message"}, "words waiting"),
-                              ({"state": "needs_you"}, "waiting for you"), ({"runs": 0}, "already fresh")):
+        for patch in ({"state": "running"}, {"pending": "message"}, {"state": "needs_you"}, {"runs": 0}):
             with self.subTest(patch=patch):
                 self.desk["sessions"][0].update({"state": "idle", "pending": None, "runs": 3})
                 self.desk["sessions"][0].update(patch)
                 self.page.reload()
                 expect(self.page.locator("#conn")).to_contain_text("Live")
-                button = self.fresh_button()
-                expect(button).to_be_disabled()
-                self.assertIn(reason, button.get_attribute("title"))
+                self.page.locator("#sv-head").get_by_label("More actions").click()
+                expect(self.page.locator("#sv-head").get_by_role("button", name="Start a fresh conversation")).to_have_count(0)
+                self.page.keyboard.press("Escape")
         self.assertNotIn(("POST", "/api/assistant/fresh"), self.posts)
 
     def test_fresh_conversation_refusal_is_shown_and_changes_nothing(self):
@@ -2281,16 +2279,16 @@ class MissionMessageTests(WorkbenchHarness):
 
     def test_fresh_waits_for_pending_send(self):
         self.page.evaluate("location.hash='#/assistant'")
-        expect(self.page.locator("#sv-msg")).to_have_attribute("placeholder", "Ask Assistant…")
+        expect(self.page.locator("#sv-msg")).to_have_attribute("placeholder", "Reply to Assistant…")
         self.send()
         self.page.get_by_label("More actions").click()
-        expect(self.page.get_by_role("button", name="Start a fresh conversation")).to_be_disabled()
+        expect(self.page.get_by_role("button", name="Start a fresh conversation")).to_have_count(0)
 
     def test_permanent_refusal_restores_text_and_unblocks_fresh(self):
         self.desk["needs_you"] = []
         self.page.evaluate("import('/ui/modules/core.js').then(m => m.poll())")
         self.page.evaluate("location.hash='#/assistant'")
-        expect(self.page.locator("#sv-msg")).to_have_attribute("placeholder", "Ask Assistant…")
+        expect(self.page.locator("#sv-msg")).to_have_attribute("placeholder", "Reply to Assistant…")
         path = "/api/assistant/message"
         self.api_errors[path] = (409, "ASSISTANT_DISABLED", "Assistant is disabled")
         self.send()
@@ -2367,7 +2365,7 @@ class MissionMessageTests(WorkbenchHarness):
     def test_cancelled_mission_title_says_cancelled(self):
         self.desk["tasks"][0]["status"] = "cancelled"
         self.page.reload()
-        expect(self.page.locator("#sv-head .sv-title .badge")).to_have_text("Cancelled")
+        expect(self.page.locator("#sv-head .sv-titlebar [data-status]")).to_have_text("Cancelled")
 
     def test_queue_buttons_read_send_next_and_interrupt_and_send(self):
         name = "<b>" + "W" * 33 + "</b>"
@@ -2387,29 +2385,36 @@ class MissionMessageTests(WorkbenchHarness):
         for label in ("Send next", "Interrupt and send"):
             expect(tray.get_by_role("button", name=label, exact=True)).to_be_visible()
 
-    def test_mission_page_right_column_is_progress_links_done_when(self):
+    def test_mission_page_keeps_progress_links_and_sub_missions_in_the_activity_fold(self):
         self.worker.update(model="quick")
         self.desk["tasks"][0]["model"] = "tier:fast"
         self.desk["tasks"][1]["parent_id"] = 7
         self.page.reload()
-        side = self.page.locator(".sv-side")
-        for title in ("Progress", "Links", "Done when", "Sub-missions"):
-            expect(side.get_by_role("heading", name=title, exact=True)).to_be_visible()
-        expect(side).to_contain_text("Paint is dry")
-        expect(side.get_by_role("link", name="Ticket")).to_have_attribute("href", "https://example.com/t")
-        tech = side.locator("details", has=self.page.get_by_text("Technical details", exact=True))
+        fold = self.page.locator("#sv-activity-fold")
+        expect(fold).to_be_visible()
+        fold.locator(":scope > summary").click()
+        for title in ("Progress", "Links", "Sub-missions"):
+            expect(fold.get_by_role("heading", name=title, exact=True)).to_be_visible()
+        expect(self.page.locator("#sv-head .sv-goal")).to_contain_text("Paint is dry")
+        expect(fold.get_by_role("link", name="Ticket")).to_have_attribute("href", "https://example.com/t")
+        tech = self.page.locator("details.sv-technical")
         expect(tech.locator("#sv-messages")).to_be_hidden()
         tech.locator("summary").first.click()
         expect(tech.locator("#sv-messages")).to_be_visible()
         self.page.locator("#sv-head").get_by_label("More actions").click()
-        for label in ("Open in terminal", "Stop the current turn", "Cancel mission…"):
-            expect(self.page.locator("#sv-head").get_by_role("button", name=label)).to_be_visible()
-        expect(self.page.locator("#sv-head")).to_contain_text("quick (Fast)")
+        expect(self.page.locator("#sv-head").get_by_role("button", name="Open in terminal")).to_be_visible()
+        expect(self.page.locator("#sv-head").get_by_role("button", name="Cancel mission…")).to_be_visible()
+        expect(self.page.locator("#sv-head").get_by_role("button", name="Stop the current turn")).to_have_count(0)
+        self.page.keyboard.press("Escape")
+        self.page.locator("#sv-pill").click()
+        expect(self.page.locator("#sv-pill-pop")).to_contain_text("quick")
+        self.page.locator("#sv-pill").click()
         self.assertEqual(self.overflow(), 0)
         self.page.set_viewport_size({"width": 390, "height": 844})
         self.assertEqual(self.overflow(), 0)
 
     def test_progress_is_not_called_workflow(self):
+        self.page.locator("#sv-activity-fold > summary").click()
         expect(self.page.locator("#sv-workflow").get_by_role("heading", name="Progress")).to_be_visible()
         self.assertEqual(self.page.locator("#sv-workflow [aria-label^='Workflow']").count(), 0)
 
@@ -2475,6 +2480,7 @@ class ModelPickerTests(WorkbenchHarness):
     def test_runtime_pill_resolves_unknown_tier_instead_of_showing_the_literal_tier(self):
         self.desk["sessions"][0]["model"] = "tier:turbo"
         self.open("#/session/asst")
+        self.page.locator("#sv-pill").click()
         pills = self.page.locator("#sv-composer [data-runtime-pills]")
         expect(pills).not_to_contain_text("tier:turbo")
         expect(pills).to_contain_text("Unknown model tier")

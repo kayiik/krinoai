@@ -3079,7 +3079,9 @@ class ProjectConversationTests(WorkbenchHarness):
         self.desk["settings"].update(default_agent="two", default_tool="copilot", default_model="other-model")
         self.page.evaluate("localStorage.setItem('krino.project', JSON.stringify('/tmp/two/shared'))")
         self.page.reload()
-        expect(self.page.locator("#sv-head")).to_contain_text("original-model")
+        self.page.locator("#sv-pill").click()
+        expect(self.page.locator("#sv-pill-pop")).to_contain_text("original-model")
+        self.page.keyboard.press("Escape")
         expect(self.page.locator("#sv-head")).to_contain_text("Engineer")
         chip = self.page.locator("#sv-head a[href='#/projects/1/conversations']")
         expect(chip).to_have_attribute("title", self.one)
@@ -5100,14 +5102,17 @@ class PromoteTests(WorkbenchHarness):
     def test_a_generated_prompt_is_closed_by_default_and_user_messages_stay_visible(self):
         self.session_events["work"] = [
             {"id": 40, "type": "CUSTOM", "name": "krino.prompt", "at": STAMP,
-             "value": {"kind": "mission", "text": "Mission T-7: Pick\nProject folder: C:\\w\\private-path"}},
+             "value": {"kind": "start", "text": "Mission T-7: Pick\nProject folder: C:\\w\\private-path"}},
             self.message(41, "Status?")]
         self.open("#/session/work")
-        # A generated prompt is not part of the transcript now; "View original request" in the title menu shows it.
+        # The original request is not part of the transcript; the title menu opens it.
         expect(self.page.locator("#tl-list .tl-msg.prompt.sys")).to_have_count(0)
         self.assertNotIn("private-path", self.page.locator("#tl-list").inner_text())
         expect(self.page.locator("#tl-list .tl-msg.prompt")).to_contain_text("Status?")
         expect(self.page.locator("#tl-list .tl-msg.prompt").first).to_be_visible()
+        self.page.locator("#sv-head summary[aria-label='More actions']").click()
+        self.page.locator("#sv-head").get_by_role("button", name="View original request").click()
+        expect(self.page.locator("#sv-original")).to_contain_text("Project folder: C:\\w\\private-path")
 
     def test_make_an_item_opens_an_editable_planned_draft_and_runs_nothing_until_saved(self):
         self.api_post[self.url(1, 11)] = {"task": self.item(20, "C:\\w", "chat", 11), "created": True}
@@ -6093,6 +6098,94 @@ class SessionChatTests(WorkbenchHarness):
         self.page.set_viewport_size({"width": 390, "height": 844})
         self.open("#/session/m1")
         self.assertLessEqual(self.overflow(), 0)
+
+
+    def tool_turn_events(self, session="asst"):
+        self.session_events[session] = [
+            {"id": 1, "type": "RUN_STARTED", "runId": "r1", "at": STAMP},
+            {"id": 2, "type": "TOOL_CALL_START", "toolCallId": "t1", "toolCallName": "read", "run_id": "r1", "at": STAMP},
+            {"id": 3, "type": "TOOL_CALL_RESULT", "toolCallId": "t1", "run_id": "r1", "content": "ok", "success": True, "at": STAMP},
+            {"id": 4, "type": "RUN_FINISHED", "runId": "r1", "at": "2026-12-05T10:00:12Z", "result": {"exitCode": 0}}]
+
+    def test_a_resume_prompt_is_reachable_as_a_collapsed_disclosure(self):
+        self.add_mission_session()
+        self.session_events["m1"].append({"id": 9, "type": "CUSTOM", "name": "krino.prompt", "at": STAMP,
+                                          "value": {"kind": "resume", "text": "Resume: check the checklist again"}})
+        self.open("#/session/m1")
+        disclosure = self.page.locator("#tl-list details.tl-prompt-more")
+        expect(disclosure.locator("summary")).to_contain_text("Show prompt")
+        expect(disclosure.locator("summary")).to_contain_text("Resume")
+        self.assertFalse(disclosure.evaluate("(e) => e.open"))
+        disclosure.locator("summary").click()
+        expect(disclosure).to_contain_text("Resume: check the checklist again")
+
+    def test_the_primary_title_action_follows_the_state(self):
+        self.add_mission_session()
+        self.desk["needs_you"].append(flat({**review(9), "session_id": "m1"}))
+        self.open("#/session/m1")
+        head = self.page.locator("#sv-head")
+        expect(head.locator("[data-primary='review']")).to_have_text("Jump to result")
+        expect(head.get_by_role("button", name="Resume", exact=True)).to_have_count(0)
+        head.locator("[data-primary='review']").click()
+        expect(self.page.locator("#sv-needs .need-review")).to_be_in_viewport()
+
+    def test_access_and_questions_each_offer_their_own_title_action(self):
+        self.add_mission_session()
+        self.desk["needs_you"] = [{"kind": "approval", "approval_id": "ap1", "decision_id": "dap", "scope_kind": "dir_access",
+                                   "target": "C:\\work", "reason": "Needs the folder", "agent_id": "writer", "task_id": 9,
+                                   "session_id": "m1", "workspace_id": 1, "created_at": STAMP}]
+        self.open("#/session/m1")
+        expect(self.page.locator("#sv-head [data-primary='approval']")).to_have_text("Review access")
+        self.desk["needs_you"] = [{"kind": "questions", "set_id": "s9", "round": 1, "title": "Pick", "session_id": "m1",
+                                   "created_at": STAMP, "questions": [{"id": "a", "headline": "Which one?",
+                                                                       "choices": [{"id": "x", "label": "Option X"}]}]}]
+        self.open("#/session/m1")
+        expect(self.page.locator("#sv-head [data-primary='questions']")).to_have_text("Answer")
+
+    def test_title_menu_entries_appear_only_when_valid(self):
+        self.add_mission_session()
+        self.open("#/session/m1")
+        self.page.locator("#sv-head summary[aria-label='More actions']").click()
+        menu = self.page.locator("#sv-head .sv-menu-list")
+        expect(menu.get_by_role("button", name="Attempt details and evidence")).to_be_visible()
+        expect(menu.get_by_role("button", name="Change agent or permission")).to_be_visible()
+        expect(menu.get_by_role("button", name="Cancel mission…")).to_be_visible()
+        expect(menu.get_by_role("link", name="Open current conversation")).to_have_count(0)
+        expect(menu.get_by_role("button", name="Retry GitHub update")).to_have_count(0)
+        expect(menu.get_by_role("button", name=re.compile("^Reopen"))).to_have_count(0)
+        task = next(t for t in self.desk["tasks"] if t["id"] == 9)
+        task.update(acceptance={"accepted": True, "accepted_at": STAMP, "accepted_by": "Pat",
+                                "accepted_outcome": {"outcome": "Checklist written"}},
+                    tracker={"writeback": {"state": "failed", "label": "GitHub update failed"}},
+                    owner_session="other")
+        self.page.reload()
+        self.page.locator("#sv-head summary[aria-label='More actions']").click()
+        menu = self.page.locator("#sv-head .sv-menu-list")
+        expect(menu.get_by_role("button", name="Retry GitHub update")).to_be_visible()
+        expect(menu.get_by_role("button", name=re.compile("^Reopen"))).to_be_visible()
+        expect(menu.get_by_role("link", name="Open current conversation")).to_be_visible()
+        expect(menu.get_by_role("button", name="Cancel mission…")).to_have_count(0)
+
+    def test_hide_tools_lives_in_the_turn_disclosure(self):
+        self.tool_turn_events()
+        self.open("#/session/asst")
+        turn = self.page.locator("#tl-list details.tl-steps")
+        turn.locator(":scope > summary").click()
+        box = turn.locator(".tl-hide-tools input")
+        expect(box).to_be_visible()
+        box.check()
+        expect(self.page.locator(".sv-timeline")).to_have_class(re.compile("hide-tools"))
+        expect(turn.locator(".tl-tool").first).to_be_hidden()
+        expect(turn.locator(":scope > summary")).to_be_visible()
+
+    def test_runtime_facts_leave_the_title_and_the_activity_fold_appears_only_with_content(self):
+        self.open("#/session/asst")
+        expect(self.page.locator("#sv-activity-fold")).to_be_hidden()
+        head = self.page.locator("#sv-head")
+        expect(head).not_to_contain_text("default model")
+        expect(head).not_to_contain_text("Guarded")
+        self.page.locator("#sv-pill").click()
+        expect(self.page.locator("#sv-pill-pop [data-runtime-pills]")).to_contain_text("Model")
 
 
 class AnswerFollowUpSettingTests(WorkbenchHarness):
