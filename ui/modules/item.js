@@ -5,7 +5,7 @@ import { sourceCard } from './promote.js';
 import { statusPill } from './components.js';
 import { loadConnections, workspaceIdForPath } from './connections.js';
 import { openLinkItemDialog } from './github-board.js';
-import { COPY } from './copy.js';
+import { COPY, ITEM } from './copy.js';
 
 // The three writeback states in the manager's words. The server sends the same words as `label`; these are the fallback.
 export const WRITEBACK_WORDS = {
@@ -149,10 +149,21 @@ function statusBadge(t, item) {
 // Start is the same explicit action as the mission dialog's Start: it never runs on its own.
 function startButton(t) {
   if (isHumanTask(t) || t.owner_session || !(t.status === 'open' || (t.status === 'blocked' && !t.auto))) return null;
-  const b = h('button', { type: 'button', class: 'btn btn-primary btn-sm', 'data-item': 'start' }, icon('play'), 'Start');
+  const b = h('button', { type: 'button', class: 'btn btn-primary btn-sm', 'data-item': 'start' }, icon('play'), ITEM.start);
   b.addEventListener('click', () => act(b, () => api('POST', `/api/tasks/${enc(t.id)}/action`, { action: 'start' }), `${t.code || taskCode(t.id)} starting`)
     .then((r) => { if (r) { itemPage.lastLoad = 0; loadItem(); } }));
   return b;
+}
+
+// The one primary action for the title bar, following the state. Start wins; otherwise the Inbox review hand-off.
+function primaryAction(t) {
+  const start = startButton(t);
+  if (start) return start;
+  const acc = t.acceptance || {};
+  if (t.status === 'done' && !acc.accepted) return h('a', { class: 'btn btn-sm btn-primary', 'data-item': 'review', href: inboxHref(t.workspace),
+    // The same scoped hand-off as the project's "Open in Inbox": this item's project, not the one before it.
+    onclick: (e) => { e.currentTarget.href = inboxHref(t.workspace); ui.inboxScope = t.workspace; } }, ITEM.review);
+  return null;
 }
 
 function stateCard(t) {
@@ -180,11 +191,7 @@ function stateCard(t) {
     }
   }
   return h('section', { class: 'item-state', 'data-item': 'state' },
-    sentence || startButton(t) ? h('div', { class: 'item-state-row' }, sentence ? h('p', { 'data-item': 'sentence' }, sentence) : null, startButton(t)) : null,
-    // Accept and Send back live in the Inbox review; this only takes the manager there.
-    t.status === 'done' && !acc.accepted ? h('p', { 'data-item': 'review' }, h('a', { class: 'btn btn-sm btn-primary', href: inboxHref(t.workspace),
-      // The same scoped hand-off as the project's "Open in Inbox": this item's project, not the one before it.
-      onclick: (e) => { e.currentTarget.href = inboxHref(t.workspace); ui.inboxScope = t.workspace; } }, 'Review and decide in the Inbox')) : null,
+    sentence ? h('div', { class: 'item-state-row' }, h('p', { 'data-item': 'sentence' }, sentence)) : null,
     ...lines,
     n ? h('p', { class: 'hint', 'data-item': 'attempts' }, `${plural(n, 'attempt')} so far. They are all part of this one item.`) : null,
     // Reopening an accepted item is deliberate: a second click, and its accepted outcome stays on record.
@@ -192,11 +199,13 @@ function stateCard(t) {
       reopenControl(t, `${taskCode(t.id)} reopened`, () => { itemPage.lastLoad = 0; loadItem(); })) : null);
 }
 
-// The More menu. Its one entry links this item to a GitHub Projects item on a linked board.
-function moreMenu(t) {
+// The More menu: the item's other actions. Its GitHub entry links this item to a GitHub Projects item on a linked board.
+function moreMenu(t, project) {
   const menu = h('details', { class: 'item-more-menu', 'data-item': 'more' },
-    h('summary', { class: 'btn btn-sm btn-quiet' }, 'More'),
+    h('summary', { class: 'btn btn-sm btn-quiet', 'aria-label': ITEM.menu, title: ITEM.menu }, '⋯'),
     h('div', { class: 'item-more-list', role: 'menu' },
+      h('button', { type: 'button', role: 'menuitem', 'data-item': 'manage', onclick: () => { menu.open = false; openTask(t.id); } }, ITEM.manage),
+      t.owner_session ? h('a', { role: 'menuitem', 'data-item': 'conversation', href: `#/session/${enc(t.owner_session)}`, onclick: () => { menu.open = false; } }, ITEM.openConversation) : null,
       h('button', { type: 'button', role: 'menuitem', 'data-item': 'link-github', onclick: () => { menu.open = false; void openLinkItem(t); } }, 'Link to GitHub item…')));
   return menu;
 }
@@ -208,13 +217,13 @@ async function openLinkItem(t) {
 
 function itemHead(t, code, project, item) {
   const intended = line(t.done_when);
-  return h('div', { class: 'card item-head' },
-    h('div', { class: 'item-head-top' },
-      h('div', { class: 'task-title-row' }, h('span', { class: 'chip chip-code' }, code), h('h1', { 'data-item': 'title' }, t.title || 'Untitled mission')),
-      h('div', { class: 'item-head-actions' }, h('button', { type: 'button', class: 'btn btn-sm btn-quiet', 'data-item': 'manage', onclick: () => openTask(t.id) }, 'Manage this item'), moreMenu(t))),
-    h('p', { class: 'ov-meta item-meta' }, statusBadge(t, item), h('span', { 'data-item': 'who' }, `Assigned to ${responsible(t)}`),
-      t.owner_session ? [h('span', { class: 'sep', 'aria-hidden': 'true' }, '·'), h('a', { 'data-item': 'conversation', href: `#/session/${enc(t.owner_session)}` }, 'Open the current conversation')] : null,
-      project ? [h('span', { class: 'sep', 'aria-hidden': 'true' }, '·'), h('a', { href: `#/projects/${enc(project.id)}` }, project.name || 'Project')] : null),
+  const titleBar = h('div', { class: 'item-titlebar' },
+    h('div', { class: 'item-title' }, h('span', { class: 'chip chip-code' }, code), h('h1', { 'data-item': 'title' }, t.title || 'Untitled mission')),
+    statusBadge(t, item),
+    h('div', { class: 'item-head-actions' }, primaryAction(t), moreMenu(t, project)));
+  return h('div', { class: 'item-head' }, titleBar,
+    h('p', { class: 'ov-meta item-meta' }, h('span', { 'data-item': 'who' }, `Assigned to ${responsible(t)}`),
+      project ?  [h('span', { class: 'sep', 'aria-hidden': 'true' }, '·'), h('a', { href: `#/projects/${enc(project.id)}` }, project.name || 'Project')] : null),
     intended ? h('p', { class: 'ov-line item-intended', 'data-item': 'intended' }, h('span', { class: 'muted' }, `${COPY.goal}: `), intended) : null,
     stateCard(t));
 }
@@ -265,8 +274,7 @@ export function renderItem() {
     ...sourceCard(t),
     itemPage.error ? h('p', { class: 'hint hint-warn', role: 'status' }, `Could not refresh this item: ${itemPage.error.message}`, ' ',
       h('button', { type: 'button', class: 'btn btn-sm', onclick: loadItem }, 'Try again')) : null,
-    h('section', { class: 'card panel', 'aria-label': 'Conversation' },
-      h('div', { class: 'panel-head' }, icon('message'), h('h2', null, 'Conversation')), thread,
+    h('section', { class: 'item-conversation', 'aria-label': 'Conversation' }, thread,
       brief ? details(`item-request:${t.id}`, false, 'item-msg-details item-request', 'Details: the original request', h('div', { class: 'stack' }, brief)) : null)].filter(Boolean);
   if (box.firstElementChild === itemPage.head) {
     while (box.lastElementChild !== itemPage.head) box.lastElementChild.remove();
