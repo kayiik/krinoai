@@ -1064,6 +1064,8 @@ class M4DomTests(unittest.TestCase):
 
     def test_project_and_agent_directory_editors_and_preview(self):
         self.open("#/projects/1")
+        # Grants live under the Settings tab of the project page.
+        self.page.locator("#project-tabs > [role=tab]", has_text="Settings").click()
         field = self.page.get_by_label("Allowed extra directories", exact=True)
         expect(field).to_have_value("C:\\extra")
         self.page.get_by_text("Directory grants", exact=True).click()

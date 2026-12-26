@@ -1500,6 +1500,12 @@ class BoardProjectSearchTests(WorkbenchHarness):
         expect(self.page.locator('#project-overview [data-ov-item="task:21"]')).to_have_count(1)
         for hidden in ("#project-channel", "#project-routines", "#project-q", "#project-more-menu"):
             expect(self.page.locator(hidden)).not_to_be_visible()
+        # The visible tabs stay on the arrow keys: Missions to Conversations, not into the hidden menu.
+        tabs.nth(0).focus()
+        self.page.keyboard.press("ArrowRight")
+        expect(tabs.nth(1)).to_be_focused()
+        expect(tabs.nth(1)).to_have_attribute("aria-selected", "true")
+        tabs.nth(0).click()
         self.open_project_tab("Channel")
         expect(self.page.locator("#project-channel-form")).to_be_attached()
         expect(self.page.locator("#project-messages")).to_be_visible()

@@ -206,9 +206,27 @@ function plainRunItem(r) {
 // One line per mission: status dot, code and title, then who and when on the right. A quiet second line only when
 // the state needs explaining (blocked, stopped, or a refused review). Goal, evidence and outcome live on the item.
 const rowPreview = (item) => (['blocked', 'failed'].includes(item.planned) || (item.section === 'review' && item.sentence?.startsWith('The last review')) ? item.sentence : null);
+// A Needs you row says why it waits: the pending question, or the failure reason of its conversation. An item with
+// no conversation has no question to show, so it keeps its plain status sentence.
+const WHY_EXIT_RE = /exit(?:ed)?\s*(?:with\s*)?code|\bcode\s+-?\d+/i;
+function needsWhy(item) {
+  const sid = item.task?.owner_session;
+  if (sid == null) return item.sentence || null;
+  const cards = (desk().needs_you || []).filter((n) => n.session_id === sid);
+  const headline = cards.find((n) => n.kind === 'questions')?.questions?.find((q) => !q.withdrawn && q.headline)?.headline;
+  if (headline) return truncate(firstLine(String(headline)), 160);
+  const stalled = cards.find((n) => n.kind === 'stalled' && n.reason === 'failed');
+  if (stalled) {
+    const plain = stalled.detail && !WHY_EXIT_RE.test(stalled.detail) ? firstLine(String(stalled.detail)) : '';
+    return `Couldn’t finish: ${plain ? truncate(plain, 140) : 'no reason was recorded'}`;
+  }
+  const own = sessionById(sid);
+  const asking = own?.state === 'needs_you' ? plainProgress(own.activity) : '';
+  return asking ? truncate(firstLine(String(asking)), 160) : null;
+}
 function row(item) {
   const title = [item.code ? h('span', { class: 'tchip-code' }, item.code) : null, item.code ? ' ' : null, item.title];
-  const preview = rowPreview(item);
+  const preview = itemKind(item) === 'needs' ? needsWhy(item) : rowPreview(item);
   const attrs = { 'data-ov-item': item.key, 'data-ov-section': item.section, ...(item.run ? { 'data-reviewed-run': item.run.run_id } : {}),
     ...(item.planned ? { 'data-planned-state': item.planned } : {}) };
   return listRow({ status: itemKind(item), title, href: item.href || `#/item/${encodeURIComponent(item.id)}`, preview,

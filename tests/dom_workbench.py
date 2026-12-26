@@ -3994,16 +3994,17 @@ class ProjectOverviewTests(WorkbenchHarness):
         states = {e.get_attribute("data-ov-item"): e.get_attribute("data-planned-state") for e in found.all()}
         self.assertEqual(states, {"task:2": "queued", "task:3": "blocked", "task:4": "unassigned", "task:5": "not started",
                                   "task:12": "not started", "task:14": "blocked", "task:15": "blocked", "task:17": "not started"})
-        expect(self.overview().locator('[data-ov-item="task:17"]')).to_have_count(1)
+        expect(self.overview().locator('[data-ov-item="task:17"] .row-title')).to_contain_text("Mission 17")
         expect(self.overview().locator('[data-ov-item="task:3"]')).to_contain_text("waits on T-2")
-        expect(self.overview().locator('[data-ov-item="task:4"]')).to_have_count(1)
+        expect(self.overview().locator('[data-ov-item="task:4"] .row-title')).to_contain_text("Mission 4")
+        expect(self.overview().locator('[data-ov-item="task:4"] [data-ov="who"]')).to_have_text("No one yet")
         expect(self.overview().locator('[data-ov-item="task:15"]')).to_contain_text("stopped before it finished")
 
     def test_rows_show_who_and_one_line_and_keep_runtime_out(self):
         self.open("#/projects/1")
         active = self.overview().locator('[data-ov-item="task:1"]')
         expect(active.locator('[data-ov="who"]')).to_have_text("Coder")
-        expect(active.locator(".row-meta time")).to_have_count(1)
+        expect(active.locator(".row-meta time")).not_to_have_text("")
         # One line: no second line, goal, evidence or progress sentence on an ordinary row.
         expect(active.locator(".row-preview")).to_have_count(0)
         for label in ("Goal:", "Outline saved", "Drafting the report", "Report drafted"):
@@ -4016,16 +4017,18 @@ class ProjectOverviewTests(WorkbenchHarness):
     def test_before_acceptance_and_after_rows_keep_the_same_one_line(self):
         self.open("#/projects/1")
         review = self.overview().locator('[data-ov-item="task:6"]')
-        expect(review).to_have_count(1)
+        expect(review.locator(".row-title")).to_contain_text("Mission 6")
         expect(review.locator(".row-preview")).to_have_count(0)
         expect(review.locator('[data-ov="evidence"]')).to_have_count(0)
         expect(review.locator('[data-ov="intended"]')).to_have_count(0)
         accepted = self.overview().locator('[data-ov-item="task:7"]')
-        expect(accepted).to_have_count(1)
+        expect(accepted.locator(".row-title")).to_contain_text("Mission 7")
+        expect(self.overview().locator('[data-ov-group="accepted"] [data-ov-item="task:7"]')).to_have_count(1)
         expect(accepted.locator('[data-ov="accepted"]')).to_have_count(0)
         # A reopened mission is active again; the earlier accepted outcome stays on the item, not on the row.
         reopened = self.overview().locator('[data-ov-item="task:11"]')
-        expect(reopened).to_have_count(1)
+        expect(reopened.locator(".row-title")).to_contain_text("Mission 11")
+        expect(self.overview().locator('[data-ov-group="active"] [data-ov-item="task:11"]')).to_have_count(1)
         expect(reopened.locator('[data-ov="accepted"]')).to_have_count(0)
 
     def test_accepted_is_collapsed_and_planned_always_shows_its_count(self):
@@ -4090,12 +4093,13 @@ class ProjectOverviewTests(WorkbenchHarness):
         expect(self.overview().locator("[data-ov-count]").first).to_be_attached()
         groups = ("needs", "active", "review", "planned")
         counts = {g: int(self.overview().locator(f'[data-ov-count="{g}"]').inner_text()) for g in groups}
-        head = self.page.locator("#ptab-missions-count")
+        drawn = {g: self.overview().locator(f'[data-ov-group="{g}"] [data-ov-item]').count() for g in groups}
         # T-16 waits on the manager, so it sits in Needs you and not in Working.
         expect(self.overview().locator('[data-ov-group="needs"] [data-ov-item="task:16"]')).to_have_count(1)
         expect(self.overview().locator("details.ov-section").first).to_contain_text("Needs you")
-        expect(self.overview().locator('[data-ov-group="active"] [data-ov-count="active"]')).to_have_text(str(counts['active']))
-        expect(head).to_have_text(str(sum(counts.values())))
+        # Each group pill matches the rows drawn in that group, and the header matches the sum of the groups.
+        self.assertEqual(drawn, counts)
+        expect(self.page.locator("#ptab-missions-count")).to_have_text(str(sum(drawn.values())))
 
     def test_another_persons_assignment_never_needs_you_but_the_managers_own_does(self):
         theirs = self.task(12, "open", owner_kind="person", assigned_to="Ada", agent_id=None, agent_name=None)
@@ -4686,7 +4690,7 @@ class ProjectOverviewTests(WorkbenchHarness):
     def test_a_tool_name_is_never_shown_as_progress(self):
         next(s for s in self.desk["sessions"] if s["id"] == "s-a")["activity"] = "read"
         self.open("#/projects/1")
-        expect(self.overview().locator('[data-ov-item="task:1"]')).to_have_count(1)
+        expect(self.overview().locator('[data-ov-item="task:1"] .row-title')).to_contain_text("Mission 1")
         self.assertNotIn("Read.", self.overview().inner_text())
 
     def test_new_mission_in_a_private_project_hides_the_internal_folder(self):
@@ -4718,7 +4722,7 @@ class ProjectOverviewTests(WorkbenchHarness):
         self.desk["tasks"] = [t]
         self.api_get["/api/projects/1"] = (200, {"project": self.project, "missions": [t]})
         self.open("#/projects/1")
-        expect(self.overview().locator('[data-ov-item="task:23"]')).to_have_count(1)
+        expect(self.overview().locator('[data-ov-item="task:23"] .row-title')).to_contain_text("Mission 23")
         self.assertNotIn("stopped before it finished", self.overview().inner_text())
 
 
@@ -4867,11 +4871,11 @@ class ProjectHeaderTabsTests(ProjectOverviewTests):
         self.open("#/projects/1")
         row = self.overview().locator('[data-ov-item="task:1"]')
         expect(row).to_have_class(re.compile("list-row"))
-        expect(row.locator(".sdot")).to_have_count(1)
+        expect(row.locator(".sdot.sdot-working")).to_have_count(1)
         expect(row.locator(".row-title")).to_contain_text("T-1")
         expect(row.locator(".row-title")).to_contain_text("Mission 1")
         expect(row.locator(".row-meta")).to_contain_text("Coder")
-        expect(row.locator(".row-meta time")).to_have_count(1)
+        expect(row.locator(".row-meta time")).not_to_have_text("")
         expect(row.locator(".row-preview")).to_have_count(0)
         for label in ("Goal:", "Waiting for your answer", "Outline saved", "Brief 1"):
             self.assertNotIn(label, row.inner_text())
@@ -4880,11 +4884,105 @@ class ProjectHeaderTabsTests(ProjectOverviewTests):
         expect(blocked.locator(".row-preview")).to_contain_text("waits on T-2")
 
     def test_settings_tab_holds_the_folder_and_directory_grants(self):
+        self.project["allowed_dirs"] = ["C:\\extra"]
         self.open("#/projects/1")
         self.open_project_tab("Settings")
         expect(self.page.locator("#ppanel-settings")).to_be_visible()
         expect(self.page.locator("#project-settings .project-folder")).to_contain_text(self.FOLDER)
         expect(self.page.locator("#project-head")).not_to_contain_text(self.FOLDER)
+        self.page.get_by_text("Directory grants", exact=True).click()
+        grants = self.page.get_by_label("Allowed extra directories", exact=True)
+        expect(grants).to_have_value("C:\\extra")
+        grants.fill("C:\\one\nC:\\two")
+        with self.page.expect_request(lambda r: r.method == "POST" and r.url.endswith("/api/projects")) as sent:
+            self.page.get_by_role("button", name="Save directories", exact=True).click()
+        self.assertEqual(sent.value.post_data_json, {"path": self.FOLDER, "allowed_dirs": ["C:\\one", "C:\\two"]})
+
+    def test_arrow_keys_cross_only_the_visible_tabs_and_more(self):
+        self.open("#/projects/1")
+        tabs = self.page.locator("#project-tabs > [role=tab]")
+        toggle = self.page.locator("#project-more-toggle")
+        tabs.nth(0).focus()
+        self.page.keyboard.press("ArrowRight")
+        expect(tabs.nth(1)).to_be_focused()
+        expect(tabs.nth(1)).to_have_attribute("aria-selected", "true")
+        self.page.keyboard.press("ArrowRight")
+        expect(tabs.nth(2)).to_be_focused()
+        self.page.keyboard.press("ArrowRight")
+        expect(toggle).to_be_focused()
+        expect(self.page.locator("#project-more-menu")).to_be_hidden()
+        self.page.keyboard.press("ArrowRight")
+        expect(tabs.nth(0)).to_be_focused()
+        expect(tabs.nth(0)).to_have_attribute("aria-selected", "true")
+        self.page.keyboard.press("ArrowLeft")
+        expect(toggle).to_be_focused()
+
+    def test_more_menu_items_take_tab_and_arrows_and_escape_returns_to_more(self):
+        self.open("#/projects/1")
+        menu = self.page.locator("#project-more-menu")
+        toggle = self.page.locator("#project-more-toggle")
+        toggle.focus()
+        self.page.keyboard.press("Enter")
+        expect(menu).to_be_visible()
+        expect(toggle).to_have_attribute("aria-expanded", "true")
+        self.page.keyboard.press("Tab")
+        expect(menu.get_by_role("tab", name="Channel", exact=True)).to_be_focused()
+        self.page.keyboard.press("ArrowDown")
+        routines = menu.get_by_role("tab", name="Routines", exact=True)
+        expect(routines).to_be_focused()
+        self.page.keyboard.press("End")
+        workflows = menu.get_by_role("tab", name="Workflows", exact=True)
+        expect(workflows).to_be_focused()
+        self.page.keyboard.press("ArrowUp")
+        expect(menu.get_by_role("tab", name="Memory", exact=True)).to_be_focused()
+        self.page.keyboard.press("ArrowDown")
+        expect(workflows).to_be_focused()
+        self.page.keyboard.press("Enter")
+        expect(menu).to_be_hidden()
+        expect(self.page.locator("#ptab-workflows")).to_have_attribute("aria-selected", "true")
+        expect(self.page.locator("#ppanel-workflows")).to_be_visible()
+        expect(toggle).to_be_focused()
+        self.page.keyboard.press("Enter")
+        expect(menu).to_be_visible()
+        self.page.keyboard.press("Escape")
+        expect(menu).to_be_hidden()
+        expect(toggle).to_be_focused()
+
+    def test_more_stays_on_one_line_and_the_menu_stays_on_screen_at_390px(self):
+        self.page.set_viewport_size({"width": 390, "height": 844})
+        self.open("#/projects/1")
+        toggle = self.page.locator("#project-more-toggle")
+        expect(toggle).to_be_visible()
+        self.assertEqual(toggle.evaluate("(e) => getComputedStyle(e).whiteSpace"), "nowrap")
+        self.assertLess(toggle.bounding_box()["height"], 40)
+        toggle.click()
+        box = self.page.locator("#project-more-menu").bounding_box()
+        self.assertGreaterEqual(box["x"], 0)
+        self.assertLessEqual(box["x"] + box["width"], 390)
+
+    def reload_project(self):
+        # A hash-only navigation keeps the loaded desk, so the changed fixture needs a real reload.
+        self.page.reload()
+        expect(self.page.locator("#conn")).to_have_attribute("data-state", "live")
+
+    def test_a_needs_you_row_says_why_it_waits(self):
+        # T-16's conversation asked a question: the row shows the question itself.
+        self.desk["needs_you"] = [{"kind": "questions", "set_id": "q16", "round": 1, "task_id": 16, "code": "T-16",
+                                   "title": "Mission 16", "session_id": "s-b", "created_at": STAMP,
+                                   "questions": [{"id": "a", "headline": "Which format should the report use?", "choices": []}]}]
+        self.open("#/projects/1")
+        row = self.overview().locator('[data-ov-group="needs"] [data-ov-item="task:16"]')
+        expect(row).to_have_count(1)
+        expect(row.locator(".row-preview")).to_have_text("Which format should the report use?")
+        # A conversation that failed says why it stopped.
+        self.desk["needs_you"] = [{"kind": "stalled", "session_id": "s-b", "reason": "failed", "title": "Mission 16",
+                                   "code": "T-16", "detail": "Permission denied writing report.md", "created_at": STAMP}]
+        self.reload_project()
+        expect(row.locator(".row-preview")).to_have_text("Couldn\u2019t finish: Permission denied writing report.md")
+        # Without a card, the conversation's own asking line is the reason.
+        self.desk["needs_you"] = []
+        self.reload_project()
+        expect(row.locator(".row-preview")).to_have_text("Asked which format")
 
 
 class ItemConversationTests(WorkbenchHarness):
