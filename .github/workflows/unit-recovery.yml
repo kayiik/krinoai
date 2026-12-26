@@ -52,4 +52,5 @@ jobs:
             dom_workbench.RoutineDraftTests \
             dom_workbench.ProjectWorkflowTests \
             dom_workbench.SettingsFormsTests \
-            dom_workbench.GitHubProjectsSetupTests
+            dom_workbench.GitHubProjectsSetupTests \
+            dom_workbench.SessionChatTests

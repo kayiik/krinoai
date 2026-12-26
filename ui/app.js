@@ -71,7 +71,7 @@ function renderHome() {
 // Opening Assistant is read-only. A standing conversation starts only on send.
 function renderAssistant() {
   const sid = assistantSessionId();
-  if (sid) enterSession(sid);
+  if (sid) enterSession(sid, sv.assistant);
   else if (sv.id) leaveSession();
   $('#sec-ask').hidden = !!sid;
   $('#view-session').classList.toggle('no-assistant', !sid);

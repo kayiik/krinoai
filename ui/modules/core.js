@@ -22,6 +22,7 @@ export const K = {
   project: 'krino.project',
   tab: 'krino.tab',
   hideTools: 'krino.hideTools',
+  enterSends: 'krino.enterSends',
   inspector: 'krino.inspector',
   technicalOpen: 'krino.technicalOpen',
   legacySchedules: 'krino.legacySchedules',
