@@ -35,6 +35,13 @@ def contrast(a, b):
     return (hi + 0.05) / (lo + 0.05)
 
 
+def wait_connected(page):
+    """A working connection shows nothing; the banner stays hidden once the stream is live."""
+    conn = page.locator("#conn")
+    expect(conn).to_have_attribute("data-state", "live")
+    expect(conn).to_be_hidden()
+
+
 class KrinoUiTests(WorkbenchHarness):
     first_assistant_session_id = "first-home-conversation"
 
@@ -453,7 +460,7 @@ class InboxDecisionTests(WorkbenchHarness):
         self.desk["needs_you"] = [cards[name] for name in names]
         self.desk["routines"] = [{"id": 1, "name": "Nightly", "revision": 2, "enabled": False}]
         self.page.goto(f"https://krino.test/?show={next(SHOWS)}#/inbox")
-        expect(self.page.locator("#conn")).to_contain_text("Live")
+        wait_connected(self.page)
 
     def test_every_card_has_at_most_three_decision_buttons_in_fixed_positions(self):
         for name, labels in DECISIONS.items():
@@ -547,12 +554,13 @@ class InboxDecisionTests(WorkbenchHarness):
         self.desk["routines"] = []
         self.open("#/inbox")
         chips = self.page.locator("#needs-filters button")
-        self.assertEqual([t.strip() for t in chips.all_inner_texts()], ["All", "Questions", "Decisions", "Access", "Problems"])
+        self.assertEqual([" ".join(t.split()) for t in chips.all_inner_texts()],
+                         ["All 8", "Questions 1", "Reviews 3", "Access 1", "Problems 2"])
         shown = lambda: sorted(self.page.locator("#needs-list > article").evaluate_all(
             "(els) => els.map((e) => [...e.classList].find((c) => c.startsWith('need-') && c !== 'need-group'))"))
         expect(self.page.locator("#needs-list > article")).to_have_count(8)
         for label, kinds in (("Questions", ["need-questions"]),
-                             ("Decisions", ["need-review", "need-settled", "need-workflow-gate"]),
+                             ("Reviews", ["need-review", "need-settled", "need-workflow-gate"]),
                              ("Access", ["need-approval"]),
                              ("Problems", ["need-blocked-mission", "need-stalled"])):
             with self.subTest(filter=label):
@@ -798,7 +806,7 @@ class InboxDecisionTests(WorkbenchHarness):
         expect(card).to_contain_text("rolling hour")
         expect(self.page.locator("#limits-title")).to_contain_text("1 paused")
         self.page.reload()
-        expect(self.page.locator("#conn")).to_contain_text("Live")
+        wait_connected(self.page)
         self.page.locator("#limits-title").click()
         expect(self.page.locator("#limits-list .need-watch-budget").get_by_role("button", name="Allow 10 more", exact=True)).to_be_visible()
 
@@ -1334,7 +1342,7 @@ class FreshConversationTests(WorkbenchHarness):
                 self.desk["sessions"][0].update({"state": "idle", "pending": None, "runs": 3})
                 self.desk["sessions"][0].update(patch)
                 self.page.reload()
-                expect(self.page.locator("#conn")).to_contain_text("Live")
+                wait_connected(self.page)
                 self.page.locator("#sv-head").get_by_label("More actions").click()
                 expect(self.page.locator("#sv-head").get_by_role("button", name="Start a fresh conversation")).to_have_count(0)
                 self.page.keyboard.press("Escape")
@@ -2670,14 +2678,14 @@ class SettingsPageTests(WorkbenchHarness):
                 self.save()
                 expect(alert).to_contain_text(f"{label} can't contain control characters or line breaks")
                 self.page.reload()
-                expect(self.page.locator("#conn")).to_contain_text("Live")
+                wait_connected(self.page)
         self.assertNotIn("/api/settings", self.bodies)
         self.field("Home name").fill("x" * 41)
         self.save()
         expect(alert).to_have_text("Names must be 1–40 characters on one line")
         self.desk["settings"]["operator"] = "Legacy\u0007"
         self.page.reload()
-        expect(self.page.locator("#conn")).to_contain_text("Live")
+        wait_connected(self.page)
         self.page.get_by_role("radio", name="#16a34a").check()
         self.save()
         self.assertEqual(self.bodies["/api/settings"], {"accent": "#16a34a"})
@@ -2693,7 +2701,7 @@ class SettingsPageTests(WorkbenchHarness):
         self.assertNotIn("/api/settings", self.bodies)
         self.desk["settings"]["assistant_name"] = "Coder"
         self.page.reload()
-        expect(self.page.locator("#conn")).to_contain_text("Live")
+        wait_connected(self.page)
         self.page.get_by_role("radio", name="#16a34a").check()
         self.save()
         self.assertEqual(self.bodies["/api/settings"], {"accent": "#16a34a"})
@@ -3467,7 +3475,7 @@ class PlainCopyTests(WorkbenchHarness):
         self.desk["grouped_needs"] = [long_group]
         self.desk["needs_you"] = long_cards
         self.page.reload()
-        expect(self.page.locator("#conn")).to_contain_text("Live")
+        wait_connected(self.page)
         long_rows = self.page.locator("#insp-needs .insp-ask")
         self.assertGreaterEqual(long_rows.count(), 2)
         for i in range(long_rows.count()):
