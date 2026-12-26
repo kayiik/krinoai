@@ -89,4 +89,8 @@ export const ITEM = {
   start: 'Start',
   review: 'Review and decide in the Inbox',
   menu: 'More actions',
+  // "Attempt 2 (retry)" / "run 102 re-queued with note"
+  attempt: (n) => `Attempt ${n}`,
+  reopenedWith: (n, direction) => `Attempt ${n} · reopened with: “${direction}”`,
+  reopened: (n) => `Attempt ${n} · reopened`,
 };

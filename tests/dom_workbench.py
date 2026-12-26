@@ -5036,7 +5036,7 @@ class ItemConversationTests(WorkbenchHarness):
                 # An attempt records no actor of its own, so its card names no one.
         expect(self.thread().locator("[data-msg-kind=\"attempt\"] .who")).to_have_count(0)
         expect(last.locator(".item-msg-head time")).to_have_count(1)
-        expect(last.locator("[data-msg-part=\"summary\"]")).to_contain_text("Attempt 3. Finished and reported a result.")
+        expect(last.locator("[data-msg-part=\"summary\"]")).to_contain_text("Finished and reported a result.")
         expect(last.locator("[data-msg-part=\"evidence\"]")).to_contain_text("Launch note drafted and saved.")
         expect(last.locator("[data-msg-part=\"item-result\"]")).to_have_count(0)
         expect(self.thread().locator("[data-msg=\"attempt:1\"] [data-msg-part=\"summary\"]")).to_contain_text("Did not finish")
@@ -5082,7 +5082,7 @@ class ItemConversationTests(WorkbenchHarness):
         self.open("#/item/5")
         last = self.thread().locator("[data-msg=\"attempt:3\"]")
         # A legacy attempt row recorded no text: the item's result shows as the item's, never as the attempt's report.
-        expect(last.locator(".item-msg-summary")).to_have_text("Attempt 3. Finished.")
+        expect(last.locator(".item-msg-summary")).to_have_text("Finished.")
         expect(last.locator("[data-msg-part=\"summary\"]").first).to_be_visible()
         record = last.locator("[data-msg-part=\"item-result\"]")
         expect(record).to_contain_text("Result on record for this item")
@@ -5097,7 +5097,7 @@ class ItemConversationTests(WorkbenchHarness):
         self.api_get["/api/tasks/5"] = (200, {"task": self.task, "subtasks": [], "messages": self.mail, "evidence": []})
         self.open("#/item/5")
         last = self.thread().locator("[data-msg=\"attempt:3\"]")
-        expect(last.locator("[data-msg-part=\"summary\"]")).to_have_text("Attempt 3. Finished.")
+        expect(last.locator("[data-msg-part=\"summary\"]")).to_have_text("Finished.")
         expect(last.locator("[data-msg-part=\"evidence\"]")).to_contain_text("No result recorded for this attempt.")
         self.assertNotIn("reported a result", last.inner_text())
 

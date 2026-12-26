@@ -1964,6 +1964,9 @@ svg.dag { display: block; }
 .item-msg-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .item-msg-summary, .item-msg-evidence { margin: 0; overflow-wrap: anywhere; }
 .item-msg-details > summary { cursor: pointer; font-size: 13px; color: var(--fg2); }
+.item-divider { display: flex; align-items: center; gap: var(--sp-2); margin: var(--sp-3) 0 var(--sp-1); font-size: 12.5px; color: var(--muted); }
+.item-divider::before, .item-divider::after { content: ''; flex: 1 1 auto; height: 1px; background: var(--divider); }
+.item-divider span { flex: 0 1 auto; max-width: 80%; overflow-wrap: anywhere; text-align: center; }
 .item-msg-more { padding-top: 6px; }
 .item-msg-actions:empty { display: none; }
 .msg-promote { display: inline-flex; align-items: center; gap: 6px; margin-left: 8px; }
