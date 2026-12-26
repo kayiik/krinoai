@@ -2327,6 +2327,9 @@ details.disclosure > summary::-webkit-details-marker, details.technical > summar
 details.disclosure > summary::after, details.technical > summary::after { content: "▸"; font-size: 11px; }
 details.disclosure[open] > summary::after, details.technical[open] > summary::after { content: "▾"; }
 details.disclosure > summary:hover, details.technical > summary:hover { color: var(--text); }
+#view-settings .settings-panel > details.card.disclosure { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); padding: var(--sp-4) var(--sp-5); }
+#view-settings .settings-panel > details.card.disclosure > summary { font-size: 14px; color: var(--text); }
+#view-settings .settings-panel > details.card.disclosure[open] > summary { margin-bottom: var(--sp-3); }
 
 /* One label style: sentence case, 13px, muted. */
 .eyebrow, .need-kind, .need-quote .quote-label, .q-group, .tl-tool-body .lbl, .mention-kind, .runtime-label,

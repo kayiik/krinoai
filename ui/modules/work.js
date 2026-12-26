@@ -13,7 +13,8 @@ import { criterionPanel, editCriteria, readCriteria } from './criteria.js';
 
 export function renderWatches() {
   const watches = (desk().watches || []).filter((w) => w.status === 'active');
-  reconcile($('#watches-list'), watches.length ? watches.map((w) => ({
+  $('#watches-card').hidden = !watches.length;
+  reconcile($('#watches-list'), watches.map((w) => ({
     key: w.id, sig: sigOf(w), render: () => {
       const b = h('button', { type: 'button', class: 'btn btn-xs' }, 'Delete watch');
       b.addEventListener('click', () => automationAction(b, `watch:${w.id}`, () => api('DELETE', `/api/watches/${enc(w.id)}`)));
@@ -21,7 +22,7 @@ export function renderWatches() {
         h('button', { type: 'button', class: 'linkish', onclick: () => openTask(w.task_id) }, taskCode(w.task_id)),
         h('p', { class: 'mono' }, w.id), h('p', { class: 'hint' }, w.triggers.join(', '), ' · ', timeEl(w.created_at)), b);
     },
-  })) : [{ key: 'empty', sig: 'empty', render: () => h('p', { class: 'muted' }, 'No active watches.') }]);
+  })));
 }
 
 // ---------- working (conversations) ----------
@@ -1113,7 +1114,7 @@ export function routineEditor(routine = null, workspace = '', seed = null) {
   dialog.oncancel = (e) => { if (save.classList.contains('busy')) e.preventDefault(); };
   f.append(h('h2', null, r ? `Edit routine · revision ${r.revision}` : 'New routine'),
     field('Name', 'name', r?.name || seed?.name, { required: true, maxlength: 120 }),
-    field('Project folder', 'workspace', r?.workspace || (seed ? workspace : workspace || ls.get(K.workspace, '')), { required: true, list: 'ws-options', disabled: !!r }),
+    ...(r ? [] : [field('Project folder', 'workspace', seed ? workspace : workspace || ls.get(K.workspace, ''), { required: true, list: 'ws-options' })]),
     agentField,
     field('Mission title', 'title', mission.title, { required: true, maxlength: 200 }),
     h('label', { class: 'field' }, h('span', null, 'Brief'), h('textarea', { name: 'brief', required: true, rows: 4, value: mission.brief || '' })),

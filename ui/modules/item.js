@@ -267,7 +267,7 @@ export function renderItem() {
   const project = projectOf(t);
   $('#item-back').setAttribute('href', project ? `#/projects/${enc(project.id)}` : '#/missions');
   $('#item-back-label').textContent = project ? (project.name || 'Project') : 'Missions';
-  const mail = (itemPage.detail?.messages || []).filter((m) => m.to_task != null || m.to_session);
+  const mail = (itemPage.detail?.messages || []).filter((m) => m.to_task != null || m.to_session || m.from === 'system');
   const entries = threadEntries(t, itemPage.attempts, mail);
   const sig = sigOf(t, itemPage.attempts, mail, itemPage.tracker, itemPage.detail?.evidence, itemPage.error?.message, !!itemPage.detail, !!itemPage.attempts, sessionById(t.owner_session)?.state, sessionById(t.source_session_id)?.id);
   if (!setSig(box, sig)) { poll(); return; }
