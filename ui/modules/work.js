@@ -1113,7 +1113,7 @@ export function routineEditor(routine = null, workspace = '', seed = null) {
   dialog.oncancel = (e) => { if (save.classList.contains('busy')) e.preventDefault(); };
   f.append(h('h2', null, r ? `Edit routine · revision ${r.revision}` : 'New routine'),
     field('Name', 'name', r?.name || seed?.name, { required: true, maxlength: 120 }),
-    field('Project folder', 'workspace', r?.workspace || (seed ? workspace : workspace || ls.get(K.workspace, '')), { required: true, list: 'ws-options', disabled: !!r }),
+    ...(r ? [] : [field('Project folder', 'workspace', seed ? workspace : workspace || ls.get(K.workspace, ''), { required: true, list: 'ws-options' })]),
     agentField,
     field('Mission title', 'title', mission.title, { required: true, maxlength: 200 }),
     h('label', { class: 'field' }, h('span', null, 'Brief'), h('textarea', { name: 'brief', required: true, rows: 4, value: mission.brief || '' })),

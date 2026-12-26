@@ -223,7 +223,7 @@ export function workflowStartForm(w, source = null) {
   const form = h('form', { class: 'form-grid' }, h('h2', null, 'Start ', w.name),
     project ? h('p', null, 'Project: ', project.name || wsName(project.path), ' · Revision ', review.revision) : null,
     project ? workflowStartSummary(review.definition) : null,
-    h('label', { class: 'field' }, h('span', null, 'Workspace'), workspace),
+    h('label', { class: 'field', hidden: Boolean(project) }, h('span', null, 'Workspace'), workspace),
     handoff ? h('p', { class: 'hint' }, 'From run ' + handoff.parent_run_id + ' · ' + handoff.step_key + ' · ' + handoff.artifact_id + ' v' + handoff.version)
       : h('label', { class: 'field' }, h('span', null, 'Link evidence to mission'), mission),
     operations.length ? h('div', null, h('p', null, `Revision ${review.revision}: approve these exact local operations for this run. They run as your OS user; the workspace is not a sandbox.`),
