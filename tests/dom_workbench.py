@@ -6022,6 +6022,77 @@ class AnswerFollowUpSettingTests(WorkbenchHarness):
         expect(self.page.locator("#conn")).to_have_attribute("data-state", "live")
         expect(self.page.locator("#ae-form").get_by_label("Ask again when an answer is unclear", exact=True)).not_to_be_checked()
 
+class SettingsFormsTests(WorkbenchHarness):
+    """Settings layout: a left sub-nav, capped forms and lists, CLIs as rows, advanced items behind disclosures."""
+
+    SECTIONS = ("personalization", "models", "clis", "defaults", "access", "advanced")
+
+    def test_sub_nav_sits_beside_the_section_and_stacks_its_sections(self):
+        self.open("#/settings/defaults")
+        nav = self.page.locator("#settings-tabs")
+        body = self.page.locator("#sp-defaults")
+        expect(nav).to_be_visible()
+        expect(body).to_be_visible()
+        nav_box, body_box = nav.bounding_box(), body.bounding_box()
+        self.assertLess(nav_box["x"] + nav_box["width"], body_box["x"])
+        tops = [self.page.locator(f"#st-{s}").bounding_box() for s in self.SECTIONS]
+        self.assertTrue(all(abs(t["x"] - tops[0]["x"]) < 1 for t in tops))
+        self.assertTrue(all(a["y"] < b["y"] for a, b in zip(tops, tops[1:])))
+        self.page.locator("#st-access").click()
+        expect(self.page.locator("#sp-access")).to_be_visible()
+        expect(self.page.locator("#sp-defaults")).to_be_hidden()
+        self.assertEqual(self.page.locator("#st-access").get_attribute("aria-selected"), "true")
+        self.page.set_viewport_size({"width": 390, "height": 844})
+        mobile = [self.page.locator(f"#st-{s}").bounding_box() for s in self.SECTIONS[:2]]
+        self.assertLess(abs(mobile[0]["y"] - mobile[1]["y"]), 1)
+        self.assertLess(mobile[0]["x"], mobile[1]["x"])
+
+    def test_form_and_list_panels_stay_within_their_caps_at_1440(self):
+        self.open("#/settings/defaults")
+        form = self.page.locator("#sp-defaults")
+        expect(form).to_be_visible()
+        form_width = form.bounding_box()["width"]
+        self.assertGreater(form_width, 600)
+        self.assertLessEqual(form_width, 720.5)
+        self.page.locator("#st-clis").click()
+        lists = self.page.locator("#sp-clis")
+        expect(lists).to_be_visible()
+        list_width = lists.bounding_box()["width"]
+        self.assertLessEqual(list_width, 960.5)
+
+    def test_advanced_claude_print_block_is_a_closed_disclosure(self):
+        self.open("#/settings/advanced")
+        box = self.page.locator("#claude-print-box")
+        expect(box.locator("summary")).to_contain_text("Claude Code print")
+        self.assertFalse(box.evaluate("(e) => e.open"))
+        expect(self.page.locator("#form-clis input[name=generic_executable]")).to_be_hidden()
+        box.locator("summary").click()
+        expect(self.page.locator("#form-clis input[name=generic_executable]")).to_be_visible()
+
+    def test_mcp_steer_and_extra_deny_rules_are_closed_disclosures(self):
+        self.open("#/settings/advanced")
+        mcp = self.page.locator("#mcp-disclosure")
+        deny = self.page.locator("#deny-disclosure")
+        self.assertFalse(mcp.evaluate("(e) => e.open"))
+        self.assertFalse(deny.evaluate("(e) => e.open"))
+        expect(self.page.locator("textarea[name=extra_deny]")).to_be_hidden()
+        self.assertEqual(self.page.get_by_text("Extra deny rules", exact=True).count(), 1)
+        deny.locator("summary").click()
+        expect(self.page.locator("textarea[name=extra_deny]")).to_be_visible()
+
+    def test_each_cli_is_one_row_with_its_path_under_details(self):
+        self.desk["settings"]["generic_harness"] = None
+        self.api_get["/api/settings"] = (200, {**self.desk["settings"], "machine_choices": [], "runtimes": [
+            {"id": "copilot-local", "name": "GitHub Copilot", "driver": "copilot", "config": {}, "status": {}, "models": []}]})
+        self.open("#/settings/clis")
+        row = self.page.locator("#runtimes-list .cli-row").filter(has_text="GitHub Copilot")
+        expect(row).to_be_visible()
+        expect(row).not_to_contain_text("auto-detected")
+        self.assertFalse(row.locator("details").evaluate("(e) => e.open"))
+        row.locator("details summary").click()
+        expect(row.locator("details")).to_contain_text("found automatically on this computer")
+
+
 class GitHubProjectsSetupTests(WorkbenchHarness):
     """GitHub Projects setup in the UI: map a board, choose the Result field, link an item, and plain refusals."""
 

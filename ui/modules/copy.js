@@ -69,3 +69,14 @@ export const REFUSAL_FALLBACK = 'Krino couldn’t complete this. Try again, or c
 
 // The manager's sentence for an API error. Never the raw code.
 export const refusalSentence = (err) => REFUSAL[err?.code] || REFUSAL_FALLBACK;
+
+// Settings wording shown by the CLI and advanced screens.
+export const SETTINGS_COPY = {
+  // "Technical details" disclosure label on settings rows
+  details: 'Details',
+  // When no executable was configured, the CLI is found on the PATH
+  autoDetected: 'found automatically on this computer',
+  // Shown before a CLI has been tested
+  notTestedClick: 'Not tested yet. Click Test to verify.',
+  notTestedFetch: 'Not tested yet. Click Test to fetch models.',
+};
