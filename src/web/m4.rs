@@ -398,7 +398,23 @@ async fn workflow_runs(
         })
         .transpose()?
         .unwrap_or(100);
-    blocking(move || Ok(Json(json!({"workflow_runs":app.store.workflow_runs(q.get("workflow_id").map(String::as_str),project,limit)?})))).await
+    let offset = q
+        .get("offset")
+        .map(|s| {
+            s.parse::<i64>()
+                .ok()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| bad("offset must be an integer from 0 to 9223372036854775807"))
+        })
+        .transpose()?
+        .unwrap_or(0);
+    blocking(move || {
+        let (runs, more) = app.store.workflow_runs_page(q.get("workflow_id").map(String::as_str), project, limit, offset)?;
+        // The next offset is present only when another page exists.
+        let next_offset = more.then_some(offset.saturating_add(runs.len()));
+        Ok(Json(json!({"workflow_runs":runs,"next_offset":next_offset})))
+    })
+    .await
 }
 
 async fn workflow_run(
@@ -2745,6 +2761,8 @@ mod tests {
                 json!({"task_id":task.id,"triggers":null}),
             ),
             ("GET", "/api/workflow-runs?limit=0", json!({})),
+            ("GET", "/api/workflow-runs?offset=-1", json!({})),
+            ("GET", "/api/workflow-runs?offset=9223372036854775808", json!({})),
             ("GET", "/api/workflow-runs?project_id=no", json!({})),
         ] {
             let (status, error) = request(&app, method, path, body, true).await;
