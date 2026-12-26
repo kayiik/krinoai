@@ -3822,6 +3822,61 @@ class ProjectWorkflowTests(WorkbenchHarness):
         self.assertIn(1, self.history_scopes)
         self.assertIn(2, self.history_scopes)
 
+    def test_project_run_history_shows_more_past_one_hundred_runs(self):
+        from urllib.parse import parse_qs
+        runs = [{"id": f"p{i}", "workflow_id": "wf1", "run_number": i, "definition_revision": 1, "status": "done",
+                 "workspace_id": 1, "workspace": self.one, "steps": [], "created_at": STAMP} for i in range(1, 121)]
+        offsets = []
+
+        def paged(route):
+            query = parse_qs(urlsplit(route.request.url).query)
+            ordered = sorted((r for r in runs if r["workspace_id"] == int(query["project_id"][0])),
+                             key=lambda r: -r["run_number"])
+            offset = int(query.get("offset", ["0"])[0])
+            limit = int(query.get("limit", ["100"])[0])
+            page = ordered[offset:offset + limit]
+            offsets.append(offset)
+            more = offset + limit < len(ordered)
+            route.fulfill(json={"workflow_runs": page, "next_offset": offset + len(page) if more else None})
+
+        self.page.route("**/api/workflow-runs?*", paged)
+        self.open("#/projects/1/workflows")
+        history = self.page.locator("#project-workflow-runs")
+        expect(history.get_by_role("link", name="Run 120", exact=True)).to_be_visible()
+        expect(history.get_by_role("link")).to_have_count(100)
+        history.get_by_role("button", name="Show more", exact=True).click()
+        expect(history.get_by_role("link")).to_have_count(120)
+        expect(history.get_by_role("link", name="Run 1", exact=True)).to_be_visible()
+        expect(history.get_by_role("button", name="Show more")).to_have_count(0)
+        self.assertEqual(offsets[:2], [0, 100])
+
+    def test_project_run_history_show_more_skips_a_run_already_listed(self):
+        from urllib.parse import parse_qs
+        runs = [{"id": f"p{i}", "workflow_id": "wf1", "run_number": i, "definition_revision": 1, "status": "done",
+                 "workspace_id": 1, "workspace": self.one, "steps": [], "created_at": STAMP} for i in range(1, 122)]
+        requests = []
+
+        def paged(route):
+            query = parse_qs(urlsplit(route.request.url).query)
+            # Run 121 starts after the first page is listed, so the next page starts one run further on.
+            newest = 121 if requests else 120
+            ordered = sorted((r for r in runs if r["workspace_id"] == int(query["project_id"][0]) and r["run_number"] <= newest),
+                             key=lambda r: -r["run_number"])
+            offset = int(query.get("offset", ["0"])[0])
+            limit = int(query.get("limit", ["100"])[0])
+            page = ordered[offset:offset + limit]
+            requests.append(offset)
+            more = offset + limit < len(ordered)
+            route.fulfill(json={"workflow_runs": page, "next_offset": offset + len(page) if more else None})
+
+        self.page.route("**/api/workflow-runs?*", paged)
+        self.open("#/projects/1/workflows")
+        history = self.page.locator("#project-workflow-runs")
+        expect(history.get_by_role("link")).to_have_count(100)
+        history.get_by_role("button", name="Show more", exact=True).click()
+        expect(history.get_by_role("link")).to_have_count(120)
+        expect(history.get_by_role("link", name="Run 21", exact=True)).to_have_count(1)
+
 
 
 class ProjectOverviewTests(WorkbenchHarness):
