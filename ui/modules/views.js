@@ -4,7 +4,7 @@ import { talkToAssistant } from './session.js';
 import { statusPill } from './components.js';
 import { COPY } from './copy.js';
 import { renderNav, updateTitle } from './shell.js';
-import { inProgressCount, openMissionCount, renderProjectOverview, taskStatusKind } from './overview.js';
+import { inProgressCount, openItemCount, renderProjectOverview, taskStatusKind } from './overview.js';
 import { createProject, loadProjectIdentities, objectiveEl, objectiveOf, onProjectsChanged, openProject, projectEntry, projectHref, projectIdentities, renameControl } from './projects.js';
 import { runtimeDestination } from './composer.js';
 import { automationAction, callout, formValue, isQueued, knowledgeItem, missionRows, reviewedLead, reviewedRunLink, reviewedStage, boardStatus, WORK_COLS, modelText, newWorkBtn, openEditMission, openNewWork, openTask, paintTabs, projectRoutines, queueItem, renderAgentQueues, renderMailFeed, renderProjectConversations, staleConversationDirectory, renderRoutineList, renderSchedules, renderWatches, routineEditor, taskStatusLabel, taskView, toolText, wireTablist, workflows } from './work.js';
@@ -1002,6 +1002,9 @@ export async function loadProjects() {
 const LOGICAL_ABOUT = 'Krino keeps this project’s files for you, so there is no folder to pick.';
 
 // A logical project is named by the project, never by the private folder behind it; it can be renamed.
+// The missions in a project's folder: the same set the project's counts and overview are built from.
+const projectTasks = (project) => (desk().tasks || []).filter((t) => normPath(t.workspace) === normPath(project.path));
+
 export function projectCard(project) {
   const name = project.name || basename(project.path) || 'Untitled project';
   const logical = !!project.managed;
@@ -1012,7 +1015,7 @@ export function projectCard(project) {
     logical ? renameControl({ ws: project.id }, name, loadProjects) : null,
     project.about ? h('p', { class: 'project-about' }, truncate(firstLine(project.about), 240))
       : logical && objectiveOf({ ws: project.id }) ? null : h('p', { class: 'project-about' }, 'No description yet.'),
-    h('div', { class: 'project-counts' }, h('span', null, plural(Math.max(count(project.missions_open), openMissionCount((desk().tasks || []).filter((t) => normPath(t.workspace) === normPath(project.path)))), 'open mission')), h('span', null, `${inProgressCount(project, (desk().tasks || []).filter((t) => normPath(t.workspace) === normPath(project.path)))} in progress`)),
+    h('div', { class: 'project-counts' }, h('span', null, plural(openItemCount(project, projectTasks(project)), 'open item')), h('span', null, `${inProgressCount(project, projectTasks(project))} in progress`)),
     // The folder is a technical detail: it stays one click away instead of leading the card.
     logical ? null : h('details', { class: 'project-tech' }, h('summary', null, 'Folder'), h('p', { class: 'project-folder mono' }, project.path)));
 }
@@ -1029,7 +1032,9 @@ export function renderProjectsPage() {
   } else {
     const home = normPath(agentById(desk().assistant?.agent_id)?.project || '');
     const list = projectsPage.items.filter((p) => !home || normPath(p.path) !== home).slice().sort(byName);
-    const items = list.map((p) => ({ key: `p:${p.id}`, sig: sigOf(p, p.managed ? objectiveOf({ ws: p.id }) : '', (desk().tasks || []).filter((t) => normPath(t.workspace) === normPath(p.path)).map((t) => [t.status, t.acceptance?.accepted])), render: () => projectCard(p) }));
+    // A card shows its conversations' states and its workflow runs, so both are part of its signature: a change there must redraw it.
+    const items = list.map((p) => ({ key: `p:${p.id}`, sig: sigOf(p, p.managed ? objectiveOf({ ws: p.id }) : '', projectTasks(p).map((t) => [t.status, t.acceptance?.accepted, t.owner_session]),
+      (desk().sessions || []).map((s) => [s.id, s.state, s.waiting]), (desk().workflow_runs || []).filter((r) => r.workspace_id === p.id).map((r) => [r.id, r.status]), normPath(p.path)), render: () => projectCard(p) }));
     // A logical project made but not opened yet has no workspace row, so it is listed from its identity.
     for (const p of (projectIdentities() || []).map(projectEntry).filter((e) => e.logical && e.ws == null)) {
       items.push({ key: `i:${p.id}`, sig: sigOf(p.name, objectiveOf({ id: p.id })), render: () => h('article', { class: 'card project-card', 'data-project-card': p.id, 'data-project-kind': 'logical' },
@@ -1148,7 +1153,7 @@ export function renderProject() {
     updateTitle();
     if (project.managed) loadProjectIdentities();
     const objective = project.managed ? objectiveOf({ ws: project.id }) : '';
-    const openCount = openMissionCount(data.missions);
+    const openCount = openItemCount(project, data.missions);
     const underway = inProgressCount(project, data.missions);
     if (head.dataset.sig !== sigOf(project, objective, openCount, underway) && !busy(head)) {
       head.dataset.sig = sigOf(project, objective, openCount, underway);
@@ -1160,7 +1165,7 @@ export function renderProject() {
             project.managed ? renameControl({ ws: project.id }, projectPage.title, loadProject) : null),
           h('button', { type: 'button', class: 'btn btn-sm', onclick: () => openNewWork(project.path) }, icon('plus'), 'New mission')),
         project.about ? md(project.about) : objective ? null : h('p', { class: 'muted' }, 'No description yet.'),
-        h('div', { class: 'project-counts' }, h('span', null, plural(openCount, 'open mission')), h('span', null, `${underway} in progress`)),
+        h('div', { class: 'project-counts' }, h('span', null, plural(openCount, 'open item')), h('span', null, `${underway} in progress`)),
         h('div', { class: 'project-tech-row' }, project.managed ? null : h('details', { class: 'project-tech' }, h('summary', null, 'Folder'),
           h('p', { class: 'project-folder mono' }, project.path)), projectDirsEditor(project))));
     }
@@ -2656,6 +2661,12 @@ export function agentForm(base, isNew) {
           h('span', { class: 'ap-name' }, h('b', null, ad.name || ad.id), kindBadge(ad.kind), ad.version ? h('span', { class: 'faint mono' }, ver(ad.version)) : null),
           h('span', { class: 'ap-desc' }, addonSummary(ad))))))
       : h('p', { class: 'hint' }, 'The library is empty. ', h('a', { href: '#/addons' }, 'Add an add-on'), ' first.'));
+  // #11: re-ask on an unclear grouped answer, instead of finishing on an assumption. On unless switched off.
+  const followUpField = h('fieldset', { class: 'field' }, h('legend', null, 'Answers'),
+    h('label', { class: 'check' },
+      h('input', { type: 'checkbox', name: 'follow_up_on_unclear_answers', checked: v.follow_up_on_unclear_answers !== false }),
+      h('span', null, 'Ask again when an answer is unclear')),
+    h('p', { class: 'hint' }, 'If a grouped answer is incomplete or ambiguous, the agent asks a follow-up question instead of assuming.'));
   const mcpOffField = h('label', { class: 'field' }, lbl('Your MCP servers this agent shouldn’t get', 'comma-separated'),
     h('input', { name: 'mcp_off', value: (v.mcp_off || []).join(', '), autocomplete: 'off', spellcheck: 'false', placeholder: 'For example: github, playwright' }));
   // GitHub connections are scoped to the agent's home project: no
@@ -2711,6 +2722,7 @@ export function agentForm(base, isNew) {
           MODE_LABEL[m],
           builtin && m === 'standing' ? modeHint(v) : MODE_HINT[m],
           (v.mode || 'fresh') === m, builtin)))),
+      followUpField,
       h('label', { class: 'field' }, lbl('Home project', 'optional'),
         h('input', { name: 'project', value: wsPath(v.project), list: 'ws-options', autocomplete: 'off', spellcheck: 'false', disabled: builtin, placeholder: 'None: you pick a folder for each mission' }))),
     sec('What it can use',
@@ -2756,6 +2768,7 @@ export function collectAgent(f, base) {
     project: val('project') || null,
     mcp_off: val('mcp_off').split(/[,;\n]/).map((x) => x.trim()).filter(Boolean),
     allowed_dirs: directoryLines(val('allowed_dirs')),
+    follow_up_on_unclear_answers: !!f.querySelector('input[name="follow_up_on_unclear_answers"]')?.checked,
     // Add-ons missing from the library stay attached; this form can't show them.
     addons: [...$$('input[name="addons"]:checked', f).map((i) => i.value), ...(base?.addons || []).filter((id) => !known.has(id))],
     // GitHub connections, when the form showed them (agent has a home project).
@@ -2800,6 +2813,7 @@ export function agentChanges(base, v) {
   if (!sameList(v.mcp_off, base.mcp_off)) out.mcp_off = v.mcp_off;
   if (!sameList(v.addons, base.addons)) out.addons = v.addons;
   if (!sameList(v.allowed_dirs, base.allowed_dirs)) out.allowed_dirs = v.allowed_dirs;
+  if (v.follow_up_on_unclear_answers !== (base.follow_up_on_unclear_answers !== false)) out.follow_up_on_unclear_answers = v.follow_up_on_unclear_answers;
   return out;
 }
 
@@ -2817,6 +2831,7 @@ export async function saveAgent(f, base, isNew, btn) {
     if (v.mcp_off.length) body.mcp_off = v.mcp_off;
     if (v.addons.length) body.addons = v.addons;
     if (v.allowed_dirs.length) body.allowed_dirs = v.allowed_dirs;
+    if (!v.follow_up_on_unclear_answers) body.follow_up_on_unclear_answers = false;
   } else {
     body = agentChanges(base, v);
     if (!Object.keys(body).length) {

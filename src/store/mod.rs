@@ -653,6 +653,8 @@ pub struct Store {
     /// a restart drops every live lease, and main refuses any new
     /// mint/dispatch for a dead lease. See src/relay/leases.rs.
     pub(crate) relay_leases: Mutex<std::collections::HashMap<String, crate::relay::leases::RelayLease>>,
+    /// Opt-in writeback fault injection (`KRINO_FAULT_WRITEBACK_FAILS`); see tracker.rs.
+    pub(crate) writeback_faults: tracker::WritebackFaults,
 }
 
 pub type Db = Arc<Store>;
@@ -1074,6 +1076,7 @@ impl Store {
             wake: Arc::new(Notify::new()),
             github_tokens: Mutex::new(std::collections::HashMap::new()),
             relay_leases: Mutex::new(std::collections::HashMap::new()),
+            writeback_faults: tracker::WritebackFaults::from_env(),
         }))
     }
 
@@ -1148,6 +1151,8 @@ impl Store {
         for (table, column, kind) in [
             ("workspaces", "allowed_dirs", "TEXT"),
             ("agents", "allowed_dirs", "TEXT"),
+            // #11: re-ask when a grouped answer is unclear; on for every agent until switched off.
+            ("agents", "follow_up_on_unclear_answers", "INTEGER NOT NULL DEFAULT 1"),
             ("tasks", "outcome", "TEXT"),
             ("tasks", "workflow_step_run_id", "INTEGER"),
             ("tasks", "stance", "TEXT"),

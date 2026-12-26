@@ -1,4 +1,4 @@
-import { agentById, plainProgress, desk, ui, details, firstLine, h, icon, inProject, plural, serverNow, sessionById, setSig, sigOf, taskCode, timeEl, toMs, truncate } from './core.js';
+import { agentById, plainProgress, desk, inboxHref, ui, details, firstLine, h, icon, inProject, plural, serverNow, sessionById, setSig, sigOf, taskCode, timeEl, toMs, truncate } from './core.js';
 import { INBOX_FILTERS, isLimit, needFolder, needInProject, needKind } from './inbox.js';
 import { isHumanTask, humanAssignee, missionRows, reviewedLead } from './work.js';
 import { setProject } from './shell.js';
@@ -242,7 +242,7 @@ function needsStrip(project, { groups, unplaced }, waiting = []) {
         h('strong', null, NEED_COPY[g.id](g.cards.length)),
         h('ul', { class: 'ov-need-list' }, g.cards.slice(0, 3).map((n) => h('li', null, needTitle(n))),
           g.cards.length > 3 ? h('li', { class: 'muted' }, `and ${g.cards.length - 3} more`) : null),
-        h('a', { class: 'btn btn-sm', href: '#/inbox', onclick: () => openInbox(project) }, 'Open in Inbox'))))
+        h('a', { class: 'btn btn-sm', href: inboxHref(project.path), onclick: (e) => { e.currentTarget.href = inboxHref(project.path); openInbox(project); } }, 'Open in Inbox'))))
       : unplaced ? null : h('p', { class: 'muted' }, 'Nothing needs you in this project.'),
     unplaced ? h('p', { class: 'hint ov-unplaced' }, `${plural(unplaced, 'more item')} not tied to a project ${unplaced === 1 ? 'is' : 'are'} waiting in the Inbox.`) : null);
 }
@@ -272,14 +272,17 @@ function section(def, items, project, earlier = 0) {
   return details(key, SECTION_DEFAULT_OPEN[def.id], 'ov-section', summary, body);
 }
 
-// Open missions come from the same rows the overview lists: everything not currently accepted, a result
+// Rows the project overview lists: missions and ordinary workflow runs together, so every count and label
+// that describes the overview uses this one set.
+const projectRuns = (project) => (desk().workflow_runs || []).filter((r) => r.workspace_id === project.id);
+
+// Open items come from the same rows the overview lists: everything not currently accepted, a result
 // waiting for review included.
-export const openMissionCount = (missions) => overviewItems(missions).items.filter((i) => i.section !== 'accepted').length;
+export const openItemCount = (project, missions) => overviewItems(missions, projectRuns(project)).items.filter((i) => i.section !== 'accepted').length;
 
 // The header counts and the overview groups come from the same projection, so they cannot disagree.
 export function inProgressCount(project, missions) {
-  const runs = (desk().workflow_runs || []).filter((r) => r.workspace_id === project.id);
-  return overviewItems(missions, runs).items.filter((i) => i.section === 'active').length;
+  return overviewItems(missions, projectRuns(project)).items.filter((i) => i.section === 'active').length;
 }
 
 export function renderProjectOverview(box, project, missions) {
@@ -290,7 +293,9 @@ export function renderProjectOverview(box, project, missions) {
   // Items the shared status mapping says need the manager, minus those an Inbox card already covers.
   const carded = new Set(groups.flatMap((g) => g.cards.map((n) => String(n.task_id))));
   const waiting = items.filter((i) => i.task && itemKind(i) === 'needs' && !carded.has(String(i.id)));
-  const sig = sigOf(project.id, items, waiting.length, groups.map((g) => [g.id, g.cards.map((n) => [needKind(n), needTitle(n)])]), cancelled, finished, needs.unplaced, (desk().workflow_runs || []).map((r) => [r.id, r.status, r.updated_at]));
+  // A row's state can change with its conversation's state alone, so every conversation's state is part of the signature.
+  const sig = sigOf(project.id, items, waiting.length, groups.map((g) => [g.id, g.cards.map((n) => [needKind(n), needTitle(n)])]), cancelled, finished, needs.unplaced, (desk().workflow_runs || []).map((r) => [r.id, r.status, r.updated_at]),
+    (desk().sessions || []).map((s) => [s.id, s.state, s.waiting]));
   if (!setSig(box, sig)) return;
   // replaceChildren turns a null argument into the text "null", so drop the absent parts.
   box.replaceChildren(...[

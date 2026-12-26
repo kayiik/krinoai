@@ -1,4 +1,4 @@
-import { $, act, agentById, api, desk, details, emptyEl, enc, expandable, firstLine, h, icon, isLong, loadingEl, md, plural, reconcile, sessionById, setSig, sigOf, store, taskById, taskCode, timeEl, toMs, truncate, ui } from './core.js';
+import { $, act, agentById, api, desk, details, emptyEl, enc, expandable, firstLine, h, icon, inboxHref, isLong, loadingEl, md, plural, reconcile, sessionById, setSig, sigOf, store, taskById, taskCode, timeEl, toMs, truncate, ui } from './core.js';
 import { humanAssignee, isHumanTask, openTask, reopenControl } from './work.js';
 import { outcomeText, statusKindFor, taskItem } from './overview.js';
 import { sourceCard } from './promote.js';
@@ -180,9 +180,9 @@ function stateCard(t) {
   return h('section', { class: 'item-state', 'data-item': 'state' },
     sentence || startButton(t) ? h('div', { class: 'item-state-row' }, sentence ? h('p', { 'data-item': 'sentence' }, sentence) : null, startButton(t)) : null,
     // Accept and Send back live in the Inbox review; this only takes the manager there.
-    t.status === 'done' && !acc.accepted ? h('p', { 'data-item': 'review' }, h('a', { class: 'btn btn-sm btn-primary', href: '#/inbox',
+    t.status === 'done' && !acc.accepted ? h('p', { 'data-item': 'review' }, h('a', { class: 'btn btn-sm btn-primary', href: inboxHref(t.workspace),
       // The same scoped hand-off as the project's "Open in Inbox": this item's project, not the one before it.
-      onclick: () => { ui.inboxScope = t.workspace; } }, 'Review and decide in the Inbox')) : null,
+      onclick: (e) => { e.currentTarget.href = inboxHref(t.workspace); ui.inboxScope = t.workspace; } }, 'Review and decide in the Inbox')) : null,
     ...lines,
     n ? h('p', { class: 'hint', 'data-item': 'attempts' }, `${plural(n, 'attempt')} so far. They are all part of this one item.`) : null,
     // Reopening an accepted item is deliberate: a second click, and its accepted outcome stays on record.

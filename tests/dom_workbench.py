@@ -1077,7 +1077,7 @@ class WorkbenchTests(WorkbenchHarness):
         self.open()
         form = self.page.locator("#home-brief form")
         expect(form.get_by_role("button", name="Start mission")).to_be_visible()
-        expect(form.get_by_role("button", name="Add to board")).to_be_hidden()
+        expect(form.get_by_role("button", name="Save as planned")).to_be_hidden()
         folder = form.get_by_label("Project folder")
         expect(folder).to_be_hidden()
         form.locator("#nw-project > summary").click()
@@ -1087,10 +1087,40 @@ class WorkbenchTests(WorkbenchHarness):
         form.locator("#nw-more > summary").click()
         form.get_by_label("Done when").fill("It includes an evidence link")
         with self.page.expect_response("**/api/tasks"):
-            form.get_by_role("button", name="Add to board").click()
+            form.get_by_role("button", name="Save as planned").click()
         self.assertEqual({k: self.bodies["/api/tasks"][k] for k in ("workspace", "brief", "done_when", "auto")},
                          {"workspace": r"C:\other-folder", "brief": "Prepare a report",
                           "done_when": "It includes an evidence link", "auto": False})
+
+    def test_home_primary_button_names_the_action_it_performs(self):
+        self.open()
+        form = self.page.locator("#home-brief form")
+        choice = form.locator("#nw-action")
+        primary = form.locator("#nw-start")
+        expect(primary).to_have_text("Start mission")
+        choice.get_by_text("Save as planned").click()
+        expect(primary).to_have_text("Save as planned")
+        choice.get_by_text("Just a conversation").click()
+        expect(primary).to_have_text("Start conversation")
+        choice.get_by_text("Start now").click()
+        expect(primary).to_have_text("Start mission")
+
+    def test_home_progress_state_stays_on_the_visible_primary_for_every_action(self):
+        routes = []
+        self.page.route("**/api/tasks", lambda r: routes.append(r))
+        self.open("#/")
+        form = self.page.locator("#home-brief form")
+        form.get_by_label("Your brief").fill("Plan the report")
+        primary = form.locator("#nw-start")
+        form.locator("#nw-action").get_by_text("Save as planned").click()
+        expect(primary).to_have_text("Save as planned")
+        primary.click()
+        self.wait_for_held_route(routes, "the planned request must be held")
+        expect(primary).to_have_class(re.compile("busy"))
+        expect(primary).to_be_disabled()
+        expect(form.locator("#nw-board")).not_to_have_class(re.compile("busy"))
+        routes[0].fulfill(json={"task": {"id": 9, "code": "T-9", "owner_session": None}})
+        expect(primary).to_be_enabled()
 
     def test_home_keeps_a_new_brief_typed_while_the_previous_mission_starts(self):
         self.desk["agents"].append({"id": "writer", "name": "Writer"})
@@ -1566,7 +1596,7 @@ class WorkbenchTests(WorkbenchHarness):
         stopped = inbox.locator(".need-stalled")
         expect(stopped).to_contain_text("Couldn’t finish")
         expect(stopped).to_contain_text("Required folder unavailable; cannot run checks.")
-        expect(stopped.get_by_role("button", name="Resume", exact=True)).to_be_visible()
+        expect(stopped.get_by_role("button", name="Retry", exact=True)).to_be_visible()
         self.assertEqual(self.posts, decisions)
 
     def test_replaced_access_request_cannot_submit_old_choice(self):
@@ -3968,7 +3998,7 @@ class ProjectOverviewTests(WorkbenchHarness):
         self.assertIn("task:14", self.keys("planned"))
         self.assertNotIn("Mission 3", strip.inner_text())
         strip.locator('[data-need-group="questions"]').get_by_role("link", name="Open in Inbox").click()
-        expect(self.page).to_have_url("https://krino.test/#/inbox")
+        expect(self.page).to_have_url(re.compile(r"#/inbox\?project=1$"))
         expect(self.page.locator("#project-filter")).to_have_value(self.FOLDER)
         expect(self.page.locator("#needs-list")).to_contain_text("Which format?")
         expect(self.page.locator("#needs-list")).not_to_contain_text("Elsewhere")
@@ -4013,7 +4043,7 @@ class ProjectOverviewTests(WorkbenchHarness):
         expect(self.overview().locator('[data-ov-section="active"][data-ov-item="task:16"]')).to_have_count(1)
         expect(self.overview().locator("details.ov-section").first).to_contain_text("In progress")
         expect(head).to_contain_text(f"{counts['active']} in progress")
-        expect(head).to_contain_text(f"{sum(counts.values())} open missions")
+        expect(head).to_contain_text(f"{sum(counts.values())} open items")
 
     def test_another_persons_assignment_never_needs_you_but_the_managers_own_does(self):
         theirs = self.task(12, "open", owner_kind="person", assigned_to="Ada", agent_id=None, agent_name=None)
@@ -4156,6 +4186,54 @@ class ProjectOverviewTests(WorkbenchHarness):
         expect(self.page.locator("#needs-list")).not_to_contain_text("Theirs")
         expect(self.page.locator("#needs-list")).to_contain_text("Loose")
 
+    def scoped_inbox_needs(self):
+        self.desk["workspaces"].append({"id": 2, "name": "Second", "path": r"C:\second"})
+        self.desk["needs_you"] = [
+            {"kind": "attention", "session_id": "nobody", "project_id": 1, "message": "Mine", "created_at": STAMP},
+            {"kind": "attention", "session_id": "nobody", "project_id": 2, "message": "Theirs", "created_at": STAMP}]
+        del self.desk["grouped_needs"]
+
+    def test_inbox_scope_survives_a_reload_with_the_same_cards_and_label(self):
+        self.scoped_inbox_needs()
+        self.open("#/inbox")
+        self.page.locator("#project-filter").select_option(self.FOLDER)
+        expect(self.page).to_have_url(re.compile(r"#/inbox\?project=1$"))
+        list_ = self.page.locator("#needs-list")
+        expect(list_).to_contain_text("Mine")
+        expect(list_).not_to_contain_text("Theirs")
+        cards = list_.inner_text()
+        self.page.reload()
+        expect(self.page.locator("#conn")).to_have_attribute("data-state", "live")
+        expect(self.page.locator("#project-filter")).to_have_value(self.FOLDER)
+        expect(self.page.locator("#project-filter option:checked")).to_have_text("W")
+        expect(list_).to_contain_text("Mine")
+        expect(list_).not_to_contain_text("Theirs")
+        self.assertEqual(list_.inner_text(), cards)
+
+    def test_a_deep_link_with_a_project_opens_the_inbox_scoped(self):
+        self.scoped_inbox_needs()
+        self.page.goto("https://krino.test/#/inbox?project=1")
+        expect(self.page.locator("#conn")).to_have_attribute("data-state", "live")
+        expect(self.page.locator("#project-filter")).to_have_value(self.FOLDER)
+        list_ = self.page.locator("#needs-list")
+        expect(list_).to_contain_text("Mine")
+        expect(list_).not_to_contain_text("Theirs")
+
+    def test_an_unknown_project_id_in_the_inbox_route_falls_back_to_all_projects(self):
+        self.scoped_inbox_needs()
+        self.page.goto("https://krino.test/#/inbox?project=99")
+        expect(self.page.locator("#conn")).to_have_attribute("data-state", "live")
+        expect(self.page.locator("#project-filter option:checked")).to_have_text("All projects")
+        expect(self.page.locator("#project-filter")).to_have_value("")
+        list_ = self.page.locator("#needs-list")
+        expect(list_).to_contain_text("Mine")
+        expect(list_).to_contain_text("Theirs")
+        self.page.locator("#project-filter").select_option(self.FOLDER)
+        expect(list_).not_to_contain_text("Theirs")
+        self.page.locator("#project-filter").select_option("")
+        expect(self.page).to_have_url(re.compile(r"#/inbox\?project=$"))
+        expect(list_).to_contain_text("Theirs")
+
     def test_inbox_questions_from_parallel_agents_on_one_item_share_a_card_and_answer_separately(self):
         def ask(sid, set_id, title):
             return {"kind": "questions", "set_id": set_id, "round": 1, "task_id": 1, "code": "T-1", "title": title, "session_id": sid,
@@ -4192,9 +4270,87 @@ class ProjectOverviewTests(WorkbenchHarness):
         expect(card.locator(".rec")).to_have_text("Recommended")
         card.get_by_label("Tuesday").check()
         expect(card.locator(".q-progress")).to_have_text("1 of 1 decided")
-        card.get_by_label("Skip").check()
+        card.get_by_text("Something else…").click()
+        card.get_by_label("Skip for now").check()
         expect(card.locator(".q-progress")).to_have_text("0 of 1 decided, 1 skipped")
-        expect(card.locator("label.alt", has_text="Skip")).to_have_attribute("title", re.compile("asked again next round"))
+        expect(card.locator("label.alt", has_text="Skip for now")).to_have_attribute("title", re.compile("asked again next round"))
+
+    def test_other_answers_sit_behind_something_else_and_stay_distinct(self):
+        self.question_card()
+        self.open("#/inbox")
+        card = self.page.locator(".need-questions")
+        expect(card.locator(".rec")).to_have_text("Recommended")
+        other = card.locator("details.alts-more")
+        expect(other.locator("summary")).to_have_text("Something else…")
+        expect(card.get_by_text("Let the agent decide")).to_be_hidden()
+        other.locator("summary").click()
+        for label in ("Answer in my own words", "Let the agent decide", "Skip for now"):
+            expect(card.get_by_text(label, exact=True)).to_be_visible()
+        expect(card.get_by_text("Leave to agent")).to_have_count(0)
+        expect(card.get_by_text("Own words", exact=True)).to_have_count(0)
+        card.get_by_label("Let the agent decide").check()
+        expect(card.locator(".q-progress")).to_have_text("1 of 1 decided")
+        expect(card.get_by_role("button", name="Send answers")).to_be_enabled()
+        card.get_by_label("Skip for now").check()
+        expect(card.locator(".q-progress")).to_have_text("0 of 1 decided, 1 skipped")
+
+    def test_inbox_filter_tabs_count_the_cards_each_tab_shows(self):
+        question = self.question_card()
+        self.desk["needs_you"] = [question, review(8), {"kind": "stalled", "session_id": "asst", "reason": "failed",
+                                                        "detail": "Required folder unavailable; cannot run checks.", "created_at": STAMP}]
+        self.open("#/inbox")
+        tabs = self.page.locator("#needs-filters button")
+        counts = []
+        for i in range(tabs.count()):
+            tabs.nth(i).click()
+            shown = tabs.nth(i).locator("[data-filter-count]").inner_text()
+            counts.append(shown)
+            expect(self.page.locator("#needs-list > .need")).to_have_count(int(shown))
+        self.assertEqual(counts, ["3", "1", "1", "0", "1"])
+
+    def test_problem_card_reads_couldnt_finish_with_the_plain_reason(self):
+        self.desk["needs_you"] = [{"kind": "stalled", "session_id": "asst", "reason": "failed",
+                                   "detail": "Required folder unavailable; cannot run checks.", "created_at": STAMP}]
+        self.desk.pop("grouped_needs", None)
+        self.open("#/inbox")
+        card = self.page.locator(".need-stalled")
+        expect(card).to_contain_text("Couldn’t finish: Required folder unavailable; cannot run checks.")
+        expect(card.get_by_role("button", name="Retry", exact=True)).to_be_visible()
+
+    def test_a_bare_exit_code_says_the_agent_stopped_and_keeps_the_code_under_details(self):
+        self.desk["needs_you"] = [{"kind": "stalled", "session_id": "asst", "reason": "failed",
+                                   "detail": "Exited with code 1", "created_at": STAMP}]
+        self.desk.pop("grouped_needs", None)
+        self.open("#/inbox")
+        card = self.page.locator(".need-stalled")
+        expect(card).to_contain_text("Couldn’t finish: The agent stopped before finishing")
+        expect(card.get_by_text("Exited with code 1")).to_be_hidden()
+        card.locator("summary", has_text="Details").click()
+        expect(card.get_by_text("Exited with code 1")).to_be_visible()
+
+    def test_review_preview_is_four_lines_and_offers_show_more_only_when_clipped(self):
+        self.desk["needs_you"] = [review(8)]
+        self.desk.pop("grouped_needs", None)
+        self.open("#/inbox")
+        card = self.page.locator(".need-review")
+        expect(card.get_by_role("button", name="Show more")).to_have_count(0)
+        # Let the fit measurement run before reading the fade.
+        self.page.evaluate("() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))")
+        short = card.locator(".clamp-4")
+        expect(short).not_to_have_class(re.compile("clipped"))
+        self.assertEqual(short.evaluate("el => getComputedStyle(el, '::after').display"), "none")
+        long_text = " ".join(f"Finding {i} has a source and a short explanation." for i in range(40))
+        self.desk["needs_you"] = [{**review(8), "result": long_text}]
+        self.page.evaluate("async () => { window.__core = await import('/ui/modules/core.js'); __core.pollSoon(); }")
+        self.page.wait_for_function("() => __core.desk().needs_you?.[0]?.result?.length > 100")
+        clamp = card.locator(".clamp-4")
+        expect(card.get_by_role("button", name="Show more")).to_be_visible()
+        expect(clamp).to_have_class(re.compile("clipped"))
+        self.assertNotEqual(clamp.evaluate("el => getComputedStyle(el, '::after').display"), "none")
+        line_px = float(clamp.evaluate("el => parseFloat(getComputedStyle(el).lineHeight)"))
+        self.assertLessEqual(clamp.evaluate("el => el.clientHeight"), round(line_px * 4) + 1)
+        card.get_by_role("button", name="Show more").click()
+        expect(card.get_by_role("button", name="Show less")).to_be_visible()
 
     def test_publish_option_only_when_the_question_is_about_publishing(self):
         self.question_card()
@@ -4281,6 +4437,47 @@ class ProjectOverviewTests(WorkbenchHarness):
         expect(rows.filter(has_text="Live one").get_by_role("button", name="Test")).to_have_count(1)
         expect(rows.filter(has_text="Live one")).not_to_contain_text("[object")
 
+    def test_revoke_that_cannot_reach_github_says_the_grant_must_be_removed_there(self):
+        self.desk["settings"].update(onboarding_state="applied", agent_seeding="starters")
+        live = {"auth_kind": "oauth", "repos": [], "workspace_id": 1, "id": "c1", "display_name": "Live one",
+                "status": "active", "last_verified_at": STAMP}
+        self.api_get["/api/connections"] = (200, {"connections": [live]})
+        self.api_get["/api/connections/c1"] = (200, {"connection": live, "agents": []})
+        self.api_get["/api/addons"] = (200, {"available": [], "addons": []})
+        self.api_post["/api/connections/c1"] = {"connection": {**live, "status": "revoked"}, "revoked": True,
+                                                "manual_grant_removal": True}
+        self.open("#/connections")
+        self.page.locator("#connections-list article.card").filter(has_text="Live one").get_by_role("button", name="Details").click()
+        self.page.get_by_role("button", name="Revoke").click()
+        self.page.get_by_role("button", name="Confirm revoke").click()
+        self.page.wait_for_timeout(200)
+        self.assertIn(("DELETE", "/api/connections/c1"), self.posts)
+        notice = self.page.get_by_role("status")
+        expect(notice).to_contain_text("Remove Krino's authorisation on GitHub")
+        expect(notice.get_by_role("link", name="GitHub authorised apps")).to_have_attribute(
+            "href", "https://github.com/settings/applications")
+
+    def test_revoking_a_github_app_connection_says_to_uninstall_it_on_github(self):
+        self.desk["settings"].update(onboarding_state="applied", agent_seeding="starters")
+        live = {"auth_kind": "github_app", "repos": [], "workspace_id": 1, "id": "c1", "display_name": "App one",
+                "status": "active", "last_verified_at": STAMP}
+        self.api_get["/api/connections"] = (200, {"connections": [live]})
+        self.api_get["/api/connections/c1"] = (200, {"connection": live, "agents": []})
+        self.api_get["/api/addons"] = (200, {"available": [], "addons": []})
+        self.api_post["/api/connections/c1"] = {"connection": {**live, "status": "revoked"}, "revoked": True,
+                                                "manual_grant_removal": True}
+        self.open("#/connections")
+        self.page.locator("#connections-list article.card").filter(has_text="App one").get_by_role("button", name="Details").click()
+        self.page.get_by_role("button", name="Revoke").click()
+        self.page.get_by_role("button", name="Confirm revoke").click()
+        self.page.wait_for_timeout(200)
+        self.assertIn(("DELETE", "/api/connections/c1"), self.posts)
+        notice = self.page.get_by_role("status")
+        expect(notice).to_contain_text("The GitHub App is still installed")
+        expect(notice).to_contain_text("Uninstall it on GitHub")
+        expect(notice.get_by_role("link", name="GitHub installed apps")).to_have_attribute(
+            "href", "https://github.com/settings/installations")
+
     def test_a_private_project_scopes_the_inbox_and_an_empty_project_explains_itself(self):
         folder = "/data/projects/6f1d"
         queued = self.task(40, "open", workspace=folder, auto=True)
@@ -4295,7 +4492,7 @@ class ProjectOverviewTests(WorkbenchHarness):
         self.open("#/projects/7")
         expect(self.overview().locator('[data-ov-item="task:40"]')).to_have_attribute("data-planned-state", "queued")
         self.overview().get_by_role("link", name="Open in Inbox").click()
-        expect(self.page).to_have_url("https://krino.test/#/inbox")
+        expect(self.page).to_have_url(re.compile(r"#/inbox\?project=7$"))
         expect(self.page.locator("#needs-list")).to_contain_text("Name the launch?")
         expect(self.page.locator("#project-filter option:checked")).to_have_text("Quiet launch")
         self.api_get["/api/projects/1"] = (200, {"project": self.project, "missions": []})
@@ -4391,7 +4588,7 @@ class ProjectOverviewTests(WorkbenchHarness):
                                                   "missions": [queued]})
         self.open("#/projects/7")
         self.overview().get_by_role("link", name="Open in Inbox").click()
-        expect(self.page).to_have_url("https://krino.test/#/inbox")
+        expect(self.page).to_have_url(re.compile(r"#/inbox\?project=7$"))
         expect(self.page.locator("#project-filter option:checked")).to_have_text("Quiet launch")
         self.page.locator("#rail a.rail-link", has_text="Home").click()
         expect(self.page.locator("#project-filter")).to_have_value("")
@@ -4455,7 +4652,7 @@ class ProjectOverviewTests(WorkbenchHarness):
         self.desk["tasks"] = [t]
         self.api_get["/api/projects/1"] = (200, {"project": self.project, "missions": [t]})
         self.open("#/projects/1")
-        expect(self.page.locator(".project-counts")).to_contain_text("1 open mission")
+        expect(self.page.locator(".project-counts")).to_contain_text("1 open item")
         expect(self.overview().locator('[data-ov-section="review"]')).to_have_count(1)
         expect(self.overview().locator('[data-ov="evidence"]')).to_contain_text("Draft v2 is ready for you.")
         self.assertNotIn("completed", self.overview().locator('[data-ov="evidence"]').inner_text())
@@ -4499,7 +4696,7 @@ class ProjectOverviewTests(WorkbenchHarness):
     def _review_lands_in_beta(self):
         link = self.page.get_by_role("link", name="Review and decide in the Inbox")
         link.click()
-        expect(self.page).to_have_url("https://krino.test/#/inbox")
+        expect(self.page).to_have_url(re.compile(r"#/inbox\?project=8$"))
         expect(self.page.locator("#project-filter option:checked")).to_have_text("Beta")
         expect(self.page.locator("#needs-list")).to_contain_text("BETA QUESTION")
         expect(self.page.locator("#needs-list")).not_to_contain_text("ALPHA QUESTION")
@@ -4531,9 +4728,9 @@ class ProjectOverviewTests(WorkbenchHarness):
         self.api_get["/api/projects"] = (200, {"projects": [{**self.project, "missions_open": 0}]})
         self.api_get["/api/projects/1"] = (200, {"project": {**self.project, "missions_open": 0}, "missions": [t]})
         self.open("#/projects")
-        expect(self.page.locator('[data-project-card="1"] .project-counts')).to_contain_text("1 open mission")
+        expect(self.page.locator('[data-project-card="1"] .project-counts')).to_contain_text("1 open item")
         self.open("#/projects/1")
-        expect(self.page.locator("#project-head .project-counts")).to_contain_text("1 open mission")
+        expect(self.page.locator("#project-head .project-counts")).to_contain_text("1 open item")
         expect(self.overview().locator('[data-ov-section="review"]')).to_contain_text("earlier outcome was accepted")
 
     def test_a_folder_project_keeps_its_folder_row_in_new_mission(self):
@@ -4554,6 +4751,33 @@ class ProjectOverviewTests(WorkbenchHarness):
             expect(self.page.locator("#nw-project-name")).to_be_visible()
             expect(self.page.locator("#nw-project-name")).to_have_text("W")
             self.page.keyboard.press("Escape")
+
+
+    def test_project_card_refreshes_when_a_conversation_changes_state(self):
+        self.api_get["/api/projects"] = (200, {"projects": [self.project]})
+        self.open("#/projects")
+        card = self.page.locator('[data-project-card="1"]')
+        # Tasks 1, 13, 16 and 18 are in progress; 16 belongs to the other conversation, which stays working.
+        expect(card.locator(".project-counts")).to_contain_text("4 in progress")
+        for session in self.desk["sessions"]:
+            if session["id"] == "s-a":
+                session["state"] = "stopped"
+        self.page.evaluate("async () => { window.__core = await import('/ui/modules/core.js'); __core.pollSoon(); }")
+        self.page.wait_for_function("() => __core.desk().sessions.find((s) => s.id === 's-a').state === 'stopped'")
+        expect(card.locator(".project-counts")).to_contain_text("1 in progress")
+
+    def test_header_counts_and_overview_rows_describe_the_same_items(self):
+        self.desk["workflow_runs"] = [{"id": "run-9", "workspace_id": 1, "workflow_id": "wf1", "status": "running",
+                                       "updated_at": STAMP, "inputs": {"title": "Nightly sync"}}]
+        self.open("#/projects/1")
+        expect(self.overview().locator("[data-ov-item]").first).to_be_attached()
+        expect(self.overview()).to_contain_text("Nightly sync")
+        open_rows = self.page.locator('#project-overview [data-ov-item]:not([data-ov-section="accepted"])').count()
+        active_rows = self.page.locator('#project-overview [data-ov-item][data-ov-section="active"]').count()
+        head = self.page.locator("#project-head .project-counts")
+        expect(head).to_contain_text(f"{open_rows} open items")
+        expect(head).to_contain_text(f"{active_rows} in progress")
+        expect(head).not_to_contain_text("open missions")
 
 
 class ItemConversationTests(WorkbenchHarness):
@@ -4656,7 +4880,7 @@ class ItemConversationTests(WorkbenchHarness):
         expect(record).to_contain_text("Result on record for this item")
         expect(record).to_contain_text("Second line of the long report.")
         expect(last.locator("[data-msg-part=\"evidence\"]")).not_to_contain_text("Launch note drafted")
-        expect(self.page.locator("[data-item=\"review\"] a")).to_have_attribute("href", "#/inbox")
+        expect(self.page.locator("[data-item=\"review\"] a")).to_have_attribute("href", re.compile(r"#/inbox\?project=1$"))
 
     def test_a_finished_attempt_without_a_recorded_result_does_not_claim_one(self):
         self.task["result"] = None
@@ -5870,6 +6094,30 @@ class SessionChatTests(WorkbenchHarness):
         self.open("#/session/m1")
         self.assertLessEqual(self.overflow(), 0)
 
+
+class AnswerFollowUpSettingTests(WorkbenchHarness):
+    """#11: the agent setting that makes grouped answers re-ask when unclear, on by default, saved with the agent."""
+
+    def setUp(self):
+        super().setUp()
+        self.coder = {"id": "coder", "name": "Coder", "role": "Codes", "mode": "fresh", "tool": "copilot",
+                      "permissions": "guarded", "follow_up_on_unclear_answers": True}
+        self.desk["agents"].append(self.coder)
+        self.api_get["/api/agents/coder"] = (200, {"agent": self.coder, "preview": {}, "missions": [], "sessions": []})
+
+    def test_ask_again_toggle_defaults_on_and_persists_when_switched_off(self):
+        self.open("#/agents/coder")
+        form = self.page.locator("#ae-form")
+        toggle = form.get_by_label("Ask again when an answer is unclear", exact=True)
+        expect(toggle).to_be_checked()
+        toggle.uncheck()
+        form.get_by_role("button", name="Save", exact=True).click()
+        self.assertEqual(self.bodies["/api/agents/coder"], {"follow_up_on_unclear_answers": False})
+        # The server keeps the value; a fresh load shows it switched off.
+        self.coder["follow_up_on_unclear_answers"] = False
+        self.page.reload()
+        expect(self.page.locator("#conn")).to_have_attribute("data-state", "live")
+        expect(self.page.locator("#ae-form").get_by_label("Ask again when an answer is unclear", exact=True)).not_to_be_checked()
 
 if __name__ == "__main__":
     unittest.main()
