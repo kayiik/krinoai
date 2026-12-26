@@ -605,7 +605,11 @@ class WorkbenchTests(WorkbenchHarness):
                "status": "running", "created_at": STAMP, "definition_revision": 1,
                "definition": definition, "steps": steps}
         self.api_get["/api/workflow-runs/older-run"] = (200, {"run": run})
-        self.open("#/workflow-run/older-run")
+        self.open("#/projects/1")
+        project_row = page.locator('#project-overview [data-ov-group] [data-reviewed-run="older-run"]')
+        expect(project_row).to_have_count(1)
+        expect(project_row).to_contain_text("Reader")
+        project_row.locator("a.ov-title").click()
         expect(page).to_have_url("https://krino.test/#/workflow-run/older-run")
         page.reload()
         detail = page.locator("#workflow-run-detail")
@@ -3989,9 +3993,8 @@ class ProjectOverviewTests(WorkbenchHarness):
         expect(self.overview().locator(".ov-needs")).to_have_count(0)
         self.assertNotIn("Which format?", self.overview().inner_text())
         self.assertIn("task:14", self.keys("planned"))
-        # The questions and the access ask stay in the Inbox, scoped to this project.
-        self.page.goto("https://krino.test/#/inbox")
-        self.page.locator("#project-filter").select_option(self.FOLDER)
+        # The questions and the access ask stay in the Inbox, scoped to this project by the route.
+        self.open("#/inbox?project=1")
         expect(self.page.locator("#project-filter")).to_have_value(self.FOLDER)
         expect(self.page.locator("#needs-list")).to_contain_text("Which format?")
         expect(self.page.locator("#needs-list")).not_to_contain_text("Elsewhere")
@@ -4155,6 +4158,54 @@ class ProjectOverviewTests(WorkbenchHarness):
         expect(self.page.locator("#needs-list")).to_contain_text("Mine")
         expect(self.page.locator("#needs-list")).not_to_contain_text("Theirs")
         expect(self.page.locator("#needs-list")).to_contain_text("Loose")
+
+    def scoped_inbox_needs(self):
+        self.desk["workspaces"].append({"id": 2, "name": "Second", "path": r"C:\second"})
+        self.desk["needs_you"] = [
+            {"kind": "attention", "session_id": "nobody", "project_id": 1, "message": "Mine", "created_at": STAMP},
+            {"kind": "attention", "session_id": "nobody", "project_id": 2, "message": "Theirs", "created_at": STAMP}]
+        del self.desk["grouped_needs"]
+
+    def test_inbox_scope_survives_a_reload_with_the_same_cards_and_label(self):
+        self.scoped_inbox_needs()
+        self.open("#/inbox")
+        self.page.locator("#project-filter").select_option(self.FOLDER)
+        expect(self.page).to_have_url(re.compile(r"#/inbox\?project=1$"))
+        list_ = self.page.locator("#needs-list")
+        expect(list_).to_contain_text("Mine")
+        expect(list_).not_to_contain_text("Theirs")
+        cards = list_.inner_text()
+        self.page.reload()
+        expect(self.page.locator("#conn")).to_have_attribute("data-state", "live")
+        expect(self.page.locator("#project-filter")).to_have_value(self.FOLDER)
+        expect(self.page.locator("#project-filter option:checked")).to_have_text("W")
+        expect(list_).to_contain_text("Mine")
+        expect(list_).not_to_contain_text("Theirs")
+        self.assertEqual(list_.inner_text(), cards)
+
+    def test_a_deep_link_with_a_project_opens_the_inbox_scoped(self):
+        self.scoped_inbox_needs()
+        self.page.goto("https://krino.test/#/inbox?project=1")
+        expect(self.page.locator("#conn")).to_have_attribute("data-state", "live")
+        expect(self.page.locator("#project-filter")).to_have_value(self.FOLDER)
+        list_ = self.page.locator("#needs-list")
+        expect(list_).to_contain_text("Mine")
+        expect(list_).not_to_contain_text("Theirs")
+
+    def test_an_unknown_project_id_in_the_inbox_route_falls_back_to_all_projects(self):
+        self.scoped_inbox_needs()
+        self.page.goto("https://krino.test/#/inbox?project=99")
+        expect(self.page.locator("#conn")).to_have_attribute("data-state", "live")
+        expect(self.page.locator("#project-filter option:checked")).to_have_text("All projects")
+        expect(self.page.locator("#project-filter")).to_have_value("")
+        list_ = self.page.locator("#needs-list")
+        expect(list_).to_contain_text("Mine")
+        expect(list_).to_contain_text("Theirs")
+        self.page.locator("#project-filter").select_option(self.FOLDER)
+        expect(list_).not_to_contain_text("Theirs")
+        self.page.locator("#project-filter").select_option("")
+        expect(self.page).to_have_url(re.compile(r"#/inbox\?project=$"))
+        expect(list_).to_contain_text("Theirs")
 
     def test_inbox_questions_from_parallel_agents_on_one_item_share_a_card_and_answer_separately(self):
         def ask(sid, set_id, title):
@@ -4428,9 +4479,8 @@ class ProjectOverviewTests(WorkbenchHarness):
                                                   "missions": [queued]})
         self.open("#/projects/7")
         expect(self.overview().locator('[data-ov-item="task:40"]')).to_have_attribute("data-planned-state", "queued")
-        self.page.goto("https://krino.test/#/inbox")
-        self.page.locator("#project-filter").select_option(label="Quiet launch")
-        expect(self.page).to_have_url("https://krino.test/#/inbox")
+        self.open("#/inbox?project=7")
+        expect(self.page).to_have_url(re.compile(r"#/inbox\?project=7$"))
         expect(self.page.locator("#needs-list")).to_contain_text("Name the launch?")
         expect(self.page.locator("#project-filter option:checked")).to_have_text("Quiet launch")
         self.api_get["/api/projects/1"] = (200, {"project": self.project, "missions": []})
@@ -4517,7 +4567,8 @@ class ProjectOverviewTests(WorkbenchHarness):
         self.api_get["/api/projects/7"] = (200, {"project": {"id": 7, "path": folder, "name": "Quiet launch", "managed": True},
                                                   "missions": [queued]})
         self.open("#/projects/7")
-        self.page.locator("#rail-inbox").click()
+        self.open("#/inbox?project=7")
+        expect(self.page).to_have_url(re.compile(r"#/inbox\?project=7$"))
         expect(self.page.locator("#project-filter option:checked")).to_have_text("Quiet launch")
         self.page.locator("#rail a.rail-link", has_text="Home").click()
         expect(self.page.locator("#project-filter")).to_have_value("")
@@ -4632,7 +4683,7 @@ class ProjectOverviewTests(WorkbenchHarness):
     def _review_lands_in_beta(self):
         link = self.page.get_by_role("link", name="Review and decide in the Inbox")
         link.click()
-        expect(self.page).to_have_url("https://krino.test/#/inbox")
+        expect(self.page).to_have_url(re.compile(r"#/inbox\?project=8$"))
         expect(self.page.locator("#project-filter option:checked")).to_have_text("Beta")
         expect(self.page.locator("#needs-list")).to_contain_text("BETA QUESTION")
         expect(self.page.locator("#needs-list")).not_to_contain_text("ALPHA QUESTION")
@@ -4826,7 +4877,7 @@ class ItemConversationTests(WorkbenchHarness):
         expect(record).to_contain_text("Result on record for this item")
         expect(record).to_contain_text("Second line of the long report.")
         expect(last.locator("[data-msg-part=\"evidence\"]")).not_to_contain_text("Launch note drafted")
-        expect(self.page.locator("[data-item=\"review\"] a")).to_have_attribute("href", "#/inbox")
+        expect(self.page.locator("[data-item=\"review\"] a")).to_have_attribute("href", re.compile(r"#/inbox\?project=1$"))
 
     def test_a_finished_attempt_without_a_recorded_result_does_not_claim_one(self):
         self.task["result"] = None

@@ -1246,6 +1246,11 @@ export const allProjects = () => {
 // Projects a person can pick: folder projects and logical (folderless) ones, each by its project name.
 // A logical project's private folder is never shown as a path; see projects.js for the seam over identities.
 export const projectList = () => allProjects();
+// The Inbox route for a project folder. The project id rides in the route, so a reload or deep link keeps the scope.
+export const inboxHref = (path) => {
+  const project = allProjects().find((w) => normPath(w.path) === normPath(path));
+  return project ? `#/inbox?project=${enc(project.id)}` : '#/inbox';
+};
 // Home's project filter: the chosen project's folder, or '' for all projects.
 export const activeProject = () => (ui.project && projectList().some((w) => normPath(w.path) === normPath(ui.project)) ? ui.project : '');
 // A folder belongs to a project when it is the project, is inside it, or is one of its git worktrees.

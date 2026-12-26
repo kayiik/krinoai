@@ -215,7 +215,7 @@ function row(item) {
     facts.push(h('p', { class: 'ov-line', 'data-ov': 'accepted' }, h('span', { class: 'muted' }, 'Accepted outcome: '), item.accepted,
       item.acceptedAt ? [' ', h('span', { class: 'muted' }, '· '), timeEl(item.acceptedAt)] : null));
   }
-  return h('li', { class: 'ov-row', 'data-ov-item': item.key, 'data-ov-section': item.section, ...(item.planned ? { 'data-planned-state': item.planned } : {}) },
+  return h('li', { class: 'ov-row', 'data-ov-item': item.key, 'data-ov-section': item.section, ...(item.run ? { 'data-reviewed-run': item.run.run_id } : {}), ...(item.planned ? { 'data-planned-state': item.planned } : {}) },
     h('div', { class: 'ov-row-head' }, item.code ? h('span', { class: 'tchip-code' }, item.code) : null, title,
       rowPill(item)),
     h('p', { class: 'ov-meta' }, h('span', { class: 'ov-who', 'data-ov': 'who' }, item.who || 'No one yet'), ' · ', h('span', { 'data-ov': 'sentence' }, item.sentence)),
