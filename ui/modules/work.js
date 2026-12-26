@@ -1586,8 +1586,12 @@ export function updateCompose(selectedReviewer) {
     onclick: () => { saveCompose(); $('#dlg-new').close(); },
   }, issueFix.label)]);
   const start = $('#nw-start');
-  start.disabled = !!problem || start.classList.contains('busy');
-  start.title = problem || '';
+  // Save as planned never starts work, so only the mission's own checks can hold it back.
+  const action = homeAction();
+  const blocking = action === 'board' ? review.error : problem;
+  setStartLabel(start, PRIMARY_LABEL[action]);
+  start.disabled = !!blocking || start.classList.contains('busy');
+  start.title = blocking || '';
   if (startError && !compose.task) $('#nw-convo').disabled = true;
   const perm = f.elements.namedItem('permissions');
   perm.options[0].textContent = a ? `The agent’s: ${permLabel(a.permissions || s.default_permissions || 'guarded')}` : 'The agent’s permissions';
@@ -1642,10 +1646,24 @@ function loadNewWorkDraft(project, conversation, selectedAgent = '') {
   if (selectedAgent) saveCompose();
 }
 
+// The Home primary button names the action it performs; the dialog's Start is always a mission.
+const PRIMARY_LABEL = { start: 'Start mission', board: 'Save as planned', convo: 'Start conversation' };
+// The action chosen under Home's composer; the dialog has no choice and always starts a mission.
+function homeAction() {
+  const picked = $('#nw-action');
+  return picked.hidden ? 'start' : (picked.querySelector('input:checked')?.value || 'start');
+}
+function setStartLabel(btn, text) {
+  const first = btn.firstChild;
+  if (first?.nodeType === Node.TEXT_NODE) first.textContent = text;
+  else btn.prepend(text);
+}
+
 function showComposeLayout(home) {
   const foot = $('.dialog-foot', composeForm());
   const start = $('#nw-start');
   const more = $('#nw-more');
+  $('#nw-action').hidden = !home;
   if (home) {
     $('.brief-foot').append(start);
     $('.mission-inputs').append(more);
@@ -1945,7 +1963,8 @@ export function setupNewWork() {
     e.preventDefault();
     if (compose.task) saveEdit($('#nw-save'));
     else if (compose.conversation) submitNew('convo', $('#nw-convo'));
-    else submitNew('start', $('#nw-start'));
+    // The visible primary carries the progress state whichever action it performs.
+    else submitNew(homeAction(), $('#nw-start'));
   });
   $('#nw-save').addEventListener('click', () => saveEdit($('#nw-save')));
   $('#dlg-new').addEventListener('close', () => {

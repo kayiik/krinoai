@@ -272,14 +272,17 @@ function section(def, items, project, earlier = 0) {
   return details(key, SECTION_DEFAULT_OPEN[def.id], 'ov-section', summary, body);
 }
 
-// Open missions come from the same rows the overview lists: everything not currently accepted, a result
+// Rows the project overview lists: missions and ordinary workflow runs together, so every count and label
+// that describes the overview uses this one set.
+const projectRuns = (project) => (desk().workflow_runs || []).filter((r) => r.workspace_id === project.id);
+
+// Open items come from the same rows the overview lists: everything not currently accepted, a result
 // waiting for review included.
-export const openMissionCount = (missions) => overviewItems(missions).items.filter((i) => i.section !== 'accepted').length;
+export const openItemCount = (project, missions) => overviewItems(missions, projectRuns(project)).items.filter((i) => i.section !== 'accepted').length;
 
 // The header counts and the overview groups come from the same projection, so they cannot disagree.
 export function inProgressCount(project, missions) {
-  const runs = (desk().workflow_runs || []).filter((r) => r.workspace_id === project.id);
-  return overviewItems(missions, runs).items.filter((i) => i.section === 'active').length;
+  return overviewItems(missions, projectRuns(project)).items.filter((i) => i.section === 'active').length;
 }
 
 export function renderProjectOverview(box, project, missions) {
@@ -290,7 +293,9 @@ export function renderProjectOverview(box, project, missions) {
   // Items the shared status mapping says need the manager, minus those an Inbox card already covers.
   const carded = new Set(groups.flatMap((g) => g.cards.map((n) => String(n.task_id))));
   const waiting = items.filter((i) => i.task && itemKind(i) === 'needs' && !carded.has(String(i.id)));
-  const sig = sigOf(project.id, items, waiting.length, groups.map((g) => [g.id, g.cards.map((n) => [needKind(n), needTitle(n)])]), cancelled, finished, needs.unplaced, (desk().workflow_runs || []).map((r) => [r.id, r.status, r.updated_at]));
+  // A row's state can change with its conversation's state alone, so every conversation's state is part of the signature.
+  const sig = sigOf(project.id, items, waiting.length, groups.map((g) => [g.id, g.cards.map((n) => [needKind(n), needTitle(n)])]), cancelled, finished, needs.unplaced, (desk().workflow_runs || []).map((r) => [r.id, r.status, r.updated_at]),
+    (desk().sessions || []).map((s) => [s.id, s.state, s.waiting]));
   if (!setSig(box, sig)) return;
   // replaceChildren turns a null argument into the text "null", so drop the absent parts.
   box.replaceChildren(...[

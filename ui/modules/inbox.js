@@ -1,5 +1,6 @@
 import { $, names as personal, assistantName, ApiError, act, add, cancelMissionRequest, agentById, agentChip, agentLabel, api, assistantSessionId, byName, clearDrafts, confirmBtn, deliveryText, desk, details, duration, enc, expandable, expanded, firstLine, focusVisible, getDraft, h, icon, inProject, inline, isAssistantSession, isDefaultAgent, isLong, md, messageBudgetMission, missionAgents, needTag, normPath, permLabel, plural, pollSoon, reconcile, render, runtimeList, safeUrl, sessionById, sessionName, sessionProject, setDraft, sigOf, taskById, taskCode, technicalDetails, timeEl, toast, ui, wsName, wsPath } from './core.js';
-import { serverNow, toMs } from './core.js';
+import { serverNow, toMs, truncate } from './core.js';
+import { COPY } from './copy.js';
 import { composeText, enhanceMessageInput, inboxDraftKey, sendWithUndo } from './composer.js';
 import { loadDetail, sv } from './session.js';
 import { WRITEBACK_WORDS, conflictDetails, retryNote, retryWriteback } from './item.js';
@@ -25,7 +26,7 @@ export const isLimit = (n) => ['message_budget', 'watch_budget'].includes(needKi
 export const INBOX_FILTERS = [
   { id: 'all', label: 'All', kinds: null },
   { id: 'questions', label: 'Questions', kinds: ['questions'] },
-  { id: 'decisions', label: 'Decisions', kinds: ['settled', 'workflow_gate', 'intent_verification', 'review', 'human_task'] }, // copy-lint: technical
+  { id: 'decisions', label: 'Reviews', kinds: ['settled', 'workflow_gate', 'intent_verification', 'review', 'human_task'] }, // copy-lint: technical
   { id: 'access', label: 'Access', kinds: ['approval'] },
   { id: 'problems', label: 'Problems', kinds: ['stalled', 'blocked_mission', 'routine_paused', 'tracker_failed'] },
 ];
@@ -452,11 +453,15 @@ export function questionField(setId, round, q, num) {
       c.detail ? h('span', { class: 'choice-detail' }, c.detail) : null))));
   }
   const alt = (value, label, title) => h('label', { class: 'alt', title }, radio(value, pick.kind === value), label);
-  fs.appendChild(h('div', { class: 'alts' },
-    alt('own', 'Own words', 'Answer in your own words'),
-    alt('agent', 'Leave to agent', 'The agent decides and says why'),
-    q.owner ? alt('owner', `Leave for ${q.owner}`, 'The assumption stands until they answer') : null,
-    alt('skipped', 'Skip', 'Not a decision: the agent proceeds on its assumption and the question is asked again next round')));
+  // The non-choice answers sit behind "Something else…"; a pick made there keeps the disclosure open.
+  const other = h('details', { class: 'alts-more', open: pick.kind && pick.kind !== 'choice' ? true : null },
+    h('summary', null, 'Something else…'),
+    h('div', { class: 'alts' },
+      alt('own', 'Answer in my own words', 'Answer in your own words'),
+      alt('agent', 'Let the agent decide', 'The agent decides and says why'),
+      q.owner ? alt('owner', `Leave for ${q.owner}`, 'The assumption stands until they answer') : null,
+      alt('skipped', 'Skip for now', 'Not a decision: the agent proceeds on its assumption and the question is asked again next round')));
+  fs.appendChild(other);
   const words = h('textarea', { rows: 2, placeholder: 'Your answer', 'aria-label': `Your answer to: ${q.headline || q.id}`, value: pick.words || '' });
   fs.appendChild(h('div', { class: 'own' }, words));
   fs.addEventListener('change', (e) => {
@@ -670,18 +675,24 @@ function currentMission(sessionId) {
     .sort((a, b) => (toMs(b.updated_at) || 0) - (toMs(a.updated_at) || 0) || b.id - a.id)[0];
 }
 
+const EXIT_CODE_RE = /exit(?:ed)?\s*(?:with\s*)?code|\bcode\s+-?\d+/i;
+
 export function stalledCard(n, inSession, key = `stalled:${n.session_id}`) {
   const id = n.session_id;
   const card = h('article', { class: `card need need-stalled reason-${n.reason || 'ended'}`, 'aria-label': 'Stalled session' });
-  card.appendChild(needHead(n.reason === 'failed' ? 'alert' : 'pause', STALL_LABEL[n.reason] || 'Stalled', n));
-  card.appendChild(h('div', { class: 'need-text' }, n.detail ? md(n.detail) : STALL_TEXT[n.reason] || 'The session stopped making progress.'));
+  const failed = n.reason === 'failed';
+  // "Couldn't finish: <plain reason>". A bare exit code is not a reason: the real error stays under Details.
+  const plain = n.detail && !EXIT_CODE_RE.test(n.detail) ? firstLine(String(n.detail)) : '';
+  const label = failed ? `${STALL_LABEL.failed}: ${plain ? truncate(plain, 140) : COPY.stoppedEarly}` : STALL_LABEL[n.reason] || 'Stalled';
+  card.appendChild(needHead(failed ? 'alert' : 'pause', label, n));
+  if (!failed) card.appendChild(h('div', { class: 'need-text' }, n.detail ? md(n.detail) : STALL_TEXT[n.reason] || 'The session stopped making progress.'));
+  else if (n.detail) card.appendChild(details(`stalled-detail:${id}`, false, 'disclosure', [COPY.details], h('div', { class: 'need-text muted' }, md(n.detail))));
   if (n.last_message) {
-    card.appendChild(h('div', { class: 'need-quote' }, h('div', { class: 'quote-label' }, 'Last message'),
-      expandable(md(n.last_message), `last:${id}`, isLong(n.last_message, 5, 420))));
+    card.appendChild(h('p', { class: 'need-quote muted', 'data-stalled': 'last-message', title: firstLine(n.last_message) }, truncate(firstLine(n.last_message), 160)));
   }
   const task = currentMission(id);
   const blocked = task?.status === 'blocked';
-  const resume = h('button', { type: 'button', class: 'btn btn-primary btn-sm' }, icon('resume'), 'Resume');
+  const resume = h('button', { type: 'button', class: 'btn btn-primary btn-sm' }, icon('resume'), failed ? 'Retry' : 'Resume');
   resume.addEventListener('click', () => act(resume, () => api('POST', `/api/sessions/${enc(id)}/resume`, {}), 'Resuming the agent'));
   card.appendChild(decisionRow({
     primary: blocked ? formToggle(key, 'fix', 'Fix and resume…', 'btn btn-primary btn-sm') : resume,
@@ -720,6 +731,29 @@ const REVIEW_FOLLOW_NOTES = {
   'follow-sent': { toast: 'Your note was sent', note: 'Your note was sent. Check the mission to see who picked it up.' },
 };
 
+// A review preview is four lines. "Show more" appears only when the text is actually clipped.
+function previewClamp(content, key) {
+  const isOpen = expanded.has(key);
+  const wrap = h('div', { class: isOpen ? 'clamp clamp-4 open' : 'clamp clamp-4' }, content);
+  const btn = h('button', { type: 'button', class: 'linkish more', 'aria-expanded': String(isOpen), hidden: !isOpen }, isOpen ? 'Show less' : 'Show more');
+  btn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const open = !wrap.classList.contains('open');
+    wrap.classList.toggle('open', open);
+    btn.textContent = open ? 'Show less' : 'Show more';
+    btn.setAttribute('aria-expanded', String(open));
+    if (open) expanded.add(key); else expanded.delete(key);
+  });
+  // Only a clipped preview gets the fade and the Show more link.
+  const fit = () => {
+    const clipped = wrap.scrollHeight > wrap.clientHeight + 1;
+    wrap.classList.toggle('clipped', clipped);
+    if (!wrap.classList.contains('open')) btn.hidden = !clipped;
+  };
+  requestAnimationFrame(fit);
+  return h('div', null, wrap, btn);
+}
+
 export function reviewCard(n, key, inSession) {
   const taskId = n.task_id;
   const task = taskById(taskId);
@@ -747,7 +781,7 @@ export function reviewCard(n, key, inSession) {
       : 'This result was reviewed but no verdict was recorded. Review it again to decide.'));
   }
   card.appendChild(h('div', { class: 'need-text' }, n.result
-    ? expandable(md(n.result), `result:${taskId}`, isLong(n.result, 9, 800))
+    ? previewClamp(md(n.result), `result:${taskId}`)
     : h('p', { class: 'muted' }, 'Finished without a written result.')));
   if (n.partial_reports?.length) {
     card.appendChild(h('p', { class: 'hint-warn' }, `Accept includes these current partial reports: ${n.partial_tasks.join(', ')}.`));
@@ -1152,4 +1186,4 @@ export function watchBudgetCard(n, key) {
   card.appendChild(decisionRow({ primary: allow, secondary: keep }));
   return card;
 }
-
+

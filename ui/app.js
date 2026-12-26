@@ -92,9 +92,8 @@ function renderInbox() {
   const visible = (n) => !isLimit(n) && inScope(n) && inFilter(n, ui.inboxFilter);
   const where = project ? ` in ${wsName(project)}` : '';
   const chosen = INBOX_FILTERS.find((f) => f.id === ui.inboxFilter) || INBOX_FILTERS[0];
-  $('#needs-count').textContent = needs.length ? String(needs.length) : '';
   $('#sec-needs').classList.toggle('has-needs', needs.length > 0);
-  renderFilters();
+  renderFilters(needs);
   const empty = () => (chosen.id === 'all'
     ? emptyEl('check', limits.length ? 'Only paused limits need you.' : project ? `Nothing needs you${where}.` : 'Your Inbox is clear.',
       limits.length ? 'Open Limits below to review them.' : 'Agents ask here when something needs your judgment.')
@@ -118,13 +117,15 @@ function renderInbox() {
   renderNeedsInto($('#limits-list'), limits, null);
 }
 
-function renderFilters() {
+// Each tab names what it shows and how many cards it holds; the counts come from the same cards the list shows.
+function renderFilters(needs) {
   const box = $('#needs-filters');
-  if (!setSig(box, sigOf(ui.inboxFilter))) return;
-  box.replaceChildren(...INBOX_FILTERS.map((f) => h('button', {
+  const counts = INBOX_FILTERS.map((f) => needs.filter((n) => inFilter(n, f.id)).length);
+  if (!setSig(box, sigOf(ui.inboxFilter, counts))) return;
+  box.replaceChildren(...INBOX_FILTERS.map((f, i) => h('button', {
     type: 'button', class: 'chip filter-chip', 'aria-pressed': String(f.id === ui.inboxFilter),
     onclick: () => { ui.inboxFilter = f.id; render(); },
-  }, f.label)));
+  }, f.label, ' ', h('span', { class: 'count-pill', 'data-filter-count': f.id }, String(counts[i])))));
 }
 
 function renderMissions() {
@@ -398,7 +399,6 @@ function setupStatic() {
   $('.brand-mark').appendChild(icon('logo'));
   for (const b of $$('.icon-btn[data-close]')) b.appendChild(icon('x'));
   for (const s of $$('.search-ico')) s.appendChild(icon('search', 'ico-sm'));
-  $('.ico-needs').appendChild(icon('inbox'));
   $('.ico-agents').appendChild(icon('bot'));
   $('.ico-work').appendChild(icon('layers'));
   $('.ask-ico').appendChild(icon('sparkle'));
