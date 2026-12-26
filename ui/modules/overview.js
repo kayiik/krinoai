@@ -1,4 +1,4 @@
-import { agentById, plainProgress, desk, ui, details, firstLine, h, icon, inProject, plural, serverNow, sessionById, setSig, sigOf, taskCode, timeEl, toMs, truncate } from './core.js';
+import { agentById, plainProgress, desk, inboxHref, ui, details, firstLine, h, icon, inProject, plural, serverNow, sessionById, setSig, sigOf, taskCode, timeEl, toMs, truncate } from './core.js';
 import { INBOX_FILTERS, isLimit, needFolder, needInProject, needKind } from './inbox.js';
 import { isHumanTask, humanAssignee, missionRows, reviewedLead } from './work.js';
 import { setProject } from './shell.js';
@@ -242,7 +242,7 @@ function needsStrip(project, { groups, unplaced }, waiting = []) {
         h('strong', null, NEED_COPY[g.id](g.cards.length)),
         h('ul', { class: 'ov-need-list' }, g.cards.slice(0, 3).map((n) => h('li', null, needTitle(n))),
           g.cards.length > 3 ? h('li', { class: 'muted' }, `and ${g.cards.length - 3} more`) : null),
-        h('a', { class: 'btn btn-sm', href: '#/inbox', onclick: () => openInbox(project) }, 'Open in Inbox'))))
+        h('a', { class: 'btn btn-sm', href: inboxHref(project.path), onclick: (e) => { e.currentTarget.href = inboxHref(project.path); openInbox(project); } }, 'Open in Inbox'))))
       : unplaced ? null : h('p', { class: 'muted' }, 'Nothing needs you in this project.'),
     unplaced ? h('p', { class: 'hint ov-unplaced' }, `${plural(unplaced, 'more item')} not tied to a project ${unplaced === 1 ? 'is' : 'are'} waiting in the Inbox.`) : null);
 }
