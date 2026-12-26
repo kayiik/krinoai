@@ -1,8 +1,8 @@
 import { $, $$, names as personal, caselessName, ApiError, DRIVER_LABEL, K, MOCK, applyAccent, PERM_LABEL, POLL_MS, TOOL_LABEL, act, activeProject, add, addonById, addonList, agentById, agentChip, agentList, api, assistantSessionId, auth, basename, busy, byName, cap, confirmBtn, count, desk, details, emptyEl, enc, expanded, firstLine, getDraft, h, icon, inline, isDefaultAgent, isSignedIn, isWindows, loadingEl, ls, md, missionAgents, mock, modelPicker, normPath, permLabel, plural, pollSoon, readRun, reconcile, render, route, runtimeById, runtimeCaps, runtimeList, runtimeModels, runtimeTiers, resolveModelSpec, safeDecode, safeUrl, sessionTitle, setDraft, setSig, sigOf, stateBadge, store, taskById, taskCode, technicalDetails, tierList, timeEl, toMs, toast, toolLabel, truncate, ui, wsName, wsPath } from './core.js';
 import { allowedDirsField, directoryLines, loadGateWorkflowName, needKey, projectDirsEditor, stepKeys, workflowGateCard } from './inbox.js';
 import { talkToAssistant } from './session.js';
-import { statusPill } from './components.js';
-import { COPY } from './copy.js';
+import { disclosure, statusPill } from './components.js';
+import { COPY, SETTINGS_COPY } from './copy.js';
 import { renderNav, updateTitle } from './shell.js';
 import { inProgressCount, openItemCount, renderProjectOverview, taskStatusKind } from './overview.js';
 import { createProject, loadProjectIdentities, objectiveEl, objectiveOf, onProjectsChanged, openProject, projectEntry, projectHref, projectIdentities, renameControl } from './projects.js';
@@ -1440,7 +1440,7 @@ export function setupProjects() {
 
 // ---------- settings (#/settings/<tab>) ----------
 
-export const SETTINGS_TABS = ['personalization', 'models', 'clis', 'defaults', 'advanced'];
+export const SETTINGS_TABS = ['personalization', 'models', 'clis', 'defaults', 'access', 'advanced'];
 const ACCENT_SWATCHES = [['#5b5bd6', 'Indigo'], ['#7c3aed', 'Violet'], ['#2563eb', 'Blue'], ['#0ea5e9', 'Sky'], ['#0f9d8a', 'Teal'],
   ['#16a34a', 'Green'], ['#d97706', 'Amber'], ['#ef5b2f', 'Orange'], ['#e11d48', 'Rose']];
 const NAME_ERROR = 'Names must be 1–40 characters on one line';
@@ -1664,6 +1664,7 @@ export function leaveSettings() {
   Object.assign(st, { tab: null, extra: {}, version: '', focus: false });
   for (const tab of SETTINGS_TABS) {
     const f = settingsForm(tab);
+    if (!f) continue;
     f.reset();
     f.dataset.dirty = '';
     f.base = null;
@@ -1712,7 +1713,7 @@ function runtimeSummary(rt) {
     const args = Array.isArray(cfg.args) ? cfg.args.join(' ') : '';
     bits.push([cfg.executable || '(command)', args].filter(Boolean).join(' '));
   } else {
-    bits.push(cfg.executable || 'auto-detected from PATH');
+    bits.push(cfg.executable || SETTINGS_COPY.autoDetected);
   }
   return bits.join(' · ');
 }
@@ -1728,7 +1729,7 @@ function runtimeStatusText(rt) {
     const note = stObj.note || (models.length ? `${plural(models.length, 'model')} available` : '');
     return `Last ${check} passed${note ? ` · ${note}` : ''}${relay ? ' · CLI execution not tested' : ''}`;
   }
-  return rt.driver === 'opencode-server' ? 'Not tested yet — click Test to fetch models' : 'Not tested yet — click Test to verify';
+  return rt.driver === 'opencode-server' ? SETTINGS_COPY.notTestedFetch : SETTINGS_COPY.notTestedClick;
 }
 
 function syncRuntimesInState(updated) {
@@ -1820,18 +1821,17 @@ function renderRuntimes() {
         pollSoon();
       },
     });
-    return h('article', { class: 'card', style: 'padding:12px 14px' },
-      h('div', { class: 'page-head', style: 'margin-bottom:6px;gap:8px;align-items:center' },
-        h('div', { class: 'grow' },
-          h('div', { style: 'display:flex;gap:8px;align-items:center;flex-wrap:wrap' },
-            h('strong', null, rt.name),
-            h('span', { class: 'chip' }, DRIVER_LABEL[rt.driver] || rt.driver),
-            okBadge,
-            models.length ? h('span', { class: 'chip' }, plural(models.length, 'model')) : null),
-          h('p', { class: 'hint mono', style: 'margin:4px 0 0' }, runtimeSummary(rt)),
-          h('p', { class: 'hint', style: 'margin:2px 0 0' }, runtimeStatusText(rt),
-            !relayMachineUnavailable(rt) && stObj.checked_at ? [' · ', timeEl(stObj.checked_at)] : null)),
-        h('div', { class: 'page-actions', style: 'gap:6px;flex-wrap:wrap' }, testBtn, editBtn, delBtn)));
+    // One row per CLI: name, status, one quiet line. Paths and checks sit under Details.
+    return h('article', { class: 'list-row cli-row' },
+      h('div', { class: 'row-body' },
+        h('div', { class: 'cli-title' }, h('strong', null, rt.name), okBadge),
+        h('p', { class: 'row-preview' }, [DRIVER_LABEL[rt.driver] || rt.driver, models.length ? ` · ${plural(models.length, 'model')}` : ''].flat()),
+        disclosure(`cli:${rt.id}`, SETTINGS_COPY.details, [
+          h('p', { class: 'hint mono' }, runtimeSummary(rt)),
+          h('p', { class: 'hint' }, runtimeStatusText(rt),
+            !relayMachineUnavailable(rt) && stObj.checked_at ? [' · ', timeEl(stObj.checked_at)] : null),
+        ])),
+      h('div', { class: 'page-actions', style: 'gap:6px;flex-wrap:wrap' }, testBtn, editBtn, delBtn));
   });
   box.replaceChildren(...cards);
 }
@@ -2181,6 +2181,7 @@ export function setupSettings() {
   personalization.addEventListener('input', renderTold);
   for (const tab of SETTINGS_TABS) {
     const f = settingsForm(tab);
+    if (!f) continue;
     f.addEventListener('input', () => { f.dataset.dirty = '1'; });
     f.addEventListener('change', () => { f.dataset.dirty = '1'; });
     f.addEventListener('submit', async (e) => {
