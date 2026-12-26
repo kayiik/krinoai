@@ -65,11 +65,7 @@
     <div class="page-head">
       <div class="grow"><h1>Inbox</h1><p class="page-sub">Questions, permission requests and results that need your decision.</p></div>
     </div>
-    <section class="section needs" id="sec-needs" aria-labelledby="h-needs">
-      <div class="section-head">
-        <h2 id="h-needs"><span class="section-ico ico-needs" aria-hidden="true"></span>Needs you</h2>
-        <span class="count-pill" id="needs-count"></span>
-      </div>
+    <section class="section needs" id="sec-needs" aria-label="Needs you">
       <div class="chips filter-chips" id="needs-filters" role="group" aria-label="Show"></div>
       <div class="stack" id="needs-list"></div>
       <div id="needs-more"></div>
@@ -691,6 +687,11 @@
             <textarea id="nw-brief" name="brief" rows="4" required placeholder="Describe the outcome you want and any constraints."></textarea>
           </label>
           <div class="brief-foot">
+            <div class="seg-choice" id="nw-action" role="radiogroup" aria-label="When I press Start" hidden>
+              <label><input type="radio" name="home-action" value="start" checked><span>Start now</span></label>
+              <label><input type="radio" name="home-action" value="board"><span>Save as planned</span></label>
+              <label><input type="radio" name="home-action" value="convo"><span>Just a conversation</span></label>
+            </div>
             <details id="nw-project">
               <summary><span data-ico="folder"></span><span id="nw-project-label">Choose project folder</span><span data-ico="chevR"></span></summary>
               <div class="brief-folder">

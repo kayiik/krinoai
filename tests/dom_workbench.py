@@ -1092,6 +1092,19 @@ class WorkbenchTests(WorkbenchHarness):
                          {"workspace": r"C:\other-folder", "brief": "Prepare a report",
                           "done_when": "It includes an evidence link", "auto": False})
 
+    def test_home_primary_button_names_the_action_it_performs(self):
+        self.open()
+        form = self.page.locator("#home-brief form")
+        choice = form.locator("#nw-action")
+        primary = form.locator("#nw-start")
+        expect(primary).to_have_text("Start mission")
+        choice.get_by_text("Save as planned").click()
+        expect(primary).to_have_text("Save as planned")
+        choice.get_by_text("Just a conversation").click()
+        expect(primary).to_have_text("Start conversation")
+        choice.get_by_text("Start now").click()
+        expect(primary).to_have_text("Start mission")
+
     def test_home_keeps_a_new_brief_typed_while_the_previous_mission_starts(self):
         self.desk["agents"].append({"id": "writer", "name": "Writer"})
         routes = []
@@ -1566,7 +1579,7 @@ class WorkbenchTests(WorkbenchHarness):
         stopped = inbox.locator(".need-stalled")
         expect(stopped).to_contain_text("Couldn’t finish")
         expect(stopped).to_contain_text("Required folder unavailable; cannot run checks.")
-        expect(stopped.get_by_role("button", name="Resume", exact=True)).to_be_visible()
+        expect(stopped.get_by_role("button", name="Retry", exact=True)).to_be_visible()
         self.assertEqual(self.posts, decisions)
 
     def test_replaced_access_request_cannot_submit_old_choice(self):
@@ -4013,7 +4026,7 @@ class ProjectOverviewTests(WorkbenchHarness):
         expect(self.overview().locator('[data-ov-section="active"][data-ov-item="task:16"]')).to_have_count(1)
         expect(self.overview().locator("details.ov-section").first).to_contain_text("In progress")
         expect(head).to_contain_text(f"{counts['active']} in progress")
-        expect(head).to_contain_text(f"{sum(counts.values())} open missions")
+        expect(head).to_contain_text(f"{sum(counts.values())} open items")
 
     def test_another_persons_assignment_never_needs_you_but_the_managers_own_does(self):
         theirs = self.task(12, "open", owner_kind="person", assigned_to="Ada", agent_id=None, agent_name=None)
@@ -4192,9 +4205,29 @@ class ProjectOverviewTests(WorkbenchHarness):
         expect(card.locator(".rec")).to_have_text("Recommended")
         card.get_by_label("Tuesday").check()
         expect(card.locator(".q-progress")).to_have_text("1 of 1 decided")
-        card.get_by_label("Skip").check()
+        card.get_by_text("Something else…").click()
+        card.get_by_label("Skip for now").check()
         expect(card.locator(".q-progress")).to_have_text("0 of 1 decided, 1 skipped")
-        expect(card.locator("label.alt", has_text="Skip")).to_have_attribute("title", re.compile("asked again next round"))
+        expect(card.locator("label.alt", has_text="Skip for now")).to_have_attribute("title", re.compile("asked again next round"))
+
+    def test_other_answers_sit_behind_something_else_and_stay_distinct(self):
+        self.question_card()
+        self.open("#/inbox")
+        card = self.page.locator(".need-questions")
+        expect(card.locator(".rec")).to_have_text("Recommended")
+        other = card.locator("details.alts-more")
+        expect(other.locator("summary")).to_have_text("Something else…")
+        expect(card.get_by_text("Let the agent decide")).to_be_hidden()
+        other.locator("summary").click()
+        for label in ("Answer in my own words", "Let the agent decide", "Skip for now"):
+            expect(card.get_by_text(label, exact=True)).to_be_visible()
+        expect(card.get_by_text("Leave to agent")).to_have_count(0)
+        expect(card.get_by_text("Own words", exact=True)).to_have_count(0)
+        card.get_by_label("Let the agent decide").check()
+        expect(card.locator(".q-progress")).to_have_text("1 of 1 decided")
+        expect(card.get_by_role("button", name="Send answers")).to_be_enabled()
+        card.get_by_label("Skip for now").check()
+        expect(card.locator(".q-progress")).to_have_text("0 of 1 decided, 1 skipped")
 
     def test_publish_option_only_when_the_question_is_about_publishing(self):
         self.question_card()
@@ -4455,7 +4488,7 @@ class ProjectOverviewTests(WorkbenchHarness):
         self.desk["tasks"] = [t]
         self.api_get["/api/projects/1"] = (200, {"project": self.project, "missions": [t]})
         self.open("#/projects/1")
-        expect(self.page.locator(".project-counts")).to_contain_text("1 open mission")
+        expect(self.page.locator(".project-counts")).to_contain_text("1 open item")
         expect(self.overview().locator('[data-ov-section="review"]')).to_have_count(1)
         expect(self.overview().locator('[data-ov="evidence"]')).to_contain_text("Draft v2 is ready for you.")
         self.assertNotIn("completed", self.overview().locator('[data-ov="evidence"]').inner_text())
@@ -4531,9 +4564,9 @@ class ProjectOverviewTests(WorkbenchHarness):
         self.api_get["/api/projects"] = (200, {"projects": [{**self.project, "missions_open": 0}]})
         self.api_get["/api/projects/1"] = (200, {"project": {**self.project, "missions_open": 0}, "missions": [t]})
         self.open("#/projects")
-        expect(self.page.locator('[data-project-card="1"] .project-counts')).to_contain_text("1 open mission")
+        expect(self.page.locator('[data-project-card="1"] .project-counts')).to_contain_text("1 open item")
         self.open("#/projects/1")
-        expect(self.page.locator("#project-head .project-counts")).to_contain_text("1 open mission")
+        expect(self.page.locator("#project-head .project-counts")).to_contain_text("1 open item")
         expect(self.overview().locator('[data-ov-section="review"]')).to_contain_text("earlier outcome was accepted")
 
     def test_a_folder_project_keeps_its_folder_row_in_new_mission(self):
@@ -4554,6 +4587,33 @@ class ProjectOverviewTests(WorkbenchHarness):
             expect(self.page.locator("#nw-project-name")).to_be_visible()
             expect(self.page.locator("#nw-project-name")).to_have_text("W")
             self.page.keyboard.press("Escape")
+
+
+    def test_project_card_refreshes_when_a_conversation_changes_state(self):
+        self.api_get["/api/projects"] = (200, {"projects": [self.project]})
+        self.open("#/projects")
+        card = self.page.locator('[data-project-card="1"]')
+        # Tasks 1, 13, 16 and 18 are in progress; 16 belongs to the other conversation, which stays working.
+        expect(card.locator(".project-counts")).to_contain_text("4 in progress")
+        for session in self.desk["sessions"]:
+            if session["id"] == "s-a":
+                session["state"] = "stopped"
+        self.page.evaluate("async () => { window.__core = await import('/ui/modules/core.js'); __core.pollSoon(); }")
+        self.page.wait_for_function("() => __core.desk().sessions.find((s) => s.id === 's-a').state === 'stopped'")
+        expect(card.locator(".project-counts")).to_contain_text("1 in progress")
+
+    def test_header_counts_and_overview_rows_describe_the_same_items(self):
+        self.desk["workflow_runs"] = [{"id": "run-9", "workspace_id": 1, "workflow_id": "wf1", "status": "running",
+                                       "updated_at": STAMP, "inputs": {"title": "Nightly sync"}}]
+        self.open("#/projects/1")
+        expect(self.overview().locator("[data-ov-item]").first).to_be_attached()
+        expect(self.overview()).to_contain_text("Nightly sync")
+        open_rows = self.page.locator('#project-overview [data-ov-item]:not([data-ov-section="accepted"])').count()
+        active_rows = self.page.locator('#project-overview [data-ov-item][data-ov-section="active"]').count()
+        head = self.page.locator("#project-head .project-counts")
+        expect(head).to_contain_text(f"{open_rows} open items")
+        expect(head).to_contain_text(f"{active_rows} in progress")
+        expect(head).not_to_contain_text("open missions")
 
 
 class ItemConversationTests(WorkbenchHarness):

@@ -1280,7 +1280,18 @@ select.sel-sm { width: auto; min-height: 28px; height: 28px; padding: 2px 28px 2
 .mission-brief { display: grid; grid-template-columns: minmax(0, 1.8fr) minmax(0, 1fr); gap: 18px; }
 .mission-brief { align-items: start; }
 .mission-inputs { display: grid; gap: 12px; min-width: 0; }
-.brief-foot { display: flex; align-items: start; justify-content: space-between; gap: 12px; }
+.brief-foot { display: flex; flex-wrap: wrap; align-items: start; justify-content: space-between; gap: 12px; }
+/* Home: "When I press Start" chooses the primary action; the primary button names it. */
+.seg-choice[hidden] { display: none; }
+.seg-choice { display: inline-flex; flex: 0 1 auto; max-width: 100%; flex-wrap: wrap; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow: hidden; align-self: center; }
+.seg-choice label { position: relative; }
+.seg-choice input { position: absolute; opacity: 0; width: 1px; height: 1px; margin: 0; pointer-events: none; }
+.seg-choice span { display: inline-block; padding: 6px 10px; font-size: 13px; color: var(--muted); cursor: pointer; }
+.seg-choice input:checked + span { background: var(--accent-soft); color: var(--text); }
+.seg-choice input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: -2px; }
+/* Questions: the non-choice answers live behind "Something else…". */
+.alts-more > summary { cursor: pointer; color: var(--muted); font-size: 13px; margin: 7px 0 0 29px; list-style: none; }
+.alts-more > summary::-webkit-details-marker { display: none; }
 .brief-foot details { flex: 1; min-width: 0; }
 .brief-foot summary { display: flex; align-items: center; gap: 7px; min-height: 42px; list-style: none; cursor: pointer; color: var(--muted); font-size: 13px; }
 .brief-foot summary::-webkit-details-marker { display: none; }

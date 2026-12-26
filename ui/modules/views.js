@@ -4,7 +4,7 @@ import { talkToAssistant } from './session.js';
 import { statusPill } from './components.js';
 import { COPY } from './copy.js';
 import { renderNav, updateTitle } from './shell.js';
-import { inProgressCount, openMissionCount, renderProjectOverview, taskStatusKind } from './overview.js';
+import { inProgressCount, openItemCount, renderProjectOverview, taskStatusKind } from './overview.js';
 import { createProject, loadProjectIdentities, objectiveEl, objectiveOf, onProjectsChanged, openProject, projectEntry, projectHref, projectIdentities, renameControl } from './projects.js';
 import { runtimeDestination } from './composer.js';
 import { automationAction, callout, formValue, isQueued, knowledgeItem, missionRows, reviewedLead, reviewedRunLink, reviewedStage, boardStatus, WORK_COLS, modelText, newWorkBtn, openEditMission, openNewWork, openTask, paintTabs, projectRoutines, queueItem, renderAgentQueues, renderMailFeed, renderProjectConversations, staleConversationDirectory, renderRoutineList, renderSchedules, renderWatches, routineEditor, taskStatusLabel, taskView, toolText, wireTablist, workflows } from './work.js';
@@ -1002,6 +1002,9 @@ export async function loadProjects() {
 const LOGICAL_ABOUT = 'Krino keeps this project’s files for you, so there is no folder to pick.';
 
 // A logical project is named by the project, never by the private folder behind it; it can be renamed.
+// The missions in a project's folder: the same set the project's counts and overview are built from.
+const projectTasks = (project) => (desk().tasks || []).filter((t) => normPath(t.workspace) === normPath(project.path));
+
 export function projectCard(project) {
   const name = project.name || basename(project.path) || 'Untitled project';
   const logical = !!project.managed;
@@ -1012,7 +1015,7 @@ export function projectCard(project) {
     logical ? renameControl({ ws: project.id }, name, loadProjects) : null,
     project.about ? h('p', { class: 'project-about' }, truncate(firstLine(project.about), 240))
       : logical && objectiveOf({ ws: project.id }) ? null : h('p', { class: 'project-about' }, 'No description yet.'),
-    h('div', { class: 'project-counts' }, h('span', null, plural(Math.max(count(project.missions_open), openMissionCount((desk().tasks || []).filter((t) => normPath(t.workspace) === normPath(project.path)))), 'open mission')), h('span', null, `${inProgressCount(project, (desk().tasks || []).filter((t) => normPath(t.workspace) === normPath(project.path)))} in progress`)),
+    h('div', { class: 'project-counts' }, h('span', null, plural(openItemCount(project, projectTasks(project)), 'open item')), h('span', null, `${inProgressCount(project, projectTasks(project))} in progress`)),
     // The folder is a technical detail: it stays one click away instead of leading the card.
     logical ? null : h('details', { class: 'project-tech' }, h('summary', null, 'Folder'), h('p', { class: 'project-folder mono' }, project.path)));
 }
@@ -1029,7 +1032,9 @@ export function renderProjectsPage() {
   } else {
     const home = normPath(agentById(desk().assistant?.agent_id)?.project || '');
     const list = projectsPage.items.filter((p) => !home || normPath(p.path) !== home).slice().sort(byName);
-    const items = list.map((p) => ({ key: `p:${p.id}`, sig: sigOf(p, p.managed ? objectiveOf({ ws: p.id }) : '', (desk().tasks || []).filter((t) => normPath(t.workspace) === normPath(p.path)).map((t) => [t.status, t.acceptance?.accepted])), render: () => projectCard(p) }));
+    // A card shows its conversations' states and its workflow runs, so both are part of its signature: a change there must redraw it.
+    const items = list.map((p) => ({ key: `p:${p.id}`, sig: sigOf(p, p.managed ? objectiveOf({ ws: p.id }) : '', projectTasks(p).map((t) => [t.status, t.acceptance?.accepted, t.owner_session]),
+      (desk().sessions || []).map((s) => [s.id, s.state, s.waiting]), (desk().workflow_runs || []).filter((r) => r.workspace_id === p.id).map((r) => [r.id, r.status]), normPath(p.path)), render: () => projectCard(p) }));
     // A logical project made but not opened yet has no workspace row, so it is listed from its identity.
     for (const p of (projectIdentities() || []).map(projectEntry).filter((e) => e.logical && e.ws == null)) {
       items.push({ key: `i:${p.id}`, sig: sigOf(p.name, objectiveOf({ id: p.id })), render: () => h('article', { class: 'card project-card', 'data-project-card': p.id, 'data-project-kind': 'logical' },
@@ -1148,7 +1153,7 @@ export function renderProject() {
     updateTitle();
     if (project.managed) loadProjectIdentities();
     const objective = project.managed ? objectiveOf({ ws: project.id }) : '';
-    const openCount = openMissionCount(data.missions);
+    const openCount = openItemCount(project, data.missions);
     const underway = inProgressCount(project, data.missions);
     if (head.dataset.sig !== sigOf(project, objective, openCount, underway) && !busy(head)) {
       head.dataset.sig = sigOf(project, objective, openCount, underway);
@@ -1160,7 +1165,7 @@ export function renderProject() {
             project.managed ? renameControl({ ws: project.id }, projectPage.title, loadProject) : null),
           h('button', { type: 'button', class: 'btn btn-sm', onclick: () => openNewWork(project.path) }, icon('plus'), 'New mission')),
         project.about ? md(project.about) : objective ? null : h('p', { class: 'muted' }, 'No description yet.'),
-        h('div', { class: 'project-counts' }, h('span', null, plural(openCount, 'open mission')), h('span', null, `${underway} in progress`)),
+        h('div', { class: 'project-counts' }, h('span', null, plural(openCount, 'open item')), h('span', null, `${underway} in progress`)),
         h('div', { class: 'project-tech-row' }, project.managed ? null : h('details', { class: 'project-tech' }, h('summary', null, 'Folder'),
           h('p', { class: 'project-folder mono' }, project.path)), projectDirsEditor(project))));
     }
