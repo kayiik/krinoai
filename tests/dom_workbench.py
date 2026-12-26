@@ -5640,6 +5640,7 @@ class AcceptedAndReopenedUiTests(WorkbenchHarness):
         expect(page.locator("#item-detail h1")).to_have_text("Launch note")
         expect(page.locator('[data-item="accepted"]')).to_have_count(1 if accepted_text else 0)
         expect(page.locator('[data-item="reopened"]')).to_have_count(1 if reopened_text else 0)
+        page.locator('[data-item="more"] summary').click()
         page.locator('[data-item="manage"]').click()
         dialog = page.locator("#dlg-task")
         expect(dialog).to_be_visible()
