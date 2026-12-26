@@ -1413,6 +1413,7 @@ export function setComposeMode(task, project = '', conversation = false) {
   $('#nw-lead').setAttribute('aria-label', conversation ? 'Conversation agent' : 'Mission team');
   // A freeform conversation is not a mission, so it has no mission team heading.
   $('.home-team-title').hidden = conversation;
+  for (const el of $$('.home-assistant-step')) el.hidden = conversation;
   $('#nw-inbox-step').hidden = editing || conversation;
   const ws = f.elements.namedItem('workspace');
   ws.disabled = editing || !!project;
