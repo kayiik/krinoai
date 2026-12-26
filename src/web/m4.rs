@@ -46,6 +46,7 @@ pub(super) fn routes() -> Router<Shared> {
             "/api/connections/{id}/board",
             post(map_connection_board).delete(unmap_connection_board),
         )
+        .route("/api/connections/{id}/boards", get(connection_boards))
         .route("/api/connections/{id}/board/items", get(connection_board_items))
         .route("/api/connections/{id}/board/items/{item_id}", get(connection_board_item))
         .route("/api/connections/{id}/rotate-secret", post(rotate_connection_secret))
@@ -679,6 +680,16 @@ async fn unmap_connection_board(
     blocking(move || {
         app.store.unmap_connection_board(&id, "operator")?;
         Ok(Json(json!({"connection": app.store.connection_public_json(&id)?})))
+    })
+    .await
+}
+
+/// The GitHub Projects boards the connection's account owns, for choosing one to map.
+async fn connection_boards(State(app): State<Shared>, h: HeaderMap, Path(id): Path<String>) -> ApiResult {
+    operator(&app, &h)?;
+    blocking(move || {
+        let (boards, truncated) = app.store.connection_boards(&id)?;
+        Ok(Json(json!({"boards": boards, "truncated": truncated})))
     })
     .await
 }
