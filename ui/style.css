@@ -723,7 +723,7 @@ select { appearance: none; padding-right: 30px; background-image: linear-gradien
   border-radius: 999px; border: 1px solid var(--accent-border); background: var(--accent); color: var(--accent-fg);
   font-size: 12.5px; font-weight: 600; cursor: pointer; box-shadow: var(--shadow-lg);
 }
-.sv-timeline.hide-tools .tl-tool, .sv-timeline.hide-tools .tl-steps { display: none; }
+.sv-timeline.hide-tools .tl-tool { display: none; }
 .tl-steps { border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--sunken); padding: 0 8px; }
 .tl-steps > summary { cursor: pointer; padding: 6px 0; color: var(--text-2); font-size: 12.5px; font-weight: 600; }
 .tl-steps[open] > summary { margin-bottom: 4px; }
@@ -2393,7 +2393,7 @@ details.disclosure > summary:hover, details.technical > summary:hover { color: v
 .sv-side { display: grid; gap: 12px; min-width: 0; margin-bottom: 10px; }
 .sv-side > .card, .sv-side > .stack > .card { box-shadow: none; }
 .sv-timeline { position: static; height: auto; min-height: 0; display: flex; flex-direction: column; gap: 6px; border: 0; background: none; min-width: 0; }
-.sv-timeline.hide-tools .tl-tool, .sv-timeline.hide-tools .tl-steps { display: none; }
+.sv-timeline.hide-tools .tl-tool { display: none; }
 .tl-head { display: flex; justify-content: flex-end; border: 0; padding: 0; min-height: 0; }
 .tl-head h2, .tl-live:not(.off) { display: none; }
 .tl-live.off { display: inline-flex; font-size: 12.5px; }
@@ -2461,3 +2461,17 @@ details.disclosure > summary:hover, details.technical > summary:hover { color: v
   .tl-msg.prompt { max-width: 92%; }
   .composer-pop { min-width: 0; right: 0; }
 }
+
+/* ---- Session screen, round 2: inline result cards, Activity fold, hide-tools inside each turn ---- */
+#sv-needs:empty, .sv-fold[hidden], #sv-history:empty { display: none; }
+#sv-needs { display: grid; gap: 10px; margin-top: 12px; }
+#sv-needs .card { box-shadow: none; }
+.sv-fold { margin: 6px 0 4px; border: 0; background: none; }
+.sv-fold > summary { cursor: pointer; color: var(--muted); font-size: 12.5px; list-style: none; padding: 2px 0; }
+.sv-fold > summary::-webkit-details-marker { display: none; }
+.sv-fold > summary::before { content: "▸ "; }
+.sv-fold[open] > summary::before { content: "▾ "; }
+.sv-fold > div { display: grid; gap: 10px; padding: 6px 0 0 14px; }
+.sv-fold > div:empty { display: none; }
+.tl-hide-tools { font-size: 12px; color: var(--muted); margin: 4px 0 6px; }
+.tl-generated { color: var(--muted); font-size: 12.5px; }

@@ -2,11 +2,12 @@ import { $, K, MOCK, TOOL_LABEL, act, add, agentChip, agentLabel, api, assistant
 import { cancelMissionBtn, clearAttentionBtn, needKind, normQuestion, renderNeedsInto, stopBtn, terminalBtn } from './inbox.js';
 import { composeText, hasPendingSend, sendWithUndo, syncSessionComposer } from './composer.js';
 import { updateTitle } from './shell.js';
-import { WORK_COLS, boardStatus, earlierLinks, missionReport, progressLinks, WF_STATE, activityText, agentCard, currentStep, openTask, renderMailFeed, shownWorkflow, workflowCard, workflows } from './work.js';
+import { reopenControl, WORK_COLS, boardStatus, earlierLinks, missionReport, progressLinks, WF_STATE, activityText, agentCard, currentStep, openTask, renderMailFeed, shownWorkflow, workflowCard, workflows } from './work.js';
 import { promoteControl, refreshPromoteSlots } from './promote.js';
 import { disclosure, statusPill } from './components.js';
 import { COPY } from './copy.js';
 import { isAccepted, statusKindFor, taskItem } from './overview.js';
+import { retryNote, retryWriteback } from './item.js';
 
 // ---------- session view ----------
 
@@ -173,7 +174,7 @@ export class Timeline {
     if (runId && this.turnGroups.has(runId)) return this.turnGroups.get(runId);
     if (!this.group || this.group.runId !== runId) {
       const summary = h('summary', null);
-      const el = h('details', { class: 'tl-steps' }, summary);
+      const el = h('details', { class: 'tl-steps' }, summary, hideToolsControl());
       this.group = { runId, el, summary, count: 0 };
       if (runId) this.turnGroups.set(runId, this.group);
       this.place(el);
@@ -394,9 +395,14 @@ export class Timeline {
     const session = sv.detail?.session;
     const direct = kind === 'start' && !!session && session.task_id == null && !session.schedule_id;
     const fromYou = OPERATOR_KINDS.has(kind) || direct;
-    // A prompt Krino generated is not part of the conversation. "View original request" in the title menu shows it.
-    if (!fromYou) return;
-    this.append(h('div', { class: 'tl-msg prompt' }, expandable(md(text), `prompt:${ev.id ?? this.rows}`, isLong(text, 10, 900))));
+    if (fromYou) {
+      this.append(h('div', { class: 'tl-msg prompt' }, expandable(md(text), `prompt:${ev.id ?? this.rows}`, isLong(text, 10, 900))));
+      return;
+    }
+    // The start prompt is the original request: the title menu opens it. Any other generated prompt stays one click away here.
+    if (kind === 'start') return;
+    this.append(h('div', { class: 'tl-note tl-generated' }, icon('logo', 'ico-sm'),
+      h('details', { class: 'tl-prompt-more' }, h('summary', null, `Show prompt · ${promptKindLabel(kind) || cap(String(kind).replace(/_/g, ' '))}`), md(text))));
   }
 
   said(ev, text) {
@@ -448,7 +454,10 @@ export class Timeline {
   }
 
   note(iconName, cls, kids, at) {
-    this.append(h('div', { class: `tl-note ${cls}` }, icon(iconName, 'ico-sm'), h('span', { class: 'txt' }, kids), clockEl(at)));
+    const el = h('div', { class: `tl-note ${cls}` }, icon(iconName, 'ico-sm'), h('span', { class: 'txt' }, kids), clockEl(at));
+    // Mission and progress notes belong to the turn they happened in, so they fold into its disclosure.
+    if ((iconName === 'task' || iconName === 'flow') && this.group && !this.group.done) { this.group.el.appendChild(el); return; }
+    this.append(el);
   }
 
   fromOutput(output) {
@@ -462,6 +471,17 @@ export class Timeline {
     this.ready();
     this.toBottom(false);
   }
+}
+
+// "Hide tools" lives in each turn's disclosure; the choice is one preference shared by every turn.
+function hideToolsControl() {
+  const input = h('input', { type: 'checkbox', checked: !!ls.get(K.hideTools, false) });
+  input.addEventListener('change', () => {
+    ls.set(K.hideTools, input.checked);
+    $('.sv-timeline')?.classList.toggle('hide-tools', input.checked);
+    document.querySelectorAll('.tl-hide-tools input').forEach((other) => { other.checked = input.checked; });
+  });
+  return h('label', { class: 'check check-sm tl-hide-tools' }, input, h('span', null, 'Hide tools'));
 }
 
 export function setLive(state, reason) {
@@ -658,6 +678,8 @@ export function renderSession() {
   renderNeedsInto($('#sv-needs'), (desk().needs_you || []).filter((n) => n.session_id === id), null, true);
   renderWorkflowPanel(s);
   renderChildren(s);
+  // Progress, links and sub-missions sit in one collapsed Activity disclosure; it is absent when there is nothing in it.
+  $('#sv-activity-fold').hidden = !$('#sv-workflow').childElementCount && !$('#sv-children').childElementCount;
   renderSessionMessages();
   refreshPromoteSlots();
   renderHistory();
@@ -739,6 +761,57 @@ function sessionStatus(s, task) {
 
 // The title row carries the name, one status pill, one primary action (Stop while working, Resume otherwise)
 // and the overflow menu. Goal, facts and activity sit under it as quiet lines.
+// The title's one primary action follows the state: Stop while working; otherwise what the conversation
+// waits on (access, a question, a result). Resume only when nothing is waiting.
+function jumpToNeed(kind) {
+  const box = $('#sv-needs');
+  const cls = { approval: '.need-approval', review: '.need-review' }[kind];
+  const target = (cls && box.querySelector(cls)) || box.querySelector('.need') || box;
+  target.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  target.querySelector('button, textarea, input')?.focus({ preventScroll: true });
+}
+
+function jumpBtn(label, kind) {
+  return h('button', { type: 'button', class: 'btn btn-sm btn-primary', 'data-primary': kind, onclick: () => jumpToNeed(kind) }, label);
+}
+
+function primaryAction(s, status, needs, resume) {
+  if (s.state === 'running') return stopBtn(s.id, 'btn btn-sm', true, 'Stop');
+  const has = (kind) => needs.some((n) => needKind(n) === kind);
+  if (has('approval')) return jumpBtn('Review access', 'approval');
+  if (has('questions') || status === 'needs') return jumpBtn('Answer', 'questions');
+  if (has('review') || status === 'review') return jumpBtn('Jump to result', 'review');
+  return resume;
+}
+
+// The title overflow menu: each entry is offered only when it is valid for this conversation right now.
+function menuEntries(s, task, assistant, original, att, fresh, history, hasTechnical) {
+  const owner = task?.owner_session;
+  const writeback = task && isAccepted(task) ? task.tracker?.writeback : null;
+  const code = task ? (task.code || `T-${task.id}`) : '';
+  return [
+    original ? h('button', { type: 'button', class: 'btn btn-sm', 'data-menu': 'original', onclick: () => toggleOriginal(original) }, 'View original request') : null,
+    task && owner != null && String(owner) !== String(s.id)
+      ? h('a', { class: 'btn btn-sm', 'data-menu': 'current', href: `#/session/${enc(owner)}` }, 'Open current conversation') : null,
+    task ? h('button', { type: 'button', class: 'btn btn-sm', 'data-menu': 'attempt', onclick: () => openTask(task.id) }, 'Attempt details and evidence') : null,
+    !assistant ? h('button', { type: 'button', class: 'btn btn-sm', 'data-menu': 'change', onclick: () => { $('#sv-pill-pop').hidden = false; $('#sv-pill').setAttribute('aria-expanded', 'true'); } }, 'Change agent or permission') : null,
+    writeback?.state === 'failed' ? retryWritebackBtn(task) : null,
+    task && isAccepted(task) ? reopenControl(task, `${code} reopened`, () => pollSoon()) : null,
+    terminalBtn(s.id, 'btn btn-sm', 'Open in terminal'),
+    task && task.status !== 'cancelled' && !isAccepted(task) ? cancelMissionBtn(task.id, task.id, 'mission') : null,
+    att && att.message ? clearAttentionBtn(s.id, 'Clear attention') : null,
+    hasTechnical ? h('button', { type: 'button', class: 'btn btn-sm', 'data-menu': 'technical', onclick: showTechnical }, 'Technical details') : null,
+    fresh,
+    history ? h('div', { class: 'sv-history' }, h('p', { class: 'sv-sub' }, 'Earlier conversations'), history) : null,
+  ];
+}
+
+function retryWritebackBtn(task) {
+  const btn = h('button', { type: 'button', class: 'btn btn-sm', 'data-menu': 'writeback' }, 'Retry GitHub update');
+  btn.addEventListener('click', () => act(btn, () => retryWriteback(task.id), retryNote).then((r) => { if (r) pollSoon(); }));
+  return btn;
+}
+
 export function renderSessionHead(s) {
   const box = $('#sv-head');
   const task = sessionMission(s);
@@ -748,8 +821,8 @@ export function renderSessionHead(s) {
   const assistant = assistantConversation(s.id);
   const currentAssistant = isAssistantSession(s.id);
   const archived = currentAssistant && desk().agents?.some(a => a.id === s.agent_id && a.archived);
-  const pendingDecision = currentAssistant && (desk().needs_you || []).some(n => {
-    if (n.session_id !== s.id) return false;
+  const needs = (desk().needs_you || []).filter((n) => n.session_id === s.id);
+  const pendingDecision = currentAssistant && needs.some(n => {
     const kind = needKind(n);
     return kind === 'questions' || kind === 'settled' || kind === 'approval' || kind === 'watch_budget' || kind === 'message_budget';
   });
@@ -759,17 +832,18 @@ export function renderSessionHead(s) {
   const tier = tierSpec?.slice(5);
   const model = tier && (!s.model || s.model === tierSpec) ? runtimeTiers(s.tool)?.[tier] : s.model;
   // The Inbox card shows the attention message; the banner covers a desk without one.
-  const attCard = (desk().needs_you || []).some((n) => n.session_id === s.id && needKind(n) === 'attention');
+  const attCard = needs.some((n) => needKind(n) === 'attention');
   const sig = sigOf(s.name, s.state, s.waiting, s.activity, s.activity_at, s.draining, s.quarantine_reason, s.workspace, s.project, s.project_id, s.tool, s.model, s.permissions, s.origin, att, attCard,
-    task && [task.code, task.title, task.status, task.done_when, status], model, tier, currentAssistant, hasPendingSend(s.id), parent && [parent.id, parent.name], sched && sched.name, s.runs, wsName(s.workspace),
+    task && [task.code, task.title, task.status, task.done_when, task.owner_session, task.tracker?.writeback?.state, isAccepted(task), status], model, tier, currentAssistant, hasPendingSend(s.id), parent && [parent.id, parent.name], sched && sched.name, s.runs, wsName(s.workspace),
     s.agent_id, s.agent_name, s.message_budget, s.message_budget_scope, assistant, assistant && assistantName(),
-    assistant && [s.pending, (s.queued_messages || []).length, archived, pendingDecision], original, (sv.detail?.runs || []).length, (sv.detail?.messages || []).length);
+    assistant && [s.pending, (s.queued_messages || []).length, archived, pendingDecision], original, (sv.detail?.runs || []).length, (sv.detail?.messages || []).length, needs.map(needKind).join(','));
   if (box.dataset.sig === sig || busy(box)) return;
   box.dataset.sig = sig;
   const { code, name } = splitName(s, task);
   const heading = assistant ? assistantName() : task?.title || name;
   sv.title = heading;
   updateTitle();
+  // Runtime facts (CLI, model, permission) live in the composer pill, not under the title.
   const facts = [];
   const agent = agentLabel(s);
   if (agent && !assistant) facts.push(agentChip(s.agent_id, agent));
@@ -779,8 +853,6 @@ export function renderSessionHead(s) {
   if (s.workspace && normPath(wsPath(s.workspace)) !== normPath(wsPath(sessionProject(s)))) {
     facts.push(h('span', { class: 'chip chip-outline', title: `Execution folder: ${wsPath(s.workspace)}` }, icon('folder', 'ico-xs'), basename(wsPath(s.workspace))));
   }
-  facts.push(h('span', { class: 'chip' }, icon('cpu', 'ico-xs'), `${toolLabel(s.tool) || TOOL_LABEL[s.tool] || cap(s.tool || 'agent')} · ${model || (tier ? 'not set up' : 'default model')}${tier ? ` (${cap(tier)})` : ''}`));
-  facts.push(h('span', { class: `chip${s.permissions === 'autopilot' ? ' chip-warn' : ''}` }, icon('shield', 'ico-xs'), permLabel(s.permissions || 'guarded')));
   if (parent) facts.push(h('a', { class: 'chip', href: `#/session/${enc(parent.id)}` }, icon('arrowL', 'ico-xs'), `Started by ${truncate(sessionTitle(parent) || 'parent', 40)}`));
   if (sched) facts.push(h('span', { class: 'chip' }, icon('calendar', 'ico-xs'), sched.name));
   if (s.origin === 'wired') facts.push(h('span', { class: 'chip chip-outline', title: `Started by you outside ${names().product}` }, 'wired'));
@@ -788,8 +860,7 @@ export function renderSessionHead(s) {
 
   const resume = h('button', { type: 'button', class: 'btn btn-sm', disabled: s.state === 'running', title: s.state === 'running' ? 'Already running' : 'Resume the native conversation' }, icon('resume'), 'Resume');
   resume.addEventListener('click', () => act(resume, () => api('POST', `/api/sessions/${enc(s.id)}/resume`, {}), 'Resuming the agent'));
-  // Stop is the primary action while the agent works; Resume is the primary action otherwise.
-  const primary = s.state === 'running' ? stopBtn(s.id, 'btn btn-sm', true, 'Stop') : resume;
+  const primary = primaryAction(s, status, needs, resume);
   const freshBlock = !currentAssistant ? null
     : hasPendingSend(s.id) ? 'Send or undo the waiting message first.'
     : archived ? `${assistantName()} is turned off.`
@@ -799,21 +870,14 @@ export function renderSessionHead(s) {
     : s.attention || pendingDecision ? 'There is a decision waiting in Inbox.'
     : s.runs === 0 ? 'This conversation is already fresh.' : null;
   const history = currentAssistant ? h('div', { class: 'sv-history-links' }) : null;
-  // Only valid actions are offered: a fresh conversation only when one can start, Stop only while working (above).
+  // Only valid actions are offered: a fresh conversation only when one can start.
   const fresh = currentAssistant && !freshBlock ? h('button', { type: 'button', class: 'btn btn-sm',
     title: 'Start a new conversation. The current one stays under Earlier conversations.' }, 'Start a fresh conversation') : null;
   if (fresh) fresh.addEventListener('click', () => startFreshConversation(fresh, s.id));
   const hasTechnical = !!((sv.detail?.runs || []).length || (sv.detail?.messages || []).length);
   const menu = h('details', { class: 'sv-menu' },
     h('summary', { class: 'btn btn-sm', 'aria-label': 'More actions', title: 'More actions' }, '⋯'),
-    h('div', { class: 'more-list sv-menu-list' },
-      original ? h('button', { type: 'button', class: 'btn btn-sm', 'data-menu': 'original', onclick: () => toggleOriginal(original) }, 'View original request') : null,
-      terminalBtn(s.id, 'btn btn-sm', 'Open in terminal'),
-      task && task.status !== 'cancelled' && !isAccepted(task) ? cancelMissionBtn(task.id, task.id, 'mission') : null,
-      att && att.message ? clearAttentionBtn(s.id, 'Clear attention') : null,
-      hasTechnical ? h('button', { type: 'button', class: 'btn btn-sm', 'data-menu': 'technical', onclick: showTechnical }, 'Technical details') : null,
-      fresh,
-      history ? h('div', { class: 'sv-history' }, h('p', { class: 'sv-sub' }, 'Earlier conversations'), history) : null));
+    h('div', { class: 'more-list sv-menu-list' }, menuEntries(s, task, assistant, original, att, fresh, history, hasTechnical)));
   if (history) menu.addEventListener('toggle', () => { if (menu.open) void earlierLinks(history); });
 
   const titleRow = h('div', { class: 'sv-titlebar' },
@@ -986,8 +1050,9 @@ export function setupComposer() {
   pill.addEventListener('click', () => setPill(pop.hidden));
   document.addEventListener('click', (event) => {
     const menu = $('#sv-head .sv-menu[open]');
-    if (menu && (!menu.contains(event.target) || event.target.closest('.sv-menu-list button'))) menu.open = false;
-    if (!pop.hidden && !pop.contains(event.target) && event.target !== pill) setPill(false);
+    const inPanel = event.target.closest?.('[data-act], [data-reopen]');
+    if (menu && (!menu.contains(event.target) || (event.target.closest('.sv-menu-list button') && !inPanel))) menu.open = false;
+    if (!pop.hidden && !pop.contains(event.target) && event.target !== pill && !event.target.closest?.('.sv-menu-list')) setPill(false);
   });
   const form = $('#sv-composer');
   const ta = $('#sv-msg');
@@ -1016,11 +1081,7 @@ export function setupComposer() {
   });
   ta.addEventListener('input', () => { if (sv.id) setDraft(`msg:${sv.id}`, ta.value); autoGrow(ta, 200); });
   form.addEventListener('submit', () => setTimeout(() => autoGrow(ta, 200), 0));
-  const hide = $('#tl-hide-tools');
-  hide.checked = !!ls.get(K.hideTools, false);
-  const apply = () => $('.sv-timeline').classList.toggle('hide-tools', hide.checked);
-  hide.addEventListener('change', () => { ls.set(K.hideTools, hide.checked); apply(); });
-  apply();
+  $('.sv-timeline').classList.toggle('hide-tools', !!ls.get(K.hideTools, false));
 }
 
 // ---------- ask box (the Krino assistant) ----------

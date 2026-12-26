@@ -591,22 +591,21 @@
     </section>
     <div id="sv-head"></div>
     <div id="sv-original" hidden></div>
+    <details class="sv-fold" id="sv-activity-fold" hidden>
+      <summary>Activity</summary>
+      <div id="sv-workflow"></div>
+      <div id="sv-children"></div>
+    </details>
+    <div id="sv-history"></div>
     <div class="sv-grid">
       <section class="sv-timeline" aria-label="Timeline">
         <div class="tl-head">
           <h2>Timeline</h2>
           <span class="tl-live" id="tl-live"></span>
-          <span class="topbar-spacer"></span>
-          <label class="check check-sm"><input type="checkbox" id="tl-hide-tools"> <span>Hide tools</span></label>
         </div>
         <div class="tl-scroll" id="tl-scroll" tabindex="0" aria-label="Session events">
           <div class="tl-list" id="tl-list" role="log" aria-live="off"></div>
-        </div>
-        <div class="sv-side">
           <div class="stack" id="sv-needs"></div>
-          <div id="sv-workflow"></div>
-          <div id="sv-children"></div>
-          <div id="sv-history"></div>
         </div>
         <button type="button" class="tl-jump" id="tl-jump" hidden>New activity <span class="jump-ico" aria-hidden="true"></span></button>
         <form class="composer" id="sv-composer">
