@@ -6,7 +6,9 @@
 // are write-only textareas.
 import { $, activeProject, act, agentById, api, byName, confirmBtn, desk, emptyEl, enc, h, icon, loadingEl, ls, K, plural, pollSoon, sigOf, store, timeEl, toast, wsName } from './core.js';
 
-export const connState = { list: [], loaded: false, loading: false, workspaceId: null, selected: null, detail: null, promise: null };
+export const connState = { list: [], loaded: false, loading: false, workspaceId: null, selected: null, detail: null, promise: null, grantNotice: null };
+
+const GITHUB_APPLICATIONS_URL = 'https://github.com/settings/applications';
 
 // The workspace id for a project folder path, or null when the path
 // is not a known workspace.
@@ -109,7 +111,17 @@ export function renderConnectionsPage() {
   const note = h('p', { class: 'hint' }, 'Secrets are stored in Krino’s local database, same protection as runtime secrets; no separate vault exists yet. Access tokens are minted per launch and never stored.');
   const cards = list.length ? list.map((c) => connectionCard(c)) : [emptyEl('branch', 'No GitHub connections yet.', activeProject() ? 'Connect one for this project, or clear the project filter to see them all.' : 'Connect a GitHub App or authorise with OAuth to let agents work in your repos.')];
   const detail = connState.selected ? connectionDetail(connState.selected) : null;
-  box.replaceChildren(head, note, ...(detail ? [detail] : []), h('div', { class: 'stack' }, cards));
+  const notice = connState.grantNotice ? grantNotice(connState.grantNotice) : null;
+  box.replaceChildren(head, ...(notice ? [notice] : []), note, ...(detail ? [detail] : []), h('div', { class: 'stack' }, cards));
+}
+
+// Shown after a revoke that Krino could not complete on GitHub: the
+// connection is gone locally, but the authorisation remains there.
+function grantNotice(notice) {
+  return h('div', { class: 'panel', role: 'status' },
+    h('p', null, `${notice.label} was revoked in Krino, but its GitHub authorisation could not be removed automatically. Remove it on GitHub: `,
+      h('a', { href: GITHUB_APPLICATIONS_URL, target: '_blank', rel: 'noopener noreferrer' }, 'GitHub authorised apps'), '.'),
+    h('button', { type: 'button', class: 'btn btn-sm btn-ghost', onclick: () => { connState.grantNotice = null; renderConnectionsPage(); } }, 'Dismiss'));
 }
 
 function connectionCard(c) {
@@ -174,6 +186,7 @@ function connectionDetail(id) {
             `${connectionLabel(c)} revoked. ${plural(agents.length, 'agent')} and ${plural(schedules.length, 'schedule')} lose access; runs already started keep the binding they ran under, but their next GitHub step will block.`);
           if (!res) return;
           connState.selected = null; connState.detail = null;
+          connState.grantNotice = res.manual_grant_removal ? { label: connectionLabel(c) } : null;
           await refreshConnections();
         },
       })));

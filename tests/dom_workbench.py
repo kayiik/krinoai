@@ -4281,6 +4281,27 @@ class ProjectOverviewTests(WorkbenchHarness):
         expect(rows.filter(has_text="Live one").get_by_role("button", name="Test")).to_have_count(1)
         expect(rows.filter(has_text="Live one")).not_to_contain_text("[object")
 
+    def test_revoke_that_cannot_reach_github_says_the_grant_must_be_removed_there(self):
+        self.desk["settings"].update(onboarding_state="applied", agent_seeding="starters")
+        live = {"auth_kind": "oauth", "repos": [], "workspace_id": 1, "id": "c1", "display_name": "Live one",
+                "status": "active", "last_verified_at": STAMP}
+        self.api_get["/api/connections"] = (200, {"connections": [live]})
+        self.api_get["/api/connections/c1"] = (200, {"connection": live, "agents": []})
+        self.api_get["/api/addons"] = (200, {"available": [], "addons": []})
+        self.api_post["/api/connections/c1"] = {"connection": {**live, "status": "revoked"}, "revoked": True,
+                                                "manual_grant_removal": True}
+        self.open("#/connections")
+        self.page.locator("#connections-list article.card").filter(has_text="Live one").get_by_role("button", name="Details").click()
+        self.page.get_by_role("button", name="Revoke").click()
+        self.page.get_by_role("button", name="Confirm revoke").click()
+        self.page.wait_for_timeout(200)
+        self.assertIn(("DELETE", "/api/connections/c1"), self.posts)
+        notice = self.page.get_by_role("status")
+        expect(notice).to_contain_text("could not be removed automatically")
+        expect(notice).to_contain_text("Remove it on GitHub")
+        expect(notice.get_by_role("link", name="GitHub authorised apps")).to_have_attribute(
+            "href", "https://github.com/settings/applications")
+
     def test_a_private_project_scopes_the_inbox_and_an_empty_project_explains_itself(self):
         folder = "/data/projects/6f1d"
         queued = self.task(40, "open", workspace=folder, auto=True)

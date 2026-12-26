@@ -23,19 +23,23 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Unroutable-by-design base for tests that reach GitHub without a
+/// mock: the connection is refused at once, so no test makes a live
+/// GitHub call.
+#[cfg(test)]
+const NO_MOCK_BASE: &str = "http://127.0.0.1:9";
+
 fn api_base() -> String {
     #[cfg(test)]
-    if let Some(base) = TEST_BASE.with(|b| b.borrow().clone()) {
-        return base;
-    }
+    return TEST_BASE.with(|b| b.borrow().clone()).unwrap_or_else(|| NO_MOCK_BASE.to_owned());
+    #[cfg(not(test))]
     GITHUB_API.to_owned()
 }
 
 fn oauth_url() -> String {
     #[cfg(test)]
-    if let Some(base) = TEST_BASE.with(|b| b.borrow().clone()) {
-        return format!("{base}/login/oauth/access_token");
-    }
+    return format!("{}/login/oauth/access_token", api_base());
+    #[cfg(not(test))]
     GITHUB_OAUTH.to_owned()
 }
 
@@ -239,6 +243,37 @@ pub fn exchange_oauth_code(
         ));
     }
     Ok(parsed)
+}
+
+/// Revoke an OAuth app grant: `DELETE /applications/{client_id}/grant`,
+/// authenticated with the app's client credentials. GitHub revokes
+/// every token issued under the grant, the refresh token included.
+pub fn revoke_oauth_grant(client_id: &str, client_secret: &str, access_token: &str) -> Result<()> {
+    let basic = base64::engine::general_purpose::STANDARD.encode(format!("{client_id}:{client_secret}"));
+    agent()
+        .delete(format!("{}/applications/{client_id}/grant", api_base()))
+        .header("Authorization", format!("Basic {basic}"))
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .header("User-Agent", "krino")
+        .force_send_body()
+        .send_json(json!({"access_token": access_token}))
+        .map_err(|e| github_http_error(e, "revoke the OAuth grant"))?;
+    Ok(())
+}
+
+/// Revoke a GitHub App installation token: `DELETE /installation/token`,
+/// authenticated with that token.
+pub fn revoke_installation_token(token: &str) -> Result<()> {
+    agent()
+        .delete(format!("{}/installation/token", api_base()))
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .header("User-Agent", "krino")
+        .call()
+        .map_err(|e| github_http_error(e, "revoke the installation token"))?;
+    Ok(())
 }
 
 /// One authenticated GET against api.github.com. `path` starts with `/`.
