@@ -4,8 +4,9 @@ import { composeText, hasPendingSend, sendWithUndo, syncSessionComposer } from '
 import { updateTitle } from './shell.js';
 import { WORK_COLS, boardStatus, earlierLinks, missionReport, progressLinks, WF_STATE, activityText, agentCard, currentStep, openTask, renderMailFeed, shownWorkflow, workflowCard, workflows } from './work.js';
 import { promoteControl, refreshPromoteSlots } from './promote.js';
-import { disclosure } from './components.js';
+import { disclosure, statusPill } from './components.js';
 import { COPY } from './copy.js';
+import { isAccepted, statusKindFor, taskItem } from './overview.js';
 
 // ---------- session view ----------
 
@@ -143,6 +144,8 @@ export class Timeline {
 
   append(el) {
     this.group = null;
+    // Only an agent message sets the speaker; anything else ends the run of agent text it belonged to.
+    this.speaker = null;
     // Identical system lines back to back (same words, same moment) show once with a count; every event stays in the data.
     const prev = this.list.lastElementChild;
     if (this.rows && prev && /^tl-(note|run err)\b/.test(el.className) && prev.className === el.className
@@ -181,8 +184,15 @@ export class Timeline {
   addStep(group, toolEl) {
     group.count++;
     group.el.appendChild(toolEl);
-    const n = group.count;
-    group.summary.textContent = assistantConversation(sv.id) ? `What I did (${plural(n, 'step')})` : `What the agent did (${plural(n, 'step')})`;
+    this.paintSteps(group);
+  }
+
+  // One muted line per turn: "Working · 3 steps" while it runs, "Worked for 12s · 3 steps" once it has finished.
+  paintSteps(group) {
+    const steps = plural(group.count, 'step');
+    const verb = !group.done ? 'Working' : group.ok ? `Worked${group.took ? ` for ${group.took}` : ''}` : 'Stopped';
+    group.summary.textContent = `${verb} · ${steps}`;
+    group.summary.className = group.done && group.ok ? 'tl-run ok' : '';
   }
 
   apply(raw) {
@@ -239,13 +249,16 @@ export class Timeline {
     const role = ev.role || 'assistant';
     const body = h('div');
     const operator = role === 'user' || role === 'operator';
-    const agent = assistantConversation(sv.id) ? assistantName() : 'Agent';
-    const el = h('div', { class: operator ? 'tl-msg prompt' : 'tl-msg assistant streaming' },
-      h('div', { class: 'tl-msg-head' }, icon(operator ? 'user' : assistantConversation(sv.id) ? 'sparkle' : 'bot', 'ico-sm'), h('span', { class: 'who' }, operator ? 'You' : agent), clockEl(ev.at), ev.type === 'TEXT_MESSAGE_START' ? promoteControl(sv.id, ev.id, () => this.msgs.get(id)?.text || '') : null),
-      body);
+    const agent = assistantConversation(sv.id) ? assistantName() : agentLabel(sv.detail?.session || sessionById(sv.id)) || 'Agent';
+    // Your words are a bubble with no header. Agent text is plain; its speaker shows only when the speaker changes.
+    const grouped = !operator && this.speaker === agent;
+    const head = operator ? null : grouped ? null : h('div', { class: 'tl-msg-head' }, h('span', { class: 'who' }, agent), clockEl(ev.at));
+    const promote = ev.type === 'TEXT_MESSAGE_START' ? promoteControl(sv.id, ev.id, () => this.msgs.get(id)?.text || '') : null;
+    const el = h('div', { class: operator ? 'tl-msg prompt' : 'tl-msg assistant streaming' }, head, body, promote);
     m = { id, el, body, text: '', done: false };
     this.msgs.set(id, m);
     this.append(el);
+    this.speaker = operator ? null : agent;
     return m;
   }
 
@@ -319,11 +332,15 @@ export class Timeline {
     }
   }
 
+  // A turn starts silently: its steps and its one result line carry the timing.
   runStarted(ev) {
     const runId = String(ev.runId ?? ev.run_id ?? '');
     this.runs.set(runId, toMs(ev.at));
-    const kind = this.runKinds.get(runId);
-    this.append(h('div', { class: 'tl-run' }, h('span', { class: 'lab' }, icon('play', 'ico-xs'), h('b', null, 'Started'), kind ? ` · ${RUN_KIND[kind] || kind}` : '', ev.at ? ` · ${clock(ev.at)}` : '')));
+  }
+
+  // The failed turn's Retry is the existing resume action; it is refused while the agent is running.
+  retryControl() {
+    return h('button', { type: 'button', class: 'linkish tl-retry', onclick: (e) => retryTurn(e.currentTarget) }, 'Retry');
   }
 
   runFinished(ev) {
@@ -336,27 +353,38 @@ export class Timeline {
     this.endTools(runId);
     let usage = '';
     if (result.usage && typeof result.usage === 'object') usage = Object.entries(result.usage).map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : v}`).join(', ');
-    const lab = h('span', { class: 'lab' }, icon(ok ? 'check' : 'alert', 'ico-xs'), h('b', null, ok ? 'Worked' : 'Couldn’t finish'), ok ? '' : ' · The agent stopped before finishing', took ? ` · ${took}` : '', ev.at ? ` · ${clock(ev.at)}` : '');
-    if (ok) { this.append(h('div', { class: 'tl-run ok', title: usage || null }, lab)); return; }
-    // A failed run keeps its real exit code and error one click away, where a keyboard or a touch can reach them.
+    const group = runId ? this.turnGroups.get(runId) : null;
+    if (group) { Object.assign(group, { done: true, ok, took }); this.paintSteps(group); }
+    if (ok) {
+      if (!group) this.append(h('div', { class: 'tl-run ok', title: usage || null }, h('span', { class: 'lab' }, icon('check', 'ico-xs'), h('b', null, `Worked${took ? ` for ${took}` : ''}`))));
+      return;
+    }
+    // A failed run keeps its real exit code and error one click away. The reason is never invented: only what was recorded.
     const error = [result.error, ev.error, result.stderr].find((x) => typeof x === 'string' && x.trim());
     const facts = [code != null ? `Exit code ${code}` : '', error ? error.trim() : '', usage].filter(Boolean);
-    this.append(h('div', { class: 'tl-run err' }, lab,
-      facts.length ? disclosure(`run:${sv.detail?.session?.id || ''}:${runId}`, COPY.details, h('pre', { class: 'tl-run-detail' }, facts.join('\n'))) : null));
+    this.append(h('div', { class: 'tl-run err' },
+      h('span', { class: 'lab' }, icon('alert', 'ico-xs'), h('b', null, COPY.stoppedEarly)),
+      facts.length ? disclosure(`run:${sv.detail?.session?.id || ''}:${runId}`, COPY.details, h('pre', { class: 'tl-run-detail' }, facts.join('\n'))) : null,
+      this.retryControl()));
   }
 
   runError(ev) {
     const runId = String(ev.runId ?? ev.run_id ?? '');
     this.endTools(runId);
-    this.append(h('div', { class: 'tl-run err', title: ev.message || '' },
-      h('span', { class: 'lab' }, icon('alert', 'ico-xs'), h('b', null, 'Run failed'), ev.message ? ` · ${truncate(ev.message, 180)}` : '', ev.at ? ` · ${clock(ev.at)}` : '')));
+    const group = runId ? this.turnGroups.get(runId) : null;
+    if (group) { Object.assign(group, { done: true, ok: false }); this.paintSteps(group); }
+    const message = typeof ev.message === 'string' ? ev.message.trim() : '';
+    this.append(h('div', { class: 'tl-run err' },
+      h('span', { class: 'lab' }, icon('alert', 'ico-xs'), h('b', null, COPY.stoppedEarly)),
+      message ? disclosure(`runerr:${sv.detail?.session?.id || ''}:${runId}`, COPY.details, h('pre', { class: 'tl-run-detail' }, message)) : null,
+      this.retryControl()));
   }
 
   prompt(ev) {
     const v = ev.value && typeof ev.value === 'object' ? ev.value : { text: ev.value };
     const kind = v.kind || 'prompt';
     const text = typeof v.text === 'string' ? v.text : JSON.stringify(v.text ?? '');
-    // Your words already show as a "You" bubble when you sent them; their delivery is a short note.
+    // Your words already show as a bubble when you sent them; their delivery is a short note.
     const said = this.lastSaid;
     if (said && (kind === 'message' || kind === 'start') && text.includes(said)) {
       this.lastSaid = '';
@@ -366,20 +394,17 @@ export class Timeline {
     const session = sv.detail?.session;
     const direct = kind === 'start' && !!session && session.task_id == null && !session.schedule_id;
     const fromYou = OPERATOR_KINDS.has(kind) || direct;
-    this.append(h('div', { class: fromYou ? 'tl-msg prompt' : 'tl-msg prompt sys' },
-      h('div', { class: 'tl-msg-head' }, icon(fromYou ? 'user' : 'logo', 'ico-sm'), h('span', { class: 'who' }, direct ? 'Your prompt' : promptKindLabel(kind) || cap(String(kind).replace(/_/g, ' '))), h('span', { class: 'faint' }, fromYou ? '' : names().product), clockEl(ev.at)),
-
-      // A prompt Krino generated (mission brief, resume, routine) is context: it stays one click away, closed by default.
-      fromYou ? expandable(md(text), `prompt:${ev.id ?? this.rows}`, isLong(text, 10, 900))
-        : h('details', { class: 'tl-prompt-more' }, h('summary', null, 'Show the full prompt'), md(text))));
+    // A prompt Krino generated is not part of the conversation. "View original request" in the title menu shows it.
+    if (!fromYou) return;
+    this.append(h('div', { class: 'tl-msg prompt' }, expandable(md(text), `prompt:${ev.id ?? this.rows}`, isLong(text, 10, 900))));
   }
 
   said(ev, text) {
     this.lastSaid = String(text ?? '').trim();
     if (!this.lastSaid) return;
     this.append(h('div', { class: 'tl-msg prompt' },
-      h('div', { class: 'tl-msg-head' }, icon('user', 'ico-sm'), h('span', { class: 'who' }, 'You'), clockEl(ev.at), promoteControl(sv.id, ev.id, () => text)),
-      expandable(md(this.lastSaid), `said:${ev.id ?? this.rows}`, isLong(this.lastSaid, 10, 900))));
+      expandable(md(this.lastSaid), `said:${ev.id ?? this.rows}`, isLong(this.lastSaid, 10, 900)),
+      promoteControl(sv.id, ev.id, () => text)));
   }
 
   snapshot(ev) {
@@ -458,6 +483,8 @@ export function enterSession(id) {
     el.replaceChildren();
     el.dataset.sig = '';
   }
+  $('#sv-original').hidden = true;
+  $('#sv-original').replaceChildren();
   $('#sv-head').appendChild(loadingEl('Loading conversation…'));
   $('#sv-msg').value = getDraft(`msg:${id}`) || '';
   setLive('connecting');
@@ -635,12 +662,14 @@ export function renderSession() {
   refreshPromoteSlots();
   renderHistory();
   renderRuns();
+  // The hint is read by screen readers only; the visible composer carries no helper text.
   const hint = $('#sv-msg-hint');
   const hintText = s.state === 'running' ? 'Delivered with its next tool call, or when its turn ends. Ctrl+Enter sends.'
     : s.state === 'stopped' ? 'The conversation is stopped. Your message is delivered when it resumes.'
       : `Resumes ${assistant ? 'the assistant' : 'the agent'} with your message. Ctrl+Enter sends.`;
   if (hint.textContent !== hintText) hint.textContent = hintText;
-  $('#sv-msg').placeholder = assistant ? `Ask ${assistantName()}…` : `Message ${s.name || 'the agent'}`;
+  const replyTo = assistant ? assistantName() : agentLabel(s) || 'the agent';
+  $('#sv-msg').placeholder = `Reply to ${replyTo}…`;
 
   const composerSession = { ...s, ...(sv.detail?.session || {}) };
   if (Array.isArray(deskSession?.queued_messages)) {
@@ -658,6 +687,13 @@ export function renderSession() {
   }
 }
 
+// Retry for a failed turn is the same resume action as the title's Resume; it waits while the agent is running.
+function retryTurn(btn) {
+  const id = sv.id;
+  if (!id || sv.detail?.session?.state === 'running') return;
+  act(btn, () => api('POST', `/api/sessions/${enc(id)}/resume`, {}), 'Resuming the agent');
+}
+
 // The old conversation stays as history. Only a page still on it follows to the new one: the
 // answer is dropped when the connection changed (`act`) or the operator has gone elsewhere.
 async function startFreshConversation(btn, from) {
@@ -668,6 +704,41 @@ async function startFreshConversation(btn, from) {
   if (route.view === 'session' && route.id === from) location.hash = `#/session/${enc(res.session_id)}`;
 }
 
+// The original request is the prompt Krino generated for a mission. It stays out of the transcript and
+// is reachable from the overflow menu only.
+function originalRequest() {
+  const ev = (sv.detail?.events || []).map((e) => (e?.data && typeof e.data === 'object' && !Array.isArray(e.data) ? { ...e.data, ...e } : e))
+    .find((e) => e.name === 'krino.prompt' && e.value?.kind === 'start' && typeof e.value?.text === 'string' && e.value.text.trim());
+  return ev ? ev.value.text : null;
+}
+
+function toggleOriginal(text) {
+  const box = $('#sv-original');
+  if (!box.hidden) { box.hidden = true; return; }
+  box.replaceChildren(
+    h('div', { class: 'sv-original-head' }, h('strong', null, COPY.originalRequest), h('span', { class: 'muted' }, ' · generated by Krino'),
+      h('button', { type: 'button', class: 'icon-btn', 'aria-label': 'Close the original request', onclick: () => { box.hidden = true; } })),
+    h('pre', { class: 'pre sv-original-text' }, text));
+  box.hidden = false;
+}
+
+function showTechnical() {
+  const details = $('#sv-technical');
+  details.open = true;
+  details.scrollIntoView({ block: 'nearest' });
+}
+
+// The status of the conversation itself: a mission uses the one shared mapping, a bare conversation its state.
+function sessionStatus(s, task) {
+  if (task) return statusKindFor(task, taskItem(task));
+  if (s.state === 'running') return 'working';
+  if (s.state === 'needs_you' || s.waiting) return 'needs';
+  if (s.state === 'stopped') return 'blocked';
+  return null;
+}
+
+// The title row carries the name, one status pill, one primary action (Stop while working, Resume otherwise)
+// and the overflow menu. Goal, facts and activity sit under it as quiet lines.
 export function renderSessionHead(s) {
   const box = $('#sv-head');
   const task = sessionMission(s);
@@ -682,20 +753,22 @@ export function renderSessionHead(s) {
     const kind = needKind(n);
     return kind === 'questions' || kind === 'settled' || kind === 'approval' || kind === 'watch_budget' || kind === 'message_budget';
   });
-  const status = task && (task.status === 'cancelled' ? 'Cancelled' : WORK_COLS.find((c) => c.id === boardStatus(task)).title);
+  const status = sessionStatus(s, task);
+  const original = originalRequest();
   const tierSpec = [s.model, task?.model].find((v) => v?.startsWith('tier:'));
   const tier = tierSpec?.slice(5);
   const model = tier && (!s.model || s.model === tierSpec) ? runtimeTiers(s.tool)?.[tier] : s.model;
   // The Inbox card shows the attention message; the banner covers a desk without one.
   const attCard = (desk().needs_you || []).some((n) => n.session_id === s.id && needKind(n) === 'attention');
   const sig = sigOf(s.name, s.state, s.waiting, s.activity, s.activity_at, s.draining, s.quarantine_reason, s.workspace, s.project, s.project_id, s.tool, s.model, s.permissions, s.origin, att, attCard,
-    task && [task.code, task.title, task.status, status], model, tier, currentAssistant, hasPendingSend(s.id), parent && [parent.id, parent.name], sched && sched.name, s.runs, wsName(s.workspace),
+    task && [task.code, task.title, task.status, task.done_when, status], model, tier, currentAssistant, hasPendingSend(s.id), parent && [parent.id, parent.name], sched && sched.name, s.runs, wsName(s.workspace),
     s.agent_id, s.agent_name, s.message_budget, s.message_budget_scope, assistant, assistant && assistantName(),
-    assistant && [s.pending, (s.queued_messages || []).length, archived, pendingDecision]);
+    assistant && [s.pending, (s.queued_messages || []).length, archived, pendingDecision], original, (sv.detail?.runs || []).length, (sv.detail?.messages || []).length);
   if (box.dataset.sig === sig || busy(box)) return;
   box.dataset.sig = sig;
   const { code, name } = splitName(s, task);
-  sv.title = assistant ? assistantName() : task?.title || name;
+  const heading = assistant ? assistantName() : task?.title || name;
+  sv.title = heading;
   updateTitle();
   const facts = [];
   const agent = agentLabel(s);
@@ -710,12 +783,13 @@ export function renderSessionHead(s) {
   facts.push(h('span', { class: `chip${s.permissions === 'autopilot' ? ' chip-warn' : ''}` }, icon('shield', 'ico-xs'), permLabel(s.permissions || 'guarded')));
   if (parent) facts.push(h('a', { class: 'chip', href: `#/session/${enc(parent.id)}` }, icon('arrowL', 'ico-xs'), `Started by ${truncate(sessionTitle(parent) || 'parent', 40)}`));
   if (sched) facts.push(h('span', { class: 'chip' }, icon('calendar', 'ico-xs'), sched.name));
-  if (s.origin === 'wired') facts.push(h('span', { class: 'chip chip-outline',   title: `Started by you outside ${names().product}` }, 'wired'));
-
+  if (s.origin === 'wired') facts.push(h('span', { class: 'chip chip-outline', title: `Started by you outside ${names().product}` }, 'wired'));
   if (typeof s.runs === 'number') facts.push(h('span', { class: 'chip chip-outline' }, plural(s.runs, 'turn')));
-  const msgBtn = h('button', { type: 'button', class: 'btn btn-sm', onclick: () => { const ta = $('#sv-msg'); ta.focus(); ta.scrollIntoView({ block: 'nearest' }); } }, icon('message'), 'Message');
+
   const resume = h('button', { type: 'button', class: 'btn btn-sm', disabled: s.state === 'running', title: s.state === 'running' ? 'Already running' : 'Resume the native conversation' }, icon('resume'), 'Resume');
   resume.addEventListener('click', () => act(resume, () => api('POST', `/api/sessions/${enc(s.id)}/resume`, {}), 'Resuming the agent'));
+  // Stop is the primary action while the agent works; Resume is the primary action otherwise.
+  const primary = s.state === 'running' ? stopBtn(s.id, 'btn btn-sm', true, 'Stop') : resume;
   const freshBlock = !currentAssistant ? null
     : hasPendingSend(s.id) ? 'Send or undo the waiting message first.'
     : archived ? `${assistantName()} is turned off.`
@@ -724,50 +798,49 @@ export function renderSessionHead(s) {
     : s.state === 'needs_you' || s.waiting ? `${assistantName()} is waiting for you. Answer in Inbox first.`
     : s.attention || pendingDecision ? 'There is a decision waiting in Inbox.'
     : s.runs === 0 ? 'This conversation is already fresh.' : null;
-  const history = currentAssistant ? h('div', {class:'sv-history-links'}) : null;
-  const fresh = currentAssistant ? h('button', { type: 'button', class: 'btn btn-sm', disabled: !!freshBlock,
-    title: freshBlock || 'Start a new conversation. The current one stays under Earlier conversations.' }, 'Start a fresh conversation') : null;
+  const history = currentAssistant ? h('div', { class: 'sv-history-links' }) : null;
+  // Only valid actions are offered: a fresh conversation only when one can start, Stop only while working (above).
+  const fresh = currentAssistant && !freshBlock ? h('button', { type: 'button', class: 'btn btn-sm',
+    title: 'Start a new conversation. The current one stays under Earlier conversations.' }, 'Start a fresh conversation') : null;
   if (fresh) fresh.addEventListener('click', () => startFreshConversation(fresh, s.id));
+  const hasTechnical = !!((sv.detail?.runs || []).length || (sv.detail?.messages || []).length);
   const menu = h('details', { class: 'sv-menu' },
     h('summary', { class: 'btn btn-sm', 'aria-label': 'More actions', title: 'More actions' }, '⋯'),
     h('div', { class: 'more-list sv-menu-list' },
+      original ? h('button', { type: 'button', class: 'btn btn-sm', 'data-menu': 'original', onclick: () => toggleOriginal(original) }, 'View original request') : null,
       terminalBtn(s.id, 'btn btn-sm', 'Open in terminal'),
-      !assistant && s.state !== 'stopped' ? stopBtn(s.id, 'btn btn-sm', true, 'Stop the current turn') : null,
-      task && !['done', 'cancelled'].includes(task.status) ? cancelMissionBtn(task.id, task.id, 'mission') : null,
+      task && task.status !== 'cancelled' && !isAccepted(task) ? cancelMissionBtn(task.id, task.id, 'mission') : null,
+      att && att.message ? clearAttentionBtn(s.id, 'Clear attention') : null,
+      hasTechnical ? h('button', { type: 'button', class: 'btn btn-sm', 'data-menu': 'technical', onclick: showTechnical }, 'Technical details') : null,
       fresh,
       history ? h('div', { class: 'sv-history' }, h('p', { class: 'sv-sub' }, 'Earlier conversations'), history) : null));
   if (history) menu.addEventListener('toggle', () => { if (menu.open) void earlierLinks(history); });
-  const actions = assistant
-    ? h('div', { class: 'sv-actions' }, resume, s.state !== 'stopped' ? stopBtn(s.id) : null, att && att.message ? clearAttentionBtn(s.id, 'Clear attention') : null, menu)
-    : h('div', { class: 'sv-actions' }, msgBtn, resume, menu,
-      att && att.message ? clearAttentionBtn(s.id, 'Clear attention') : null);
-  const card = h('div', { class: `card sv-head${assistant ? ' sv-assistant' : ''}` },
-    assistant
-      ? h('div', { class: 'grow sv-who' },
-        h('span', { class: 'avatar builtin lg', 'aria-hidden': 'true' }, icon('sparkle')),
-        h('div', { class: 'sv-who-text' },
-           h('h1', null, assistantName()),
-          h('p', { class: 'sv-sub' }, `${currentAssistant ? 'Your assistant' : 'Earlier assistant conversation'} · ${ASSISTANT_STATE[s.state] || 'ready'}`)),
-        h('span', { class: 'chip' }, icon('cpu', 'ico-xs'), `${toolLabel(s.tool) || TOOL_LABEL[s.tool] || cap(s.tool || 'agent')} · ${s.model || 'default model'}`))
-      : h('div', { class: 'grow' },
-        h('div', { class: 'sv-title' }, code ? h('button', { class: 'chip chip-code', title: 'Mission details', onclick: () => openTask(task.id) }, code) : null,
-          h('h1', null, task?.title || name), task ? h('span', { class: 'badge' }, status) : stateBadge(s)),
-        h('div', { class: 'sv-facts' }, facts)),
-    actions);
 
+  const titleRow = h('div', { class: 'sv-titlebar' },
+    h('div', { class: 'sv-title' },
+      code ? h('button', { class: 'chip chip-code', title: 'Mission details', onclick: () => openTask(task.id) }, code) : null,
+      h('h1', null, heading)),
+    status ? statusPill(status) : null,
+    h('div', { class: 'sv-actions' }, primary, menu));
+  const lines = [titleRow];
+  if (assistant) {
+    lines.push(h('p', { class: 'sv-sub' }, `${currentAssistant ? 'Your assistant' : 'Earlier assistant conversation'} · ${ASSISTANT_STATE[s.state] || 'ready'}`));
+  }
+  if (task?.done_when) lines.push(h('p', { class: 'sv-goal' }, h('span', { class: 'muted' }, `${COPY.goal}: `), task.done_when));
+  if (facts.length) lines.push(h('div', { class: 'sv-facts' }, facts));
   if (att && att.message && !attCard) {
     const url = safeUrl(att.url);
-    card.appendChild(h('div', { class: 'sv-attention', role: 'note' }, icon('bell'), h('div', { class: 'grow' }, md(att.message)),
+    lines.push(h('div', { class: 'sv-attention', role: 'note' }, icon('bell'), h('div', { class: 'grow' }, md(att.message)),
       url ? h('a', { class: 'btn btn-sm', href: url, target: '_blank', rel: 'noopener noreferrer' }, icon('external'), `Open ${hostOf(url)}`) : null));
   }
   // The mission can be cancelled while the agent's own stop was never confirmed: say so, and offer the retry.
   if (s.remote_stop) {
-    card.appendChild(h('div', { class: 'sv-attention', role: 'note', 'data-remote-stop': '' }, icon('bell'),
+    lines.push(h('div', { class: 'sv-attention', role: 'note', 'data-remote-stop': '' }, icon('bell'),
       h('div', { class: 'grow' }, 'The agent has not confirmed that it stopped, so it may still be running, and this session cannot take new work. Retry stop resends the request only while Krino still holds the connection; after a restart it cannot, and the way on is to reassign the mission or start a fresh conversation.'),
       stopBtn(s.id, 'btn btn-sm', true, 'Retry stop')));
   }
-  card.appendChild(h('div', { class: 'sv-activity' }, h('span', { class: 'act', title: activityText(s) }, activityText(s)), timeEl(s.activity_at || s.updated_at)));
-  box.replaceChildren(card);
+  lines.push(h('div', { class: 'sv-activity' }, h('span', { class: 'act', title: activityText(s) }, activityText(s)), timeEl(s.activity_at || s.updated_at)));
+  box.replaceChildren(h('div', { class: `sv-head-inner${assistant ? ' sv-assistant' : ''}` }, ...lines));
 }
 
 export function renderWorkflowPanel(s) {
@@ -780,13 +853,15 @@ export function renderWorkflowPanel(s) {
     if (busy(box) || !setSig(box, sigOf(task.id, task.done_when, report, prior, children))) return;
     const panel = (title, body) => h('section', { class: 'card panel' },
       h('div', { class: 'panel-head' }, h('h2', null, title)), body);
+    // Only what exists is shown: the goal is already a line under the title, and an empty section is not rendered.
     const links = report ? progressLinks(report) : [];
-    box.replaceChildren(panel('Progress', report ? workflowCard(report, `wf:${s.id}:${report.workflowId}`, true, false) : 'No progress reported yet.'),
-      panel('Links', links.length ? h('div', { class: 'wf-links' }, links) : 'No links reported yet.'),
-      panel('Goal', task.done_when ? md(task.done_when) : 'No completion criteria set.'),
-      ...(prior.length ? [details(`wf:${s.id}:past-owner`,false,'earlier','Earlier progress in this conversation',
-        prior.map(w => workflowCard(w,`wf:${s.id}:${w.workflowId}`,true,false)))] : []),
-      ...(children.length ? [panel('Sub-missions', children.map((t) => h('button', { class: 'btn btn-sm', onclick: () => openTask(t.id) }, `${t.code} ${t.title}`)))] : []));
+    box.replaceChildren(...[
+      report ? panel('Progress', workflowCard(report, `wf:${s.id}:${report.workflowId}`, true, false)) : null,
+      links.length ? panel('Links', h('div', { class: 'wf-links' }, links)) : null,
+      prior.length ? details(`wf:${s.id}:past-owner`, false, 'earlier', 'Earlier progress in this conversation',
+        prior.map((w) => workflowCard(w, `wf:${s.id}:${w.workflowId}`, true, false))) : null,
+      children.length ? panel('Sub-missions', children.map((t) => h('button', { class: 'btn btn-sm', onclick: () => openTask(t.id) }, `${t.code} ${t.title}`))) : null,
+    ].filter(Boolean));
     return;
   }
   const { current, all } = workflows(s.workflow);
@@ -893,15 +968,26 @@ export function renderRuns() {
 
 export function setupComposer() {
   document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && !$('#sv-pill-pop').hidden) {
+      $('#sv-pill-pop').hidden = true;
+      $('#sv-pill').setAttribute('aria-expanded', 'false');
+      $('#sv-pill').focus();
+    }
     const menu = $('#sv-head .sv-menu[open]');
     if (event.key === 'Escape' && menu) {
       menu.open = false;
       menu.querySelector('summary').focus();
     }
   });
+  // Picking an action closes the title menu; a click elsewhere closes it and the composer pill's popover.
+  const pill = $('#sv-pill');
+  const pop = $('#sv-pill-pop');
+  const setPill = (open) => { pop.hidden = !open; pill.setAttribute('aria-expanded', String(open)); };
+  pill.addEventListener('click', () => setPill(pop.hidden));
   document.addEventListener('click', (event) => {
     const menu = $('#sv-head .sv-menu[open]');
-    if (menu && !menu.contains(event.target)) menu.open = false;
+    if (menu && (!menu.contains(event.target) || event.target.closest('.sv-menu-list button'))) menu.open = false;
+    if (!pop.hidden && !pop.contains(event.target) && event.target !== pill) setPill(false);
   });
   const form = $('#sv-composer');
   const ta = $('#sv-msg');
@@ -917,8 +1003,19 @@ export function setupComposer() {
     const s = sv.id && sessionById(sv.id);
     if (s) renderSessionHead(s);
   });
-  ta.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); form.requestSubmit(); } });
-  ta.addEventListener('input', () => { if (sv.id) setDraft(`msg:${sv.id}`, ta.value); });
+  // Ctrl/Cmd+Enter always sends. Enter inserts a new line unless the person chose Enter-to-send in the pill's popover.
+  const enterSends = $('#sv-enter-sends');
+  enterSends.checked = ls.get(K.enterSends, false) === true;
+  enterSends.addEventListener('change', () => ls.set(K.enterSends, enterSends.checked));
+  ta.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.key !== 'Enter') return;
+    if (e.ctrlKey || e.metaKey || (enterSends.checked && !e.shiftKey && !e.altKey)) {
+      e.preventDefault();
+      form.requestSubmit();
+    }
+  });
+  ta.addEventListener('input', () => { if (sv.id) setDraft(`msg:${sv.id}`, ta.value); autoGrow(ta, 200); });
+  form.addEventListener('submit', () => setTimeout(() => autoGrow(ta, 200), 0));
   const hide = $('#tl-hide-tools');
   hide.checked = !!ls.get(K.hideTools, false);
   const apply = () => $('.sv-timeline').classList.toggle('hide-tools', hide.checked);

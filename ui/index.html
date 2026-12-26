@@ -594,6 +594,7 @@
       <div id="assistant-error"></div>
     </section>
     <div id="sv-head"></div>
+    <div id="sv-original" hidden></div>
     <div class="sv-grid">
       <section class="sv-timeline" aria-label="Timeline">
         <div class="tl-head">
@@ -605,27 +606,34 @@
         <div class="tl-scroll" id="tl-scroll" tabindex="0" aria-label="Session events">
           <div class="tl-list" id="tl-list" role="log" aria-live="off"></div>
         </div>
+        <div class="sv-side">
+          <div class="stack" id="sv-needs"></div>
+          <div id="sv-workflow"></div>
+          <div id="sv-children"></div>
+          <div id="sv-history"></div>
+        </div>
         <button type="button" class="tl-jump" id="tl-jump" hidden>New activity <span class="jump-ico" aria-hidden="true"></span></button>
         <form class="composer" id="sv-composer">
           <label class="sr-only" for="sv-msg">Message the agent</label>
-          <textarea id="sv-msg" rows="2" placeholder="Message the agent"></textarea>
-          <div class="composer-row">
-            <span class="composer-hint" id="sv-msg-hint"></span>
-            <button type="submit" class="btn btn-primary btn-sm" id="sv-send">Send</button>
+          <div class="composer-box">
+            <textarea id="sv-msg" rows="1" placeholder="Reply to the agent…" aria-describedby="sv-msg-hint"></textarea>
+            <div class="composer-row">
+              <button type="button" class="composer-pill" id="sv-pill" aria-haspopup="true" aria-expanded="false" aria-controls="sv-pill-pop"></button>
+              <button type="submit" class="composer-send" id="sv-send" aria-label="Send" title="Send (Ctrl+Enter)"><span class="composer-send-ico" aria-hidden="true"></span></button>
+            </div>
+          </div>
+          <p class="sr-only" id="sv-msg-hint"></p>
+          <div class="composer-pop" id="sv-pill-pop" hidden>
+            <div data-runtime-pills></div>
+            <label class="check check-sm composer-pref"><input type="checkbox" id="sv-enter-sends"> <span>Enter sends (Shift+Enter for a new line)</span></label>
           </div>
         </form>
       </section>
-      <div class="sv-side">
-        <div class="stack" id="sv-needs"></div>
-        <div id="sv-workflow"></div>
-        <div id="sv-children"></div>
-        <div id="sv-history"></div>
-        <details class="card panel technical" data-technical id="sv-technical">
-          <summary>Technical details</summary>
-          <div id="sv-messages"></div>
-          <div id="sv-runs"></div>
-        </details>
-      </div>
+      <details class="sv-technical" data-technical id="sv-technical">
+        <summary>Details</summary>
+        <div id="sv-messages"></div>
+        <div id="sv-runs"></div>
+      </details>
     </div>
   </div>
 </main>

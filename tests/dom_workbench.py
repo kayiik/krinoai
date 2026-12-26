@@ -4879,15 +4879,11 @@ class PromoteTests(WorkbenchHarness):
              "value": {"kind": "mission", "text": "Mission T-7: Pick\nProject folder: C:\\w\\private-path"}},
             self.message(41, "Status?")]
         self.open("#/session/work")
-        prompt = self.page.locator("#tl-list .tl-msg.prompt.sys")
-        expect(prompt).to_have_count(1)
-        disclosure = prompt.locator("details.tl-prompt-more")
-        self.assertFalse(disclosure.evaluate("(e) => e.open"))
+        # A generated prompt is not part of the transcript now; "View original request" in the title menu shows it.
+        expect(self.page.locator("#tl-list .tl-msg.prompt.sys")).to_have_count(0)
         self.assertNotIn("private-path", self.page.locator("#tl-list").inner_text())
-        expect(self.page.locator("#tl-list .tl-msg.prompt:not(.sys)")).to_contain_text("Status?")
-        expect(self.page.locator("#tl-list .tl-msg.prompt:not(.sys)").first).to_be_visible()
-        disclosure.locator("summary").click()
-        expect(disclosure).to_contain_text("Project folder: C:\\w\\private-path")
+        expect(self.page.locator("#tl-list .tl-msg.prompt")).to_contain_text("Status?")
+        expect(self.page.locator("#tl-list .tl-msg.prompt").first).to_be_visible()
 
     def test_make_an_item_opens_an_editable_planned_draft_and_runs_nothing_until_saved(self):
         self.api_post[self.url(1, 11)] = {"task": self.item(20, "C:\\w", "chat", 11), "created": True}
@@ -5732,6 +5728,147 @@ class FoundationsTests(WorkbenchHarness):
         }""")
         self.assertEqual(words, ["Needs you", "Working", "Queued", "Blocked", "Ready for review", "Planned",
                                  "Failed", "Accepted", "Cancelled", "Planned"])
+
+
+class SessionChatTests(WorkbenchHarness):
+    """The conversation screen: one column, a plain transcript, a rounded composer and a title menu of valid actions."""
+
+    def send_after_undo_window(self, action):
+        with self.page.expect_response("**/api/assistant/message", timeout=10000):
+            action()
+        expect(self.page.locator("#pending-sends .toast")).to_have_count(0, timeout=10000)
+
+    def add_mission_session(self, state="idle"):
+        # A finished mission waiting for review: status done, not yet accepted.
+        self.desk["tasks"].append({"id": 9, "code": "T-9", "title": "Nine", "status": "done", "workspace": "C:\\w",
+                                   "done_when": "The checklist is written", "result": "Checklist written"})
+        self.desk["sessions"].append({"id": "m1", "agent_id": "writer", "agent_name": "Writer", "name": "T-9 Nine",
+                                      "task_id": 9, "state": state, "permissions": "guarded", "status": "idle"})
+        self.session_events["m1"] = [
+            {"id": 1, "type": "CUSTOM", "name": "krino.prompt", "value": {"kind": "start", "text": "Mission T-7: Seven. Done when: it is checked."}, "at": STAMP}]
+
+    def run_events(self, result, session="asst"):
+        self.session_events[session] = [
+            {"id": 1, "type": "RUN_STARTED", "runId": "r1", "at": STAMP},
+            {"id": 2, "type": "RUN_FINISHED", "runId": "r1", "at": STAMP, "result": result}]
+
+    def test_ctrl_enter_sends_and_plain_enter_inserts_a_newline_by_default(self):
+        self.open("#/session/asst")
+        composer = self.page.locator("#sv-msg")
+        composer.fill("First line")
+        composer.press("Enter")
+        expect(composer).to_have_value("First line\n")
+        self.assertFalse(any(method == "POST" and path == "/api/assistant/message" for method, path in self.posts))
+        composer.press("End")
+        self.send_after_undo_window(lambda: composer.press("Control+Enter"))
+        self.assertIn(("POST", "/api/assistant/message"), self.posts)
+
+    def test_meta_enter_also_sends(self):
+        self.open("#/session/asst")
+        composer = self.page.locator("#sv-msg")
+        composer.fill("Sent from a Mac keyboard")
+        self.send_after_undo_window(lambda: composer.press("Meta+Enter"))
+        self.assertIn(("POST", "/api/assistant/message"), self.posts)
+
+    def test_enter_sends_only_behind_the_preference_and_shift_enter_still_breaks_the_line(self):
+        self.open("#/session/asst")
+        composer = self.page.locator("#sv-msg")
+        self.page.locator("#sv-pill").click()
+        expect(self.page.locator("#sv-pill-pop")).to_be_visible()
+        self.page.locator("#sv-enter-sends").check()
+        composer.fill("Line one")
+        composer.press("Shift+Enter")
+        expect(composer).to_have_value("Line one\n")
+        self.assertFalse(any(path == "/api/assistant/message" for _, path in self.posts))
+        composer.fill("Send by Enter")
+        self.send_after_undo_window(lambda: composer.press("Enter"))
+        self.assertIn(("POST", "/api/assistant/message"), self.posts)
+
+    def test_composer_pill_names_agent_and_permission_and_opens_the_runtime_popover(self):
+        self.open("#/session/asst")
+        pill = self.page.locator("#sv-pill")
+        expect(pill).to_contain_text("Guarded")
+        pop = self.page.locator("#sv-pill-pop")
+        expect(pop).to_be_hidden()
+        pill.click()
+        expect(pop).to_be_visible()
+        expect(pop).to_contain_text("Permission")
+        expect(pop.get_by_role("button", name="Change for future work…")).to_be_visible()
+        expect(self.page.locator("#sv-composer")).not_to_contain_text("Current runtime")
+        self.page.keyboard.press("Escape")
+        expect(pop).to_be_hidden()
+
+    def test_failed_turn_says_it_stopped_offers_retry_and_keeps_the_real_error_under_details(self):
+        self.run_events({"exitCode": 1, "error": "ENOENT: spawn failed", "usage": {"input": 12}})
+        self.open("#/session/asst")
+        line = self.page.locator("#tl-list .tl-run.err")
+        expect(line).to_contain_text("The agent stopped before finishing")
+        expect(line.get_by_role("button", name="Retry", exact=True)).to_be_visible()
+        fold = line.locator("details.disclosure")
+        self.assertFalse(fold.evaluate("(e) => e.open"))
+        expect(fold.locator("pre")).not_to_be_visible()
+        fold.locator("summary").click()
+        expect(fold.locator("pre")).to_contain_text("Exit code 1")
+        expect(fold.locator("pre")).to_contain_text("ENOENT: spawn failed")
+
+    def test_a_successful_turn_is_one_worked_for_line_with_its_steps_folded(self):
+        self.session_events["asst"] = [
+            {"id": 1, "type": "RUN_STARTED", "runId": "r1", "at": STAMP},
+            {"id": 2, "type": "TOOL_CALL_START", "toolCallId": "t1", "toolCallName": "read", "run_id": "r1", "at": STAMP},
+            {"id": 3, "type": "TOOL_CALL_RESULT", "toolCallId": "t1", "run_id": "r1", "content": "ok", "success": True, "at": STAMP},
+            {"id": 4, "type": "RUN_FINISHED", "runId": "r1", "at": "2026-12-05T10:00:12Z", "result": {"exitCode": 0}}]
+        self.open("#/session/asst")
+        turn = self.page.locator("#tl-list details.tl-steps")
+        expect(turn.locator(":scope > summary")).to_contain_text("Worked for 12s · 1 step")
+        self.assertFalse(turn.evaluate("(e) => e.open"))
+        expect(self.page.locator("#tl-list")).not_to_contain_text("Started")
+        expect(self.page.locator("#tl-list > .tl-run.ok")).to_have_count(0)
+        expect(self.page.locator("#tl-list .tl-run.err")).to_have_count(0)
+
+    def test_a_user_message_is_a_bubble_without_a_you_header(self):
+        self.session_events["asst"] = [
+            {"id": 1, "type": "CUSTOM", "name": "krino.operator_message", "value": {"text": "Hello there"}, "at": STAMP}]
+        self.open("#/session/asst")
+        bubble = self.page.locator("#tl-list .tl-msg.prompt")
+        expect(bubble).to_contain_text("Hello there")
+        self.assertEqual(bubble.locator(".tl-msg-head").count(), 0)
+        self.assertEqual(self.page.locator("#tl-list .who", has_text="You").count(), 0)
+
+    def test_generated_request_stays_out_of_the_transcript_and_opens_from_the_menu(self):
+        self.add_mission_session()
+        self.open("#/session/m1")
+        expect(self.page.locator("#tl-list")).not_to_contain_text("Mission T-7")
+        self.page.locator("#sv-head summary[aria-label='More actions']").click()
+        self.page.locator("#sv-head").get_by_role("button", name="View original request").click()
+        original = self.page.locator("#sv-original")
+        expect(original).to_be_visible()
+        expect(original).to_contain_text("Mission T-7: Seven")
+
+    def test_title_menu_offers_only_valid_actions_for_a_ready_mission(self):
+        self.add_mission_session()
+        self.open("#/session/m1")
+        expect(self.page.locator("#sv-head .pill")).to_contain_text("Ready for review")
+        menu = self.page.locator("#sv-head .sv-menu-list")
+        self.page.locator("#sv-head summary[aria-label='More actions']").click()
+        expect(menu.get_by_role("button", name="Cancel mission…")).to_be_visible()
+        expect(menu.get_by_role("button", name="Stop", exact=True)).to_have_count(0)
+        expect(menu.get_by_role("button", name="Start a fresh conversation")).to_have_count(0)
+        expect(menu.get_by_role("button", name="Reopen")).to_have_count(0)
+
+    def test_stop_is_the_title_action_while_working_and_not_in_the_menu(self):
+        self.add_mission_session(state="running")
+        self.open("#/session/m1")
+        head = self.page.locator("#sv-head")
+        expect(head.locator(".sv-actions").get_by_role("button", name="Stop", exact=True)).to_be_visible()
+        expect(head.get_by_role("button", name="Resume", exact=True)).to_have_count(0)
+        self.page.locator("#sv-head summary[aria-label='More actions']").click()
+        expect(self.page.locator("#sv-head .sv-menu-list").get_by_role("button", name="Stop", exact=True)).to_have_count(0)
+
+    def test_no_horizontal_scroll_on_a_phone_width(self):
+        self.add_mission_session()
+        self.page.set_viewport_size({"width": 390, "height": 844})
+        self.open("#/session/m1")
+        self.assertLessEqual(self.overflow(), 0)
 
 
 if __name__ == "__main__":

@@ -1144,7 +1144,7 @@ export function syncSessionComposer(session, agent, applyQueueSnapshot) {
       queue.authorityPollSeq = null;
     }
   }
-  renderSessionRuntime(session);
+  renderSessionRuntime(session, agent);
   renderSessionQueue(session);
 }
 
@@ -1225,29 +1225,29 @@ export function runtimeDestination(runtime, tool) {
   return ['Unknown machine', runtimeLabel(tool)];
 }
 
-export function renderSessionRuntime(session) {
+// The composer pill names the agent and permission; its popover shows the runtime and model actually configured.
+// The runtime cannot change for this conversation, so a change applies to future work.
+export function renderSessionRuntime(session, agent = '') {
   const form = $('#sv-composer');
   if (!form) return;
-  let box = $('[data-runtime-pills]', form);
-  if (!box) {
-    box = h('div', { class: 'runtime-pills', dataset: { runtimePills: 'session' } });
-    form.insertBefore(box, form.firstChild);
-  }
-  box.hidden = !session;
-  if (!session) return;
+  const trigger = $('#sv-pill', form);
+  const box = $('[data-runtime-pills]', form);
+  if (!session) { trigger.hidden = true; box.replaceChildren(); return; }
+  trigger.hidden = false;
+  const permission = permLabel(session.permissions || 'guarded');
+  const agentName = agent || session.agent_name || runtimeLabel(session.tool);
   const model = session.model ? resolveModelSpec(session.model, '', '', runtimeTiers(session.tool)).text : 'default model';
+  const label = `${agentName} · ${permission}`;
+  if (trigger.textContent !== `${label} ▾`) trigger.textContent = `${label} ▾`;
+  trigger.title = `${runtimeLabel(session.tool)} · ${model} · ${permission}`;
+  const row = (name, value) => h('div', { class: 'composer-pop-row' }, h('span', { class: 'muted' }, name), h('span', null, value));
   box.replaceChildren(
-    h('span', { class: 'runtime-label' }, 'Current runtime'),
-    h('span', { class: 'runtime-pill-row' },
-      pill('CLI', runtimeLabel(session.tool)),
-      pill('Literal model or runtime default', model, session.model ? '' : 'runtime-default'),
-      pill('Permissions', permLabel(session.permissions || 'guarded')),
-      pill('Runtime scope', 'Current conversation')),
-    h('button', {
-      type: 'button', class: 'linkish runtime-new-work',
-      title: 'Create new work to use a different runtime; this conversation is not changed.',
-      onclick: () => $('#btn-new')?.click(),
-    }, 'Change for new work'));
+    row('Agent', agentName),
+    row('CLI', runtimeLabel(session.tool)),
+    row('Model', model),
+    row('Permission', permission),
+    h('p', { class: 'hint' }, 'Changes apply to future work. This conversation keeps its runtime.'),
+    h('button', { type: 'button', class: 'btn btn-sm', onclick: () => $('#btn-new')?.click() }, 'Change for future work…'));
 }
 
 export function renderNewWorkRuntime({ runtime, tool, model, permissions, permissionLabel = permLabel(permissions) }, box = $('#new-form [data-runtime-pills]')) {
