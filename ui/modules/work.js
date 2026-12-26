@@ -13,7 +13,8 @@ import { criterionPanel, editCriteria, readCriteria } from './criteria.js';
 
 export function renderWatches() {
   const watches = (desk().watches || []).filter((w) => w.status === 'active');
-  reconcile($('#watches-list'), watches.length ? watches.map((w) => ({
+  $('#watches-card').hidden = !watches.length;
+  reconcile($('#watches-list'), watches.map((w) => ({
     key: w.id, sig: sigOf(w), render: () => {
       const b = h('button', { type: 'button', class: 'btn btn-xs' }, 'Delete watch');
       b.addEventListener('click', () => automationAction(b, `watch:${w.id}`, () => api('DELETE', `/api/watches/${enc(w.id)}`)));
@@ -21,7 +22,7 @@ export function renderWatches() {
         h('button', { type: 'button', class: 'linkish', onclick: () => openTask(w.task_id) }, taskCode(w.task_id)),
         h('p', { class: 'mono' }, w.id), h('p', { class: 'hint' }, w.triggers.join(', '), ' · ', timeEl(w.created_at)), b);
     },
-  })) : [{ key: 'empty', sig: 'empty', render: () => h('p', { class: 'muted' }, 'No active watches.') }]);
+  })));
 }
 
 // ---------- working (conversations) ----------
