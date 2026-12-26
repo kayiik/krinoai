@@ -784,38 +784,32 @@ impl Store {
         Ok(row)
     }
 
-    /// Revoke the GitHub authorisation behind a connection, when Krino
-    /// can. Returns true when the operator must remove it on GitHub
-    /// instead (no OAuth client secret, token unavailable, or the
-    /// GitHub call failed). Runs before the local revoke deletes the
-    /// secrets it needs, and holds no store lock during the call.
+    /// Revoke the OAuth grant behind a connection on GitHub. Returns true
+    /// when the operator must remove the authorisation on GitHub instead.
+    /// GitHub App connections are never revoked here: deleting a token
+    /// does not remove the installation, so they always need the manual
+    /// step. Runs before the local revoke deletes the secrets it needs,
+    /// and holds no store lock during the GitHub call.
     fn revoke_github_grant(&self, id: &str) -> bool {
         let Ok(row) = self.connection(id) else { return false };
         if row.status == "revoked" {
             return false;
         }
-        // OAuth: the app's client credentials are required. Without
-        // the client secret no call is made at all.
-        let oauth_app = if row.auth_kind == "oauth" {
-            let secret = self.secret_vault().ok().and_then(|vault| {
-                let db = self.db();
-                Self::connection_secret_in(&vault, &db, id, "oauth_client_secret")
-                    .ok()
-                    .flatten()
-            });
-            match (row.client_id.as_deref(), secret) {
-                (Some(client_id), Some(secret)) => Some((client_id.to_owned(), secret)),
-                _ => return true,
-            }
-        } else {
-            None
+        if row.auth_kind != "oauth" {
+            return true;
+        }
+        // Without the app's client secret no call is made at all.
+        let secret = self.secret_vault().ok().and_then(|vault| {
+            let db = self.db();
+            Self::connection_secret_in(&vault, &db, id, "oauth_client_secret")
+                .ok()
+                .flatten()
+        });
+        let (Some(client_id), Some(secret)) = (row.client_id.as_deref(), secret) else {
+            return true;
         };
         let Ok(token) = self.github_token(id) else { return true };
-        let revoked = match oauth_app {
-            Some((client_id, secret)) => github::revoke_oauth_grant(&client_id, &secret, &token),
-            None => github::revoke_installation_token(&token),
-        };
-        revoked.is_err()
+        github::revoke_oauth_grant(client_id, &secret, &token).is_err()
     }
 
     /// Delete = revoke: status flips, secrets and grants are deleted
@@ -2401,15 +2395,19 @@ mod tests {
             assert!(!out.manual_grant_removal);
             assert_local_revoke(&s, &id);
             let calls = m.calls();
-            let del = calls.iter().find(|c| c.method == "DELETE").expect("grant revoke call");
+            let deletes: Vec<_> = calls.iter().filter(|c| c.method == "DELETE").collect();
+            assert_eq!(deletes.len(), 1, "exactly one revoke call");
+            let del = deletes[0];
+            assert_eq!(del.method, "DELETE");
             assert_eq!(del.path, "/applications/cid/grant");
             let basic = base64::engine::general_purpose::STANDARD.encode("cid:cs");
             assert_eq!(del.auth, format!("Basic {basic}"));
-            assert!(del.body.contains("tok-1"), "grant named by the access token");
+            let body: Value = serde_json::from_str(&del.body).unwrap();
+            assert_eq!(body, json!({"access_token": "tok-1"}), "grant named by the minted access token");
         }
 
         #[test]
-        fn github_app_revoke_deletes_the_installation_token() {
+        fn github_app_revoke_makes_no_github_call_and_flags_the_manual_step() {
             let (s, d) = test_store();
             let ws = workspace(&s, &d);
             let row = s
@@ -2418,17 +2416,36 @@ mod tests {
                     "op",
                 )
                 .unwrap();
-            let m = Mock::start(|req: &Req| match (req.method.as_str(), req.path.as_str()) {
-                ("POST", "/app/installations/678/access_tokens") => Resp::json(201, json!({"token":"inst-1"})),
-                ("DELETE", "/installation/token") => Resp { status: 204, headers: vec![], body: String::new() },
-                _ => Resp::json(404, json!({"message":"Not Found"})),
-            });
+            let m = Mock::start(|_: &Req| Resp::json(500, json!({"message":"unexpected"})));
             let out = s.revoke_connection(&row.id, "op").unwrap();
-            assert!(!out.manual_grant_removal);
+            assert!(out.manual_grant_removal);
+            assert!(m.calls().is_empty(), "no GitHub call for a GitHub App connection");
             assert_eq!(s.connection(&row.id).unwrap().status, "revoked");
-            let calls = m.calls();
-            let del = calls.iter().find(|c| c.method == "DELETE").expect("installation token revoke");
-            assert_eq!(del.auth, "Bearer inst-1");
+        }
+
+        #[test]
+        fn oauth_revoke_treats_a_404_as_already_revoked() {
+            let (s, d) = test_store();
+            let id = oauth_conn(&s, &d, true);
+            let m = oauth_mock(Resp::json(404, json!({"message":"Not Found"})));
+            let out = s.revoke_connection(&id, "op").unwrap();
+            assert!(!out.manual_grant_removal, "a 404 means the grant is already gone");
+            assert_local_revoke(&s, &id);
+            assert!(m.calls().iter().any(|c| c.method == "DELETE"), "the revoke was attempted");
+        }
+
+        #[test]
+        fn oauth_revoke_with_github_unreachable_removes_the_connection_and_flags_the_manual_step() {
+            let (s, d) = test_store();
+            let id = oauth_conn(&s, &d, true);
+            // Mint and cache the access token while GitHub answers, then
+            // take GitHub away: the revoke call is refused.
+            let m = oauth_mock(Resp { status: 204, headers: vec![], body: String::new() });
+            s.github_token(&id).unwrap();
+            drop(m);
+            let out = s.revoke_connection(&id, "op").unwrap();
+            assert!(out.manual_grant_removal);
+            assert_local_revoke(&s, &id);
         }
 
         #[test]

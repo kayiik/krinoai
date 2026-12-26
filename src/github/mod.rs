@@ -250,30 +250,20 @@ pub fn exchange_oauth_code(
 /// every token issued under the grant, the refresh token included.
 pub fn revoke_oauth_grant(client_id: &str, client_secret: &str, access_token: &str) -> Result<()> {
     let basic = base64::engine::general_purpose::STANDARD.encode(format!("{client_id}:{client_secret}"));
-    agent()
+    let res = agent()
         .delete(format!("{}/applications/{client_id}/grant", api_base()))
         .header("Authorization", format!("Basic {basic}"))
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
         .header("User-Agent", "krino")
         .force_send_body()
-        .send_json(json!({"access_token": access_token}))
-        .map_err(|e| github_http_error(e, "revoke the OAuth grant"))?;
-    Ok(())
-}
-
-/// Revoke a GitHub App installation token: `DELETE /installation/token`,
-/// authenticated with that token.
-pub fn revoke_installation_token(token: &str) -> Result<()> {
-    agent()
-        .delete(format!("{}/installation/token", api_base()))
-        .header("Authorization", format!("Bearer {token}"))
-        .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28")
-        .header("User-Agent", "krino")
-        .call()
-        .map_err(|e| github_http_error(e, "revoke the installation token"))?;
-    Ok(())
+        .send_json(json!({"access_token": access_token}));
+    match res {
+        Ok(_) => Ok(()),
+        // 404: GitHub no longer knows this grant, so it is already revoked.
+        Err(ureq::Error::StatusCode(404)) => Ok(()),
+        Err(e) => Err(github_http_error(e, "revoke the OAuth grant")),
+    }
 }
 
 /// One authenticated GET against api.github.com. `path` starts with `/`.

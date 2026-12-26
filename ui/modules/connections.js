@@ -9,6 +9,7 @@ import { $, activeProject, act, agentById, api, byName, confirmBtn, desk, emptyE
 export const connState = { list: [], loaded: false, loading: false, workspaceId: null, selected: null, detail: null, promise: null, grantNotice: null };
 
 const GITHUB_APPLICATIONS_URL = 'https://github.com/settings/applications';
+const GITHUB_INSTALLATIONS_URL = 'https://github.com/settings/installations';
 
 // The workspace id for a project folder path, or null when the path
 // is not a known workspace.
@@ -118,9 +119,15 @@ export function renderConnectionsPage() {
 // Shown after a revoke that Krino could not complete on GitHub: the
 // connection is gone locally, but the authorisation remains there.
 function grantNotice(notice) {
+  const app = notice.kind === 'github_app';
+  const link = app
+    ? h('a', { href: GITHUB_INSTALLATIONS_URL, target: '_blank', rel: 'noopener noreferrer' }, 'GitHub installed apps')
+    : h('a', { href: GITHUB_APPLICATIONS_URL, target: '_blank', rel: 'noopener noreferrer' }, 'GitHub authorised apps');
+  const text = app
+    ? `${notice.label} was revoked in Krino. The GitHub App is still installed. Uninstall it on GitHub to remove its access: `
+    : `${notice.label} was revoked in Krino. Remove Krino's authorisation on GitHub: `;
   return h('div', { class: 'panel', role: 'status' },
-    h('p', null, `${notice.label} was revoked in Krino, but its GitHub authorisation could not be removed automatically. Remove it on GitHub: `,
-      h('a', { href: GITHUB_APPLICATIONS_URL, target: '_blank', rel: 'noopener noreferrer' }, 'GitHub authorised apps'), '.'),
+    h('p', null, text, link, '.'),
     h('button', { type: 'button', class: 'btn btn-sm btn-ghost', onclick: () => { connState.grantNotice = null; renderConnectionsPage(); } }, 'Dismiss'));
 }
 
@@ -186,7 +193,7 @@ function connectionDetail(id) {
             `${connectionLabel(c)} revoked. ${plural(agents.length, 'agent')} and ${plural(schedules.length, 'schedule')} lose access; runs already started keep the binding they ran under, but their next GitHub step will block.`);
           if (!res) return;
           connState.selected = null; connState.detail = null;
-          connState.grantNotice = res.manual_grant_removal ? { label: connectionLabel(c) } : null;
+          connState.grantNotice = res.manual_grant_removal ? { label: connectionLabel(c), kind: c.auth_kind } : null;
           await refreshConnections();
         },
       })));
