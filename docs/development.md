@@ -88,6 +88,16 @@ Require an authenticated GitHub Copilot CLI (and optionally Agency):
 - `tests/live_automation.py` — routines, standing queues, and native process cleanup.
 - `tests/live_workflows.py` — workflow DAGs, approvals, watches, and directory grant isolation.
 
+### 6. Live GitHub Projects writeback retry (opt-in)
+
+To show a transient writeback failure being retried against real GitHub without rerunning the work:
+
+1. Start Krino with `KRINO_FAULT_WRITEBACK_FAILS=1` set (the value is the number of attempts to fail; it is read once at startup).
+2. Accept a task linked to a GitHub Projects item and sync it.
+3. The first attempt fails before any GitHub request. The log shows `krino: injected writeback fault (KRINO_FAULT_WRITEBACK_FAILS)`, and the task shows "GitHub update pending (retrying)".
+4. After the first backoff (60 seconds), the next attempt saves the result. The task is not rerun.
+5. Unset the variable and restart before any other use. Never set it outside testing.
+
 ## Packaging and releases
 
 - **Installers (`scripts/install.ps1`, `scripts/install.sh`):**

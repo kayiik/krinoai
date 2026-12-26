@@ -22,7 +22,7 @@ use super::board::{board_err, valid_node_id, Q_ITEM};
 use super::*;
 use crate::github;
 use sha2::{Digest, Sha256};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 /// Failed attempts before a writeback is reported as needing a person.
 pub const MAX_ATTEMPTS: i64 = 5;
@@ -73,6 +73,38 @@ struct Writeback {
 /// board and connection checks are 4xx.
 fn retryable(e: &Error) -> bool {
     matches!(e.code.as_str(), "GITHUB_UNAVAILABLE" | "TRACKER_READBACK_MISMATCH")
+}
+
+/// Opt-in fault injection for the writeback path. With
+/// `KRINO_FAULT_WRITEBACK_FAILS=<n>` the next `n` writeback attempts fail
+/// with a transient error before any GitHub request, then the normal retry
+/// path takes over. Unset, empty, zero or non-numeric means no injection.
+/// Read once at startup.
+pub(crate) const FAULT_WRITEBACK_ENV: &str = "KRINO_FAULT_WRITEBACK_FAILS";
+
+pub(crate) struct WritebackFaults(AtomicI64);
+
+impl WritebackFaults {
+    pub(crate) fn from_env() -> Self {
+        Self::from_value(std::env::var(FAULT_WRITEBACK_ENV).ok().as_deref())
+    }
+
+    pub(crate) fn from_value(v: Option<&str>) -> Self {
+        Self(AtomicI64::new(v.and_then(|s| s.trim().parse::<i64>().ok()).unwrap_or(0).max(0)))
+    }
+
+    pub(crate) fn set(&self, n: i64) {
+        self.0.store(n.max(0), Ordering::SeqCst);
+    }
+
+    /// Consumes one injected failure. Returns how many remain after it,
+    /// or None when none are left (the attempt runs normally).
+    pub(crate) fn take(&self) -> Option<i64> {
+        self.0
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n > 0).then_some(n - 1))
+            .ok()
+            .map(|prev| prev - 1)
+    }
 }
 
 /// Readback comparison: line endings and trailing whitespace do not count.
@@ -582,6 +614,10 @@ impl Store {
     /// mutation. Returns the value read back and the credential
     /// generation the attempt ran under (re-checked at commit).
     fn tracker_write_and_confirm(&self, wb: &Writeback, claim: i64) -> Result<(String, u64)> {
+        if let Some(left) = self.writeback_faults.take() {
+            eprintln!("krino: injected writeback fault ({FAULT_WRITEBACK_ENV}): writeback {} fails transiently, {left} injected failure(s) left", wb.id);
+            return Err(board_err(502, "GITHUB_UNAVAILABLE", "Injected transient writeback failure (fault injection); no GitHub request was made"));
+        }
         self.assert_standing(wb, claim)?;
         let (token, board, generation) = self.token_and_proven_board_gen(&wb.connection_id)?;
         self.assert_binding(wb, &board.project_id)?;
@@ -1035,6 +1071,65 @@ mod tests {
         f.world.lock().unwrap().field_text = Some("Same text".into());
         assert_eq!(f.s.tracker_sync_task(task).unwrap()["writeback"]["state"], "saved");
         assert!(f.world.lock().unwrap().mutations.is_empty());
+    }
+
+    #[test]
+    fn injected_writeback_fault_retries_once_and_runs_work_once() {
+        let f = setup(true);
+        let task = ready(&f, "Result");
+        let before = f.s.task(task).unwrap();
+        let tasks_before = f.s.tasks().unwrap().len();
+        f.s.writeback_faults.set(1);
+        let t = f.s.tracker_sync_task(task).unwrap();
+        assert_eq!(t["writeback"]["state"], "pending");
+        assert!(t["writeback"]["last_error"].as_str().unwrap().contains("Injected"));
+        assert!(f.world.lock().unwrap().mutations.is_empty(), "no GitHub write on the injected attempt");
+        assert_eq!(mails(&f), 0);
+        make_due(&f);
+        f.s.tracker_pump().unwrap();
+        assert_eq!(state(&f, task)["state"], "saved");
+        assert_eq!(f.world.lock().unwrap().mutations.len(), 1, "written once");
+        assert_eq!(f.s.writeback_faults.take(), None, "the injected failure was used up");
+        let after = f.s.task(task).unwrap();
+        assert_eq!((after.status, after.reviewed), (before.status, before.reviewed), "acceptance and work untouched");
+        assert_eq!(f.s.tasks().unwrap().len(), tasks_before, "no task was rerun or created");
+    }
+
+    #[test]
+    fn writeback_fault_injection_is_off_unless_the_switch_is_set() {
+        for v in [None, Some(""), Some("0"), Some("-3"), Some("many")] {
+            assert!(WritebackFaults::from_value(v).take().is_none(), "{v:?}");
+        }
+        let f = setup(true);
+        let task = ready(&f, "Result");
+        let t = f.s.tracker_sync_task(task).unwrap();
+        assert_eq!(t["writeback"]["state"], "saved");
+        assert_eq!(f.world.lock().unwrap().mutations.len(), 1);
+    }
+
+    #[test]
+    fn injected_writeback_faults_count_down_then_stop() {
+        let w = WritebackFaults::from_value(Some("2"));
+        assert_eq!(w.take(), Some(1));
+        assert_eq!(w.take(), Some(0));
+        assert_eq!(w.take(), None);
+        assert_eq!(w.take(), None);
+
+        let f = setup(true);
+        let task = ready(&f, "Result");
+        f.s.writeback_faults.set(2);
+        f.s.tracker_sync_task(task).unwrap();
+        assert_eq!(state(&f, task)["attempts"], 1);
+        make_due(&f);
+        f.s.tracker_pump().unwrap();
+        assert_eq!(state(&f, task)["state"], "pending");
+        assert_eq!(state(&f, task)["attempts"], 2);
+        assert!(f.world.lock().unwrap().mutations.is_empty());
+        make_due(&f);
+        f.s.tracker_pump().unwrap();
+        assert_eq!(state(&f, task)["state"], "saved");
+        assert_eq!(state(&f, task)["attempts"], 3);
+        assert_eq!(f.world.lock().unwrap().mutations.len(), 1, "written once");
     }
 
     #[test]
