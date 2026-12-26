@@ -5049,6 +5049,7 @@ class ItemConversationTests(WorkbenchHarness):
         self.serve()
         self.open("#/item/5")
         expect(self.page.locator("[data-item=\"who\"]")).to_have_text("Assigned to Writer")
+        self.page.locator("[data-item=\"more\"] summary").click()
         expect(self.page.locator("[data-item=\"conversation\"]")).to_have_attribute("href", "#/session/s-new")
         cards = self.thread().locator("[data-msg-kind=\"attempt\"]")
         expect(cards).to_have_count(3)
@@ -5087,7 +5088,7 @@ class ItemConversationTests(WorkbenchHarness):
         expect(record).to_contain_text("Result on record for this item")
         expect(record).to_contain_text("Second line of the long report.")
         expect(last.locator("[data-msg-part=\"evidence\"]")).not_to_contain_text("Launch note drafted")
-        expect(self.page.locator("[data-item=\"review\"] a")).to_have_attribute("href", re.compile(r"#/inbox\?project=1$"))
+        expect(self.page.locator("[data-item=\"review\"]")).to_have_attribute("href", re.compile(r"#/inbox\?project=1$"))
 
     def test_a_finished_attempt_without_a_recorded_result_does_not_claim_one(self):
         self.task["result"] = None
@@ -5189,12 +5190,14 @@ class ItemConversationTests(WorkbenchHarness):
         expect(self.page.locator("#dlg-task")).not_to_be_visible()
         expect(self.page.locator("#item-back")).to_have_attribute("href", "#/projects/1")
         # The existing mission dialog is still one click away for managing the item.
+        self.page.locator("[data-item=\"more\"] summary").click()
         self.page.locator("[data-item=\"manage\"]").click()
         expect(self.page.locator("#dlg-task")).to_be_visible()
 
     def cancel_from_item(self):
         self.api_get["/api/projects/1"] = (200, {"project": {"id": 1, "path": self.FOLDER, "name": "W"}, "missions": [self.task]})
         self.open("#/item/5")
+        self.page.locator("[data-item=\"more\"] summary").click()
         self.page.locator("[data-item=\"manage\"]").click()
         dialog = self.page.locator("#dlg-task")
         button = dialog.get_by_role("button", name="Cancel mission")

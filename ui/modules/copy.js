@@ -80,3 +80,11 @@ export const SETTINGS_COPY = {
   notTestedClick: 'Not tested yet. Click Test to verify.',
   notTestedFetch: 'Not tested yet. Click Test to fetch models.',
 };
+
+export const ITEM = {
+  manage: 'Manage this item',
+  openConversation: 'Open the current conversation',
+  start: 'Start',
+  review: 'Review and decide in the Inbox',
+  menu: 'More actions',
+};

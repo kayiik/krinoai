@@ -2118,15 +2118,11 @@ a.ov-title:hover { color: var(--accent-text); }
 .project-main > .card + .card { margin-top: var(--sp-3); }
 
 /* ---------- Item: one title, status and owner, the next action at the top, compact history ---------- */
-#view-item.page { max-width: 1000px; }
+#view-item.page { max-width: 720px; margin-inline: auto; width: 100%; min-width: 0; }
 #view-item .back { margin-bottom: var(--sp-2); }
 #item-detail { gap: var(--sp-3); }
-#item-detail .item-head { padding: var(--sp-4) var(--sp-5); display: grid; gap: var(--sp-2); }
-.item-head-top { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--sp-3); }
-.item-head-top .task-title-row { display: flex; align-items: baseline; gap: var(--sp-2); min-width: 0; flex-wrap: wrap; }
+#item-detail .item-head { padding: 4px 0 10px; display: grid; gap: var(--sp-2); min-width: 0; }
 #item-detail .item-head h1 { font-size: var(--fs-h1); line-height: 1.25; overflow-wrap: anywhere; }
-.item-head-top .chip-code { flex: none; position: relative; top: -3px; }
-.item-head-top .btn { flex: none; }
 .item-meta { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-1) var(--sp-2); font-size: 14px; color: var(--text-2); }
 .item-meta .sep { color: var(--border-strong); }
 .item-intended { font-size: 14px; color: var(--text-2); }
@@ -2138,6 +2134,11 @@ a.ov-title:hover { color: var(--accent-text); }
 #item-detail [data-item="attempts"] { margin: 0; }
 #item-detail .panel { padding: var(--sp-4) var(--sp-5); }
 .item-thread { gap: var(--sp-2); }
+.item-titlebar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
+.item-title { display: flex; align-items: baseline; gap: var(--sp-2); flex: 1 1 220px; min-width: 0; flex-wrap: wrap; }
+.item-title .chip-code { flex: none; position: relative; top: -3px; }
+#item-detail .item-state { border-top: 0; padding-top: 0; }
+@media (max-width: 640px) { .item-head-actions { margin-left: auto; } }
 #item-detail .item-msg { padding: var(--sp-3) var(--sp-4); border: 1px solid var(--border); border-radius: var(--btn-radius); background: var(--surface); gap: var(--sp-1); }
 .item-msg-head { font-size: 12.5px; color: var(--muted); gap: var(--sp-2); }
 .item-msg-head .chip-outline { height: 20px; font-size: 11.5px; }
@@ -2260,10 +2261,8 @@ a.ov-title:hover { color: var(--accent-text); }
 @media (max-width: 640px) {
   body { font-size: 15px; }
   .page-head h1, .home-mission-head h1 { font-size: 22px; }
-  #item-detail .item-head, #item-detail .panel, #sv-head .sv-head, .project-head { padding: var(--sp-3) var(--sp-4); }
+  #sv-head .sv-head, .project-head { padding: var(--sp-3) var(--sp-4); }
   #item-detail .item-head h1, .sv-title h1, .sv-who h1, .project-head h1 { font-size: 20px; }
-  .item-head-top { flex-direction: column; align-items: stretch; }
-  .item-head-top .btn { align-self: flex-start; }
   .tl-scroll { padding: var(--sp-3); }
   .tl-msg { font-size: 15px; }
   .sv-timeline .composer { padding: var(--sp-2) var(--sp-3); }
