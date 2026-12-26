@@ -246,7 +246,7 @@ function trackerFailedCard(n, key) {
     h('p', { class: 'hint' }, 'Retrying only saves the accepted result to GitHub again. The work is not run again.'));
   // No durable "done" here: a retry can come straight back failed, and then the card must stay actionable.
   // The button is busy while the request runs; the card is then redrawn from the server's state.
-  const retry = h('button', { type: 'button', class: 'btn btn-primary btn-sm', 'data-tracker': 'retry' }, icon('resume'), 'Retry the GitHub update');
+  const retry = h('button', { type: 'button', class: 'btn btn-primary btn-sm', 'data-tracker': 'retry' }, icon('resume'), 'Retry GitHub update');
   retry.addEventListener('click', () => act(retry, () => retryWriteback(n.task_id), retryNote));
   card.appendChild(decisionRow({ primary: retry }));
   return card;
@@ -697,8 +697,9 @@ export function stalledCard(n, inSession, key = `stalled:${n.session_id}`) {
   card.appendChild(decisionRow({
     primary: blocked ? formToggle(key, 'fix', 'Fix and resume…', 'btn btn-primary btn-sm') : resume,
     secondary: formToggle(key, 'send-back', 'Send back…'),
-    destructive: inSession ? null : stopBtn(id),
-    more: [blocked ? resume : null, task && !fixedReviewTeam(task) ? formToggle(key, 'reassign', 'Give it to another agent…') : null, inSession ? null : terminalBtn(id, 'btn btn-sm', 'Open in terminal')],
+    // Stop is destructive, so it sits in the overflow menu rather than beside Retry.
+    more: [blocked ? resume : null, task && !fixedReviewTeam(task) ? formToggle(key, 'reassign', 'Give it to another agent…') : null,
+      inSession ? null : stopBtn(id), inSession ? null : terminalBtn(id, 'btn btn-sm', 'Open in terminal')],
   }));
   if (blocked && ui.formOpen.get(key) === 'fix') card.appendChild(blockedRecoveryForm(task));
   if (ui.formOpen.get(key) === 'send-back') {
@@ -743,13 +744,15 @@ function previewClamp(content, key) {
     btn.textContent = open ? 'Show less' : 'Show more';
     btn.setAttribute('aria-expanded', String(open));
     if (open) expanded.add(key); else expanded.delete(key);
+    fit();
   });
+  // Measured on every toggle: an open preview is never clipped, and a closed one is clipped only if it overflows.
   // Only a clipped preview gets the fade and the Show more link.
-  const fit = () => {
-    const clipped = wrap.scrollHeight > wrap.clientHeight + 1;
+  function fit() {
+    const clipped = !wrap.classList.contains('open') && wrap.scrollHeight > wrap.clientHeight + 1;
     wrap.classList.toggle('clipped', clipped);
-    if (!wrap.classList.contains('open')) btn.hidden = !clipped;
-  };
+    btn.hidden = !(clipped || wrap.classList.contains('open'));
+  }
   requestAnimationFrame(fit);
   return h('div', null, wrap, btn);
 }

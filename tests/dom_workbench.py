@@ -593,10 +593,6 @@ class WorkbenchTests(WorkbenchHarness):
         self.api_get["/api/projects/1"] = (200, {"project": project,
             "missions": [t for t in self.desk["tasks"] if t["workspace"] == workspace]})
         self.open("#/projects/1")
-        expect(page.locator("#project-missions-count")).to_have_text("4")
-        project_row = page.locator('#project-missions [data-reviewed-run="older-run"]')
-        expect(project_row).to_contain_text("Review by Reader")
-
         # The run is deliberately absent from the desk's recent workflow_runs list.
         # The existing run API and attempt history still resolve all four native tasks.
         definition = {"steps": [{"key": "lead", "kind": "task", "role": "lead", "depends_on": []},
@@ -609,7 +605,11 @@ class WorkbenchTests(WorkbenchHarness):
                "status": "running", "created_at": STAMP, "definition_revision": 1,
                "definition": definition, "steps": steps}
         self.api_get["/api/workflow-runs/older-run"] = (200, {"run": run})
-        project_row.get_by_role("link").click()
+        self.open("#/projects/1")
+        project_row = page.locator('#project-overview [data-ov-group] [data-reviewed-run="older-run"]')
+        expect(project_row).to_have_count(1)
+        expect(project_row).to_contain_text("Reader")
+        project_row.locator("a.ov-title").click()
         expect(page).to_have_url("https://krino.test/#/workflow-run/older-run")
         page.reload()
         detail = page.locator("#workflow-run-detail")
@@ -3975,7 +3975,7 @@ class ProjectOverviewTests(WorkbenchHarness):
         for hidden in ("task:9", "task:10", "task:13", "task:19", "task:20", "task:21", "task:30"):
             self.assertNotIn(hidden, every)
         expect(self.overview().locator(".ov-cancelled")).to_contain_text("1 cancelled mission")
-        for section, count in {"active": 4, "planned": 8, "review": 3, "accepted": 1}.items():
+        for section, count in {"needs": 1, "active": 3, "planned": 8, "review": 3, "accepted": 1}.items():
             expect(self.overview().locator(f'[data-ov-count="{section}"]')).to_have_text(str(count))
 
     def test_planned_rows_say_exactly_which_state_applies(self):
@@ -4019,7 +4019,7 @@ class ProjectOverviewTests(WorkbenchHarness):
     def test_accepted_is_collapsed_and_planned_always_shows_its_count(self):
         self.open("#/projects/1")
         sections = self.overview().locator("details.ov-section")
-        planned, accepted = sections.nth(1), sections.nth(3)
+        planned, accepted = sections.nth(3), sections.nth(4)
         self.assertFalse(accepted.evaluate("(e) => e.open"))
         expect(self.overview().locator('[data-ov-count="accepted"]')).to_have_text("1")
         planned.locator("summary").click()
@@ -4029,7 +4029,7 @@ class ProjectOverviewTests(WorkbenchHarness):
         self.assertTrue(accepted.evaluate("(e) => e.open"))
         expect(accepted).to_contain_text("Mission 7")
 
-    def test_needs_you_strip_groups_this_projects_cards_and_scopes_the_inbox(self):
+    def test_project_overview_has_no_strip_and_the_inbox_keeps_this_projects_questions(self):
         next(x for x in self.desk["sessions"] if x["id"] == "s-b")["state"] = "running"  # only Inbox cards count here
         question = {"kind": "questions", "set_id": "q1", "round": 1, "task_id": 1, "code": "T-1", "title": "Which format?",
                     "session_id": "s-a", "created_at": STAMP, "questions": [{"id": "a", "headline": "Which?", "choices": []}]}
@@ -4041,49 +4041,33 @@ class ProjectOverviewTests(WorkbenchHarness):
         self.desk["needs_you"] = [question, second, access, stuck, foreign, limit]
         del self.desk["grouped_needs"]
         self.open("#/projects/1")
-        strip = self.overview().locator(".ov-needs")
-        expect(strip.locator(".ov-needs-head .count-pill")).to_have_text("4")
-        expect(strip.locator('[data-need-group="questions"]')).to_contain_text("2 questions for you to answer")
-        expect(strip.locator('[data-need-group="access"]')).to_contain_text("Read the reports folder")
-        expect(strip.locator('[data-need-group="problems"]')).to_contain_text("1 problem that needs a person")
-        self.assertNotIn("Elsewhere", strip.inner_text())
-        self.assertNotIn("Paused", strip.inner_text())
-        # The strip is attention, not a status: the blocked mission is still one Planned row, and
-        # a planned mission that needs nobody (T-3, waiting on T-2) has no card at all.
+        # The strip is gone: the overview never repeats Inbox cards, and the blocked mission is one Planned row.
+        expect(self.overview().locator(".ov-needs")).to_have_count(0)
+        self.assertNotIn("Which format?", self.overview().inner_text())
         self.assertIn("task:14", self.keys("planned"))
-        self.assertNotIn("Mission 3", strip.inner_text())
-        strip.locator('[data-need-group="questions"]').get_by_role("link", name="Open in Inbox").click()
-        expect(self.page).to_have_url(re.compile(r"#/inbox\?project=1$"))
+        # The questions and the access ask stay in the Inbox, scoped to this project by the route.
+        self.open("#/inbox?project=1")
         expect(self.page.locator("#project-filter")).to_have_value(self.FOLDER)
         expect(self.page.locator("#needs-list")).to_contain_text("Which format?")
         expect(self.page.locator("#needs-list")).not_to_contain_text("Elsewhere")
 
-    def test_a_project_with_nothing_needing_you_says_so(self):
+    def test_a_project_with_nothing_needing_you_has_no_needs_group(self):
         # T-16's conversation is the only thing waiting on the manager; once it runs again nothing is.
         next(x for x in self.desk["sessions"] if x["id"] == "s-b")["state"] = "running"
         self.open("#/projects/1")
-        expect(self.overview().locator(".ov-needs")).to_contain_text("Nothing needs you in this project.")
-        expect(self.overview().locator(".ov-needs .count-pill")).to_have_text("0")
+        expect(self.overview().locator('[data-ov-group="needs"]')).to_have_count(0)
+        expect(self.overview().locator('[data-ov-group="active"] [data-ov-item="task:16"]')).to_have_count(1)
+        expect(self.overview().locator('[data-ov-group="needs"]')).to_have_count(0)
 
-    def test_overview_list_and_count_agree_on_what_needs_you(self):
+    def test_overview_rows_and_counts_agree_on_what_needs_you(self):
         self.open("#/projects/1")
-        self.page.locator("#project-tabs [role=tab]", has_text="Missions").first.click()
-        listed = self.page.locator("#project-missions .mini-row")
-
-        def pill(code):
-            return listed.filter(has=self.page.locator(".tchip-code", has_text=re.compile(rf"^{code}$"))).locator(".pill")
-
-        # T-16: its conversation is waiting for the manager. T-15: its conversation is gone. T-6: done, never accepted.
-        expect(pill("T-16")).to_have_text("Needs you")
-        expect(pill("T-15")).to_have_text("Blocked")
-        expect(pill("T-6")).to_have_text("Ready for review")
-        expect(pill("T-1")).to_have_text("Working")
-        expect(self.overview().locator('[data-ov-item="task:16"] .pill')).to_have_text("Needs you")
-        expect(self.overview().locator('[data-ov-item="task:15"] .pill')).to_have_text("Blocked")
-        # The count comes from the same mapping: T-16 is the one mission waiting on the manager.
-        expect(self.overview().locator(".ov-needs .count-pill")).to_have_text("1")
-        expect(self.overview().locator(".ov-needs")).to_contain_text("1 mission waiting for you")
-        expect(self.overview().locator(".ov-needs")).not_to_contain_text("Nothing needs you")
+        # T-16: its conversation waits for the manager, so it is the one Needs you row and the one count.
+        expect(self.overview().locator('[data-ov-group="needs"] [data-ov-item="task:16"]')).to_have_count(1)
+        expect(self.overview().locator('[data-ov-count="needs"]')).to_have_text("1")
+        expect(self.overview().locator('[data-ov-group="active"] [data-ov-item="task:1"]')).to_have_count(1)
+        expect(self.overview().locator('[data-ov-group="review"] [data-ov-item="task:6"]')).to_have_count(1)
+        # T-15's conversation is gone, so it is not working.
+        expect(self.overview().locator('[data-ov-group="active"] [data-ov-item="task:15"]')).to_have_count(0)
 
     def serve_item(self, task):
         self.api_get[f"/api/tasks/{task['id']}"] = (200, {"task": task, "subtasks": [], "messages": [], "evidence": []})
@@ -4092,12 +4076,13 @@ class ProjectOverviewTests(WorkbenchHarness):
     def test_header_counts_match_the_overview_groups(self):
         self.open("#/projects/1")
         expect(self.overview().locator("[data-ov-count]").first).to_be_attached()
-        counts = {g: int(self.overview().locator(f'[data-ov-count="{g}"]').inner_text()) for g in ("active", "planned", "review")}
+        groups = ("needs", "active", "review", "planned")
+        counts = {g: int(self.overview().locator(f'[data-ov-count="{g}"]').inner_text()) for g in groups}
         head = self.page.locator("#project-head .project-counts")
-        # T-16 waits on the manager and sits in the first group, so that group is "In progress", not "Working".
-        expect(self.overview().locator('[data-ov-section="active"][data-ov-item="task:16"]')).to_have_count(1)
-        expect(self.overview().locator("details.ov-section").first).to_contain_text("In progress")
-        expect(head).to_contain_text(f"{counts['active']} in progress")
+        # T-16 waits on the manager, so it sits in Needs you and not in Working.
+        expect(self.overview().locator('[data-ov-group="needs"] [data-ov-item="task:16"]')).to_have_count(1)
+        expect(self.overview().locator("details.ov-section").first).to_contain_text("Needs you")
+        expect(head).to_contain_text(f"{counts['active']} working")
         expect(head).to_contain_text(f"{sum(counts.values())} open items")
 
     def test_another_persons_assignment_never_needs_you_but_the_managers_own_does(self):
@@ -4108,10 +4093,8 @@ class ProjectOverviewTests(WorkbenchHarness):
         self.serve_item(theirs)
         self.serve_item(mine)
         self.open("#/projects/1")
-        self.page.locator("#project-tabs [role=tab]", has_text="Missions").first.click()
-        rows = self.page.locator("#project-missions .mini-row")
-        expect(rows.filter(has_text="T-12").locator(".pill")).to_have_text("Planned")
-        expect(rows.filter(has_text="T-44").locator(".pill")).to_have_text("Needs you")
+        expect(self.overview().locator('[data-ov-item="task:12"] .pill')).to_have_text("Planned")
+        expect(self.overview().locator('[data-ov-item="task:44"] .pill')).to_have_text("Needs you")
         self.open("#/item/12")
         expect(self.page.locator('[data-item="status"]')).to_have_text("Planned")
         self.open("#/item/44")
@@ -4125,10 +4108,8 @@ class ProjectOverviewTests(WorkbenchHarness):
         self.desk["tasks"] = [done, accepted]
         self.api_get["/api/projects/1"] = (200, {"project": self.project, "missions": [done, accepted]})
         self.open("#/projects/1")
-        self.page.locator("#project-tabs [role=tab]", has_text="Missions").first.click()
-        rows = self.page.locator("#project-missions .mini-row")
-        expect(rows.filter(has_text="T-40").locator(".pill")).to_have_text("Ready for review")
-        expect(rows.filter(has_text="T-41").locator(".pill")).to_have_text("Accepted")
+        expect(self.overview().locator('[data-ov-group="review"] [data-ov-item="task:40"]')).to_have_count(1)
+        expect(self.overview().locator('[data-ov-group="accepted"] [data-ov-item="task:41"]')).to_have_count(1)
 
     def test_an_active_mission_is_not_working_when_its_conversation_stopped_or_is_missing(self):
         stopped = self.task(42, "active", owner_session="s-stop")
@@ -4137,11 +4118,9 @@ class ProjectOverviewTests(WorkbenchHarness):
         self.desk["tasks"] = [stopped, nobody]
         self.api_get["/api/projects/1"] = (200, {"project": self.project, "missions": [stopped, nobody]})
         self.open("#/projects/1")
-        self.page.locator("#project-tabs [role=tab]", has_text="Missions").first.click()
-        rows = self.page.locator("#project-missions .mini-row")
-        for code in ("T-42", "T-43"):
-            expect(rows.filter(has_text=code).locator(".pill")).not_to_have_text("Working")
-            expect(rows.filter(has_text=code).locator(".pill")).to_have_text("Blocked")
+        for task_id in (42, 43):
+            expect(self.overview().locator(f'[data-ov-item="task:{task_id}"] .pill')).to_have_text("Blocked")
+            expect(self.overview().locator(f'[data-ov-group="active"] [data-ov-item="task:{task_id}"]')).to_have_count(0)
 
     def test_inbox_reviewed_but_unaccepted_result_offers_a_fresh_review_only(self):
         reviewed = {"kind": "review", "task_id": 8, "code": "T-8", "title": "Mission 8", "result": "Done, but nobody recorded a verdict",
@@ -4202,14 +4181,7 @@ class ProjectOverviewTests(WorkbenchHarness):
             card("Elsewhere legacy", task_id=30)]
         del self.desk["grouped_needs"]
         self.open("#/projects/1")
-        strip = self.overview().locator(".ov-needs")
-        text = strip.inner_text()
-        for shown in ("Explicit one", "Legacy by path"):
-            self.assertIn(shown, text)
-        for hidden in ("Nested sub", "Elsewhere legacy"):
-            self.assertNotIn(hidden, text)
-        self.assertNotIn("approval", text.lower())
-        expect(strip.locator(".ov-needs-head .count-pill")).to_have_text("2")
+        expect(self.overview().locator(".ov-needs")).to_have_count(0)
         self.page.goto("https://krino.test/#/inbox")
         self.page.locator("#project-filter").select_option(self.FOLDER)
         list_ = self.page.locator("#needs-list")
@@ -4232,10 +4204,8 @@ class ProjectOverviewTests(WorkbenchHarness):
         self.desk["needs_you"] = [mine, theirs, loose]
         del self.desk["grouped_needs"]
         self.open("#/projects/1")
-        strip = self.overview().locator(".ov-needs")
-        expect(strip.locator('[data-need-group="other"]')).to_contain_text("1 other item waiting for you")
-        expect(strip).to_contain_text("1 more item not tied to a project")
-        strip.get_by_role("link", name="Open in Inbox").click()
+        self.page.goto("https://krino.test/#/inbox")
+        self.page.locator("#project-filter").select_option(self.FOLDER)
         expect(self.page.locator("#project-filter")).to_have_value(self.FOLDER)
         expect(self.page.locator("#needs-list")).to_contain_text("Mine")
         expect(self.page.locator("#needs-list")).not_to_contain_text("Theirs")
@@ -4372,6 +4342,17 @@ class ProjectOverviewTests(WorkbenchHarness):
         expect(card).to_contain_text("Couldn’t finish: Required folder unavailable; cannot run checks.")
         expect(card.get_by_role("button", name="Retry", exact=True)).to_be_visible()
 
+    def test_a_problem_card_keeps_stop_in_the_overflow_menu(self):
+        self.desk["needs_you"] = [{"kind": "stalled", "session_id": "asst", "reason": "failed",
+                                   "detail": "Required folder unavailable; cannot run checks.", "created_at": STAMP}]
+        self.desk.pop("grouped_needs", None)
+        self.open("#/inbox")
+        card = self.page.locator(".need-stalled")
+        expect(card.locator('[data-decision="destructive"]')).to_have_count(0)
+        expect(card.get_by_role("button", name="Stop", exact=True)).to_have_count(0)
+        card.locator("details.need-more > summary").click()
+        expect(card.locator(".more-list").get_by_role("button", name="Stop", exact=True)).to_be_visible()
+
     def test_a_bare_exit_code_says_the_agent_stopped_and_keeps_the_code_under_details(self):
         self.desk["needs_you"] = [{"kind": "stalled", "session_id": "asst", "reason": "failed",
                                    "detail": "Exited with code 1", "created_at": STAMP}]
@@ -4406,6 +4387,10 @@ class ProjectOverviewTests(WorkbenchHarness):
         self.assertLessEqual(clamp.evaluate("el => el.clientHeight"), round(line_px * 4) + 1)
         card.get_by_role("button", name="Show more").click()
         expect(card.get_by_role("button", name="Show less")).to_be_visible()
+        # Collapsing again re-measures: the clipped preview gets its fade back.
+        card.get_by_role("button", name="Show less").click()
+        expect(clamp).to_have_class(re.compile("clipped"))
+        self.assertNotEqual(clamp.evaluate("el => getComputedStyle(el, '::after').display"), "none")
 
     def test_publish_option_only_when_the_question_is_about_publishing(self):
         self.question_card()
@@ -4546,32 +4531,24 @@ class ProjectOverviewTests(WorkbenchHarness):
                                                   "missions": [queued]})
         self.open("#/projects/7")
         expect(self.overview().locator('[data-ov-item="task:40"]')).to_have_attribute("data-planned-state", "queued")
-        self.overview().get_by_role("link", name="Open in Inbox").click()
+        self.open("#/inbox?project=7")
         expect(self.page).to_have_url(re.compile(r"#/inbox\?project=7$"))
         expect(self.page.locator("#needs-list")).to_contain_text("Name the launch?")
         expect(self.page.locator("#project-filter option:checked")).to_have_text("Quiet launch")
         self.api_get["/api/projects/1"] = (200, {"project": self.project, "missions": []})
         self.open("#/projects/1")
-        expect(self.overview().locator('[data-ov-count="planned"]')).to_have_text("0")
-        expect(self.overview()).to_contain_text("Nothing is underway right now.")
+        expect(self.overview()).to_contain_text("No missions in this project yet.")
         self.assertEqual(self.posts, [])
 
-    def test_attention_and_other_cards_are_never_hidden_by_the_strip(self):
+    def test_attention_and_loose_cards_stay_in_the_inbox(self):
         next(x for x in self.desk["sessions"] if x["id"] == "s-b")["state"] = "running"  # only Inbox cards count here
         attention = {"kind": "attention", "session_id": "s-a", "message": "Come and look", "created_at": STAMP}
         loose = {"kind": "attention", "session_id": "nobody", "message": "Unplaced note", "created_at": STAMP}
         self.desk["needs_you"] = [attention, loose]
         del self.desk["grouped_needs"]
-        self.open("#/projects/1")
-        strip = self.overview().locator(".ov-needs")
-        expect(strip.locator('[data-need-group="other"]')).to_contain_text("1 other item waiting for you")
-        expect(strip.locator(".ov-needs-head .count-pill")).to_have_text("1")
-        expect(strip).to_contain_text("1 more item not tied to a project is waiting in the Inbox.")
-        expect(strip).not_to_contain_text("Nothing needs you")
-        self.desk["needs_you"] = [loose]
-        self.page.reload()
-        expect(self.overview().locator(".ov-needs")).to_contain_text("not tied to a project")
-        expect(self.overview().locator(".ov-needs")).not_to_contain_text("Nothing needs you")
+        self.page.goto("https://krino.test/#/inbox")
+        expect(self.page.locator("#needs-list")).to_contain_text("Come and look")
+        expect(self.page.locator("#needs-list")).to_contain_text("Unplaced note")
 
     def test_ordinary_workflow_runs_are_rows_exactly_once(self):
         def run(rid, status, **extra):
@@ -4642,7 +4619,7 @@ class ProjectOverviewTests(WorkbenchHarness):
         self.api_get["/api/projects/7"] = (200, {"project": {"id": 7, "path": folder, "name": "Quiet launch", "managed": True},
                                                   "missions": [queued]})
         self.open("#/projects/7")
-        self.overview().get_by_role("link", name="Open in Inbox").click()
+        self.open("#/inbox?project=7")
         expect(self.page).to_have_url(re.compile(r"#/inbox\?project=7$"))
         expect(self.page.locator("#project-filter option:checked")).to_have_text("Quiet launch")
         self.page.locator("#rail a.rail-link", has_text="Home").click()
@@ -4656,6 +4633,15 @@ class ProjectOverviewTests(WorkbenchHarness):
         self.page.keyboard.press("Escape")
         self.page.locator("#rail-inbox").click()
         expect(self.page.locator("#project-filter option:checked")).to_have_text("All projects")
+
+    def test_project_overview_is_one_grouped_list_without_the_flat_list_or_strip(self):
+        self.open("#/projects/1")
+        expect(self.page.locator("#project-missions")).to_have_count(0)
+        expect(self.overview().locator(".ov-needs")).to_have_count(0)
+        groups = self.overview().locator("details.ov-section").evaluate_all("(els) => els.map((e) => e.dataset.ovGroup)")
+        self.assertEqual(groups, ["needs", "active", "review", "planned", "accepted"])
+        titles = self.overview().locator("details.ov-section > summary").all_inner_texts()
+        self.assertEqual([t.split()[0] for t in titles], ["Needs", "Working", "Ready", "Planned", "Accepted"])
 
     def test_mock_data_shows_every_section_so_the_overview_can_be_previewed(self):
         self.page.goto("https://krino.test/?mock=1#/projects/2")
@@ -4713,9 +4699,7 @@ class ProjectOverviewTests(WorkbenchHarness):
         self.assertNotIn("completed", self.overview().locator('[data-ov="evidence"]').inner_text())
         expect(self.overview().locator("details.ov-section").last).to_contain_text("No current accepted result")
         self.assertNotIn("Nothing has been accepted yet", self.overview().inner_text())
-        self.page.locator("#project-tabs [role=tab]", has_text="Missions").first.click()
-        badge = self.page.locator("#project-missions .pill")
-        expect(badge).to_have_text("Ready for review")
+        expect(self.overview().locator('[data-ov-group="review"] [data-ov-item="task:22"]')).to_have_count(1)
 
     def test_an_active_item_whose_conversation_is_not_loaded_yet_is_starting(self):
         import datetime
@@ -4812,14 +4796,14 @@ class ProjectOverviewTests(WorkbenchHarness):
         self.api_get["/api/projects"] = (200, {"projects": [self.project]})
         self.open("#/projects")
         card = self.page.locator('[data-project-card="1"]')
-        # Tasks 1, 13, 16 and 18 are in progress; 16 belongs to the other conversation, which stays working.
-        expect(card.locator(".project-counts")).to_contain_text("4 in progress")
+        # Tasks 1, 11 and 18 are working on s-a; 16 waits on the manager (s-b needs you), so it is not working.
+        expect(card.locator(".project-counts")).to_contain_text("3 working")
         for session in self.desk["sessions"]:
             if session["id"] == "s-a":
                 session["state"] = "stopped"
         self.page.evaluate("async () => { window.__core = await import('/ui/modules/core.js'); __core.pollSoon(); }")
         self.page.wait_for_function("() => __core.desk().sessions.find((s) => s.id === 's-a').state === 'stopped'")
-        expect(card.locator(".project-counts")).to_contain_text("1 in progress")
+        expect(card.locator(".project-counts")).to_contain_text("0 working")
 
     def test_header_counts_and_overview_rows_describe_the_same_items(self):
         self.desk["workflow_runs"] = [{"id": "run-9", "workspace_id": 1, "workflow_id": "wf1", "status": "running",
@@ -4828,12 +4812,11 @@ class ProjectOverviewTests(WorkbenchHarness):
         expect(self.overview().locator("[data-ov-item]").first).to_be_attached()
         expect(self.overview()).to_contain_text("Nightly sync")
         open_rows = self.page.locator('#project-overview [data-ov-item]:not([data-ov-section="accepted"])').count()
-        active_rows = self.page.locator('#project-overview [data-ov-item][data-ov-section="active"]').count()
+        active_rows = self.page.locator('#project-overview [data-ov-group="active"] [data-ov-item]').count()
         head = self.page.locator("#project-head .project-counts")
         expect(head).to_contain_text(f"{open_rows} open items")
-        expect(head).to_contain_text(f"{active_rows} in progress")
+        expect(head).to_contain_text(f"{active_rows} working")
         expect(head).not_to_contain_text("open missions")
-
 
 class ItemConversationTests(WorkbenchHarness):
     """The item conversation: one thread per result, attempts as compact cards, raw detail on demand."""
@@ -5631,6 +5614,8 @@ class TrackerWritebackUiTests(AcceptedAndReopenedUiTests):
             expect(line).to_have_text(word)
             expect(line).to_have_attribute("data-writeback", state)
             expect(self.page.locator('[data-item="writeback-retry"]')).to_have_count(1 if state == "failed" else 0)
+            if state == "failed":
+                expect(self.page.locator('[data-item="writeback-retry"]')).to_have_text("Retry GitHub update")
 
     def test_no_label_without_a_link_or_an_acceptance(self):
         self.server_accept("Published at /notes/5")
@@ -6090,7 +6075,6 @@ class SettingsFormsTests(WorkbenchHarness):
         deny = self.page.locator("#deny-disclosure")
         self.assertFalse(mcp.evaluate("(e) => e.open"))
         self.assertFalse(deny.evaluate("(e) => e.open"))
-        expect(self.page.locator("#btn-mcp-key-gen")).to_be_hidden()
         expect(self.page.locator("textarea[name=extra_deny]")).to_be_hidden()
         self.assertEqual(self.page.get_by_text("Extra deny rules", exact=True).count(), 1)
         deny.locator("summary").click()

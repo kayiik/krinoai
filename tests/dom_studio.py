@@ -1496,7 +1496,7 @@ class BoardProjectSearchTests(WorkbenchHarness):
     def test_project_page_has_channel_routines_memory_tabs(self):
         tabs = self.project_tabs()
         expect(tabs.nth(0)).to_have_attribute("aria-selected", "true")
-        expect(self.page.locator("#project-missions")).to_contain_text("T-21")
+        expect(self.page.locator('#project-overview [data-ov-item="task:21"]')).to_have_count(1)
         for hidden in ("#project-channel", "#project-routines", "#project-q"):
             expect(self.page.locator(hidden)).not_to_be_visible()
         tabs.nth(0).focus()
@@ -1504,7 +1504,7 @@ class BoardProjectSearchTests(WorkbenchHarness):
         expect(tabs.nth(1)).to_be_focused()
         expect(self.page.locator("#project-channel-form")).to_be_attached()
         expect(self.page.locator("#project-messages")).to_be_visible()
-        expect(self.page.locator("#project-missions")).not_to_be_visible()
+        expect(self.page.locator("#project-overview")).not_to_be_visible()
         tabs.nth(2).click()
         expect(self.page.locator("#project-routines")).to_contain_text("Weekly sweep")
         expect(self.page.locator("#project-routines")).not_to_contain_text("Legacy nightly")

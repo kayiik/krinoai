@@ -279,6 +279,19 @@
           <div class="form-actions"><button type="submit" class="btn btn-primary btn-sm">Update access code</button></div>
         </form>
       </section>
+      <section class="card panel" aria-labelledby="h-mcp-key">
+        <h2 id="h-mcp-key">MCP key</h2>
+        <p class="hint">Keys let external agents (Copilot CLI, Claude Code, OpenCode, Cursor) use Krino’s MCP endpoint. What they can do is described under Advanced.</p>
+        <div class="page-head" style="margin-bottom:6px;align-items:center;gap:8px">
+          <span class="topbar-spacer"></span>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-mcp-key-gen">Generate MCP key</button>
+          <button type="button" class="btn btn-sm btn-ghost" id="btn-mcp-key-revoke" hidden>Revoke</button>
+        </div>
+        <label class="field" style="max-width:300px"><span>Key label <small>which client is this for?</small></span><input id="mcp-key-label" maxlength="32" placeholder="default" autocomplete="off"></label>
+        <p class="hint mono" id="mcp-key-status"></p>
+        <div id="mcp-key-list"></div>
+        <pre id="mcp-key-snippet" class="mono" style="margin-top:8px;padding:10px;overflow:auto" hidden></pre>
+      </section>
     </div>
 
     <div class="tab-body settings-panel" role="tabpanel" id="sp-advanced" aria-labelledby="st-advanced" hidden>
@@ -306,16 +319,7 @@
       </section>
       <details class="card panel disclosure" id="mcp-disclosure">
         <summary><strong>Steer Krino via MCP</strong></summary>
-        <div class="page-head" style="margin-bottom:6px;align-items:center;gap:8px">
-          <span class="topbar-spacer"></span>
-          <button type="button" class="btn btn-primary btn-sm" id="btn-mcp-key-gen">Generate MCP key</button>
-          <button type="button" class="btn btn-sm btn-ghost" id="btn-mcp-key-revoke" hidden>Revoke</button>
-        </div>
-        <p class="hint">Expose Krino’s Streamable HTTP MCP endpoint so external agents (Copilot CLI, Claude Code, OpenCode, Cursor) can inspect the desk, create/manage missions, and steer live conversations.</p>
-        <label class="field" style="max-width:300px"><span>Key label <small>which client is this for?</small></span><input id="mcp-key-label" maxlength="32" placeholder="default" autocomplete="off"></label>
-        <p class="hint mono" id="mcp-key-status"></p>
-        <div id="mcp-key-list"></div>
-        <pre id="mcp-key-snippet" class="mono" style="margin-top:8px;padding:10px;overflow:auto" hidden></pre>
+        <p class="hint">Exposes Krino’s Streamable HTTP MCP endpoint so external agents can inspect the desk, create and manage missions, and steer live conversations. Keys are created under <a href="#/settings/access">Access</a>.</p>
       </details>
       <details class="card panel disclosure" id="claude-print-box">
         <summary><strong>Claude Code print</strong> <span class="hint">one-shot text only</span></summary>
@@ -419,14 +423,6 @@
       </div>
       <div id="project-overview" class="ov" aria-label="Project overview"></div>
       <div class="tab-body project-main" role="tabpanel" id="ppanel-missions" aria-labelledby="ptab-missions">
-        <section class="card panel" aria-labelledby="project-missions-title">
-          <div class="panel-head">
-            <span class="ico-slot" data-ico="task" aria-hidden="true"></span>
-            <h2 id="project-missions-title">Missions</h2>
-            <span class="count-pill" id="project-missions-count"></span>
-          </div>
-          <div id="project-missions"></div>
-        </section>
       </div>
 
       <div class="tab-body project-main" role="tabpanel" id="ppanel-conversations" aria-labelledby="ptab-conversations" hidden>
