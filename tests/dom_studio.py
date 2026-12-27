@@ -2603,6 +2603,9 @@ class SettingsPageTests(WorkbenchHarness):
     def save(self, name="Save"):
         self.page.get_by_role("button", name=name, exact=True).click()
 
+    def tier(self, name):
+        return self.page.locator("#model-tier-fields").get_by_label(name)
+
     def test_settings_is_a_page_with_six_tabs(self):
         self.open("#/settings")
         expect(self.page.locator("#view-settings")).to_be_visible()
@@ -2938,9 +2941,9 @@ class SettingsPageTests(WorkbenchHarness):
 
     def test_models_tab_saves_tiers_only(self):
         self.open("#/settings/models")
-        expect(self.field("Workhorse")).to_have_value("mai-code-2")
-        self.field("Fast").fill("tiny")
-        self.save()
+        expect(self.tier("Workhorse")).to_have_value("mai-code-2")
+        self.tier("Fast").fill("tiny")
+        self.save("Save mappings")
         self.assertEqual(self.bodies["/api/settings"], {"model_tiers": {"fast": "tiny", "workhorse": "mai-code-2", "frontier": None}})
 
     def test_held_schedule_links_to_mapping_then_requires_explicit_enable(self):
@@ -2952,8 +2955,8 @@ class SettingsPageTests(WorkbenchHarness):
         row = self.page.locator("#schedule-list article")
         expect(row).to_contain_text(reason)
         row.get_by_role("link", name="Open model settings").click()
-        self.field("Fast").fill("fixture-model")
-        self.save()
+        self.tier("Fast").fill("fixture-model")
+        self.save("Save mappings")
         self.assertEqual(self.bodies["/api/settings"]["model_tiers"]["fast"], "fixture-model")
         self.page.get_by_role("tab", name="Advanced").click()
         self.page.get_by_label("Show legacy schedules").check()
@@ -2991,20 +2994,18 @@ class SettingsPageTests(WorkbenchHarness):
         self.assertEqual(self.posts, [])
 
     def test_clis_and_defaults_tabs_keep_their_controls(self):
-        self.api_get["/api/settings"] = (200, {**self.desk["settings"],
-            "server_harness": {"protocol": "opencode-health-v1", "url": "http://127.0.0.1:7777"}})
-        self.api_post["/api/harnesses/server/test"] = {"connected": True, "ready": True, "can_execute": False}
         self.open("#/settings/clis")
-        self.page.get_by_role("button", name="Test connection").click()
-        expect(self.page.get_by_role("status").filter(has_text="execution unavailable")).to_be_visible()
+        expect(self.page.get_by_role("button", name="Add CLI or Server")).to_be_visible()
+        self.open("#/settings/advanced")
+        self.page.locator("#claude-print-box > summary").click()
         self.field("Claude executable").fill(r"C:\fixtures\claude.exe")
         self.field("Claude model ID").fill("fixture-model")
-        self.page.get_by_label("Supply the dedicated KRINO_CLAUDE_API_KEY to Claude").check()
+        self.page.get_by_label("Supply KRINO_CLAUDE_API_KEY to Claude").check()
         self.save()
         body = self.bodies["/api/settings"]
         self.assertEqual(body["generic_harness"], {"protocol": "claude-print-v1", "executable": r"C:\fixtures\claude.exe",
                                                    "model": "fixture-model", "secret_env": "KRINO_CLAUDE_API_KEY"})
-        self.assertEqual(body["server_harness"]["url"], "http://127.0.0.1:7777")
+        self.assertNotIn("server_harness", body)
         self.open("#/settings/defaults")
         self.field("Max agents at once").fill("5")
         self.page.get_by_label("Default permissions").select_option("read-only")
@@ -3416,10 +3417,8 @@ class PlainCopyTests(WorkbenchHarness):
         expect(self.page.locator("#needs-list .need-approval")).to_be_visible()
         self.assert_folded("ap1 · dir_access", "--add-dir")
         self.open("#/settings/clis")
-        expect(self.page.locator("#form-clis")).to_be_visible()
-        self.assertNotIn("supervised exit", self.visible())
-        self.assertNotIn("workspace grants", self.visible())
-        self.assertIn("supervised exit", self.folded())
+        expect(self.page.locator("#sp-clis")).to_be_visible()
+        self.assert_folded("keeps its generated config")
         self.desk["routines"] = [{"id": "r1", "name": "Weekly", "agent_id": "coder", "workspace": "C:\\w", "workspace_id": 1,
                                   "repeat": {"kind": "weekly", "weekdays": [1], "time": "09:00", "timezone": "local"},
                                   "enabled": True, "revision": 1}]
