@@ -79,6 +79,10 @@ jobs:
             dom_item_title_bar.ItemTitleBarTests \
             dom_settings_polish.SettingsPolishTests \
             dom_studio.KrinoUiTests.test_control_borders_and_focus_stay_visible_with_light_accents \
+            dom_studio.MissionMessageTests.test_put_back_reference_write_failure_stays_recoverable_after_reload \
+            dom_studio.MissionMessageTests.test_partial_put_back_replay_preserves_edits_and_reference_positions \
+            dom_studio.MissionMessageTests.test_partial_put_back_does_not_relink_an_explicitly_removed_reference \
+            dom_studio.MissionMessageTests.test_partial_put_back_empty_text_reloads_new_reference_without_duplicate_send \
             dom_item_reopen_draft.ItemReopenDraftTests \
             dom_form_folder.FormFolderTests \
             dom_timeline_repeat.TimelineRepeatTests

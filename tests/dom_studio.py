@@ -2155,6 +2155,9 @@ class MissionMessageTests(WorkbenchHarness):
             self.page.locator("[data-composer-refs='sv-msg'] [data-id='assistant'] button").click()
             ta.fill(expected)  # Same visible words, now without a selected reference.
             refs = []
+            # The removal is journaled under a lock; reload only once it is durable.
+            self.page.wait_for_function("""() => { const k = Object.keys(localStorage).find(k => k.startsWith("krino.pending-message."));
+              return JSON.parse(localStorage[k]).restoring?.editedRefs?.length === 0; }""")
             self.page.reload()
         elif edit:
             expect(ta).to_have_value(expected)
@@ -2173,9 +2176,15 @@ class MissionMessageTests(WorkbenchHarness):
             self.page.locator("#sv-msg-mention-list [data-kind=workflow]").click()
             expected = "Correction: " + expected + "plus @Ship it "
             refs.append("workflow:wf1")
+            # The chip edit is journaled under a lock; reload only once it is durable.
+            self.page.wait_for_function("""() => { const k = Object.keys(localStorage).find(k => k.startsWith("krino.pending-message."));
+              return JSON.parse(localStorage[k]).restoring?.editedRefs?.length === 3; }""")
             expect(ta).to_have_value(expected)
             self.page.reload()
         put_back.click()
+        # The failed attempt already painted the text, so only the retired notice
+        # shows the retry finished; reloading earlier interrupts it.
+        expect(put_back).to_have_count(0)
         expect(ta).to_have_value(expected)
         self.page.reload()
         expect(ta).to_have_value(expected)
