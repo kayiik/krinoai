@@ -57,6 +57,9 @@ jobs:
             dom_workbench.WorkbenchTests.test_run_gate_keeps_feedback_while_inspecting_its_upstream_step \
             dom_workbench.ProjectConversationTests \
             dom_studio.ConversationHistoryRefreshTests \
+            dom_studio.InboxDecisionTests.test_questions_send_waits_for_every_answer_mode_and_names_the_agent_in_publish \
+            dom_studio.InboxDecisionTests.test_publish_toggle_appears_only_for_publishing_questions_and_names_the_agent \
+            dom_studio.InboxDecisionTests.test_open_more_menus_forms_and_filters_fit_and_stay_legible \
             dom_studio.BoardProjectSearchTests.test_project_page_has_channel_routines_memory_tabs \
             dom_workbench.RuntimeMachineTests \
             dom_workbench.WorkbenchTests.test_access_inbox_scopes_each_decision_and_retains_partial_or_failure \

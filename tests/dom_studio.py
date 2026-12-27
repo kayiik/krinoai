@@ -634,9 +634,15 @@ class InboxDecisionTests(WorkbenchHarness):
         card = self.page.locator("#needs-list .need-questions")
         send = card.get_by_role("button", name="Send answers", exact=True)
         expect(send).to_be_disabled()
-        expect(card.get_by_label("Let Assistant publish (push, open a PR) in its next turn")).to_have_count(1)
+        expect(card.locator("label.publish")).to_have_count(0)
         card.locator("label.choice").click()
         expect(send).to_be_enabled()
+
+    def test_publish_toggle_appears_only_for_publishing_questions_and_names_the_agent(self):
+        self.show("questions", questions={"questions": [
+            {"id": "a", "headline": "Should it push the branch?", "choices": [{"id": "x", "label": "X"}]}]})
+        card = self.page.locator("#needs-list .need-questions")
+        expect(card.get_by_label("Run Assistant's next step with Autopilot permissions: it may push, open pull requests and contact people")).to_have_count(1)
 
     def review_send_back(self, target):
         self.api_post["/api/tasks/8/action"] = {"task": {"id":8,"status":"active"}, "follow_up": target}
@@ -740,7 +746,7 @@ class InboxDecisionTests(WorkbenchHarness):
                               "#needs-list .inline-form textarea", "#needs-filters button"):
                     self.check_controls(self.page.locator(scope), scope)
                 chips = self.page.locator("#needs-filters button")
-                chips.filter(has_text="Decisions").click()
+                chips.filter(has_text="Reviews").click()
                 self.check_controls(chips, "pressed chips")
 
     def test_os_dark_preference_does_not_introduce_a_dark_look(self):
