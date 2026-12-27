@@ -2990,7 +2990,7 @@ class WorkbenchTests(WorkbenchHarness):
         self.open_activity()
         buttons = self.page.locator("#insp-working button.insp-step")
         expect(buttons).to_have_count(1)
-        expect(buttons.first).to_contain_text("attempt 2")
+        expect(buttons.first).to_contain_text("Attempt 2")
 
     def test_lost_start_response_retries_the_original_request_even_after_the_form_is_edited(self):
         self.desk["workflows"][0]["definition"] = {"steps": [{"key": "g", "kind": "gate", "prompt": "ok", "depends_on": []}]}

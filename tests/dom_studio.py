@@ -2436,11 +2436,14 @@ class MissionMessageTests(WorkbenchHarness):
         expect(self.page.locator("#sv-workflow").get_by_role("heading", name="Progress")).to_be_visible()
         self.assertEqual(self.page.locator("#sv-workflow [aria-label^='Workflow']").count(), 0)
 
-    def test_mobile_conversation_and_composer_precede_progress(self):
+    def test_mobile_progress_stays_folded_and_the_composer_follows_the_conversation(self):
         self.page.set_viewport_size({"width": 390, "height": 844})
+        fold = self.page.locator("#sv-activity-fold")
+        expect(fold).to_be_visible()
+        self.assertFalse(fold.evaluate("(el) => el.open"))
+        timeline = self.page.locator("#tl-scroll").bounding_box()
         composer = self.page.locator("#sv-composer").bounding_box()
-        progress = self.page.locator("#sv-workflow").bounding_box()
-        self.assertLessEqual(composer["y"] + composer["height"], progress["y"])
+        self.assertLessEqual(timeline["y"] + timeline["height"], composer["y"] + 1)
 
 
 TABS = ["Personalization", "Models", "CLIs", "Defaults", "Access", "Advanced"]
@@ -2579,10 +2582,9 @@ class ModelPickerTests(WorkbenchHarness):
         self.page.locator("#nw-more summary").click()
         picker.locator("select").select_option(label="A specific model ID…")
         self.page.locator("#nw-brief").fill("Talk it over")
-        self.page.locator("#nw-convo").click()
-        expect(self.page.locator("#toasts")).to_contain_text("Enter a model ID")
+        expect(self.page.locator("#nw-convo")).to_be_disabled()
+        expect(self.page.locator("#nw-review-error")).to_contain_text("Choose a model that is set up")
         self.assertNotIn("/api/sessions", self.bodies)
-        expect(self.page.locator("#toasts")).not_to_contain_text("Enter a model ID", timeout=10000)
         self.page.locator("#nw-board").click()
         expect(self.page.locator("#toasts")).to_contain_text("Enter a model ID")
         self.assertNotIn("/api/tasks", self.bodies)
