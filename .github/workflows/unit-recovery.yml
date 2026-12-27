@@ -62,6 +62,8 @@ jobs:
             dom_workbench.WorkbenchTests.test_settings_harnesses_and_tiers \
             dom_studio.KrinoUiTests.test_playground_tokens_and_defaults \
             dom_studio.InboxDecisionTests.test_os_dark_preference_does_not_introduce_a_dark_look \
+            dom_studio.InboxDecisionTests \
+            dom_studio.KrinoUiTests \
             dom_studio.BoardProjectSearchTests.test_project_page_has_channel_routines_memory_tabs \
             dom_workbench.RuntimeMachineTests \
             dom_workbench.WorkbenchTests.test_access_inbox_scopes_each_decision_and_retains_partial_or_failure \
@@ -83,7 +85,6 @@ jobs:
             dom_item_system_notices.ItemSystemNoticeTests \
             dom_item_title_bar.ItemTitleBarTests \
             dom_settings_polish.SettingsPolishTests \
-            dom_studio.KrinoUiTests.test_control_borders_and_focus_stay_visible_with_light_accents \
             dom_item_reopen_draft.ItemReopenDraftTests \
             dom_form_folder.FormFolderTests \
             dom_timeline_repeat.TimelineRepeatTests
