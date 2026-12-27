@@ -2023,9 +2023,9 @@ class MissionMessageTests(WorkbenchHarness):
         self.page.locator("#sv-msg").fill("Keep this draft")
         self.page.get_by_role("button", name="Undo", exact=True).click()
         self.page.clock.fast_forward(5100)
-        text = self.page.locator("#sv-msg").input_value()
-        self.assertIn("Paint it blue", text)
-        self.assertIn("Keep this draft", text)
+        # Undo restores the text under a lock; wait for it to land in the box.
+        expect(self.page.locator("#sv-msg")).to_have_value(re.compile("Paint it blue"))
+        self.assertIn("Keep this draft", self.page.locator("#sv-msg").input_value())
         self.assertEqual(next(iter(self.pending_sends.values()))["status"], "cancelled")
 
     def test_send_posts_once_after_five_seconds(self):
