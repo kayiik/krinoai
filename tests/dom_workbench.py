@@ -6393,6 +6393,11 @@ class SessionChatTests(WorkbenchHarness):
 
 
     def test_the_reconnecting_banner_shows_only_while_the_stream_is_down(self):
+        # The harness answers the stream request with plain JSON, so a real EventSource errors at an arbitrary
+        # moment and flips the banner on its own. Swap in a silent one: only the test drives the live state.
+        self.page.add_init_script(
+            "window.EventSource = class { constructor() { this.readyState = 0; } close() {} addEventListener() {} };"
+            " window.EventSource.CLOSED = 2;")
         self.open("#/session/asst")
         banner = self.page.locator("#tl-live")
         def set_live(state, reason=""):

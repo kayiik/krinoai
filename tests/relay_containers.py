@@ -58,6 +58,19 @@ def run(cmd, **kw):
     return subprocess.run(cmd, check=True, text=True, capture_output=True, **kw)
 
 
+def run_retrying(cmd, attempts=4, **kw):
+    # A step that pulls from a registry: retry transient network failures with backoff and show why each failed.
+    for attempt in range(1, attempts + 1):
+        try:
+            return run(cmd, **kw)
+        except subprocess.CalledProcessError as exc:
+            detail = (exc.stderr or exc.stdout or "").strip()[-800:]
+            print(f"{' '.join(cmd[:2])} failed (attempt {attempt}/{attempts}): {detail}", file=sys.stderr, flush=True)
+            if attempt == attempts:
+                raise
+            time.sleep(5 * attempt)
+
+
 def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -121,7 +134,7 @@ def main():
                 "COPY krino-relay /usr/local/bin/krino-relay\n"
                 "COPY worker.py /usr/local/bin/worker.py\n"
                 "RUN chmod +x /usr/local/bin/krino-relay /usr/local/bin/worker.py\n")
-            run(["docker", "build", "-q", "-t", "krino-relay-worker:test", str(ctx)])
+            run_retrying(["docker", "build", "-q", "-t", "krino-relay-worker:test", str(ctx)])
 
             desk = folder / "desk-state"
             work = folder / "project"

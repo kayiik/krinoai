@@ -354,8 +354,7 @@ class KrinoUiTests(WorkbenchHarness):
         border = self.page.evaluate("() => getComputedStyle(document.querySelector('#btn-jump')).borderTopColor")
         self.assertGreaterEqual(contrast(channels(border), WHITE), 3.0)
         self.page.locator("#btn-jump").focus()
-        ring = self.page.evaluate("() => getComputedStyle(document.querySelector('#btn-jump')).boxShadow")
-        ring_color = re.findall(r"rgb\([^)]*\)", ring)[-1]
+        ring_color = self.page.evaluate("() => getComputedStyle(document.querySelector('#btn-jump')).outlineColor")
         self.assertGreaterEqual(contrast(channels(ring_color), WHITE), 3.0)
 
     def test_unoffered_accent_uses_the_default(self):
@@ -370,13 +369,13 @@ class KrinoUiTests(WorkbenchHarness):
             "() => { const s = getComputedStyle(document.documentElement);"
             " return Object.fromEntries(['--bg','--surface','--surface-2','--border','--divider','--fg','--fg2','--muted','--accent',"
             "'--good','--warn','--bad','--info','--radius','--btn-radius'].map((k) => [k, s.getPropertyValue(k).trim()])); }")
-        self.assertEqual(tokens["--bg"], "#f7f8fc")
-        self.assertEqual(tokens["--surface-2"], "#f1f3f9")
-        self.assertEqual((tokens["--border"], tokens["--divider"]), ("#dfe3ed", "#eff0f3"))
-        self.assertEqual((tokens["--fg"], tokens["--fg2"], tokens["--muted"]), ("#171c2e", "#394057", "#656e82"))
+        self.assertEqual(tokens["--bg"], "#f6f7f9")
+        self.assertEqual(tokens["--surface-2"], "#f3f4f7")
+        self.assertEqual((tokens["--border"], tokens["--divider"]), ("#e2e5eb", "#eef0f3"))
+        self.assertEqual((tokens["--fg"], tokens["--fg2"], tokens["--muted"]), ("#171a21", "#3b414d", "#5f6775"))
         self.assertEqual((tokens["--good"], tokens["--warn"], tokens["--bad"], tokens["--info"]),
                          ("#12805c", "#b45309", "#c0362c", "#3b5bdb"))
-        self.assertEqual((tokens["--radius"], tokens["--btn-radius"]), ("17px", "10px"))
+        self.assertEqual((tokens["--radius"], tokens["--btn-radius"]), ("12px", "8px"))
         self.assertEqual(tokens["--accent"], "#5b5bd6")
         expect(self.page.locator(".brand-name")).to_have_text("Krino")
         self.assertIn("Home", self.page.locator("#rail a.rail-link").first.inner_text())
@@ -754,7 +753,7 @@ class InboxDecisionTests(WorkbenchHarness):
                     bg('#needs-list .more-list')];
         }""")
         self.assertEqual(look[0], "light")
-        self.assertEqual(look[1:], ["rgb(247, 248, 252)", "rgb(255, 255, 255)", "rgb(255, 255, 255)"])
+        self.assertEqual(look[1:], ["rgb(246, 247, 249)", "rgb(255, 255, 255)", "rgb(255, 255, 255)"])
 
     def test_gate_and_result_cards_carry_the_table_kind_tags(self):
         self.show("gate", "review")
