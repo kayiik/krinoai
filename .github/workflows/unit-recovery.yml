@@ -63,7 +63,6 @@ jobs:
             dom_studio.LegacyDraftTests \
             dom_studio.WorkflowRunTests \
             dom_studio.BoardProjectSearchTests \
-            dom_studio.MissionMessageTests.test_mobile_progress_stays_folded_and_the_composer_follows_the_conversation \
             dom_workbench.WorkbenchTests.test_home_shows_only_the_latest_attempt_of_each_step \
             dom_studio.SettingsPageTests \
             dom_studio.PlainCopyTests \
@@ -91,6 +90,7 @@ jobs:
             dom_item_system_notices.ItemSystemNoticeTests \
             dom_item_title_bar.ItemTitleBarTests \
             dom_settings_polish.SettingsPolishTests \
+            dom_studio.MissionMessageTests \
             dom_item_reopen_draft.ItemReopenDraftTests \
             dom_form_folder.FormFolderTests \
             dom_timeline_repeat.TimelineRepeatTests
