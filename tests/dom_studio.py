@@ -354,8 +354,7 @@ class KrinoUiTests(WorkbenchHarness):
         border = self.page.evaluate("() => getComputedStyle(document.querySelector('#btn-jump')).borderTopColor")
         self.assertGreaterEqual(contrast(channels(border), WHITE), 3.0)
         self.page.locator("#btn-jump").focus()
-        ring = self.page.evaluate("() => getComputedStyle(document.querySelector('#btn-jump')).boxShadow")
-        ring_color = re.findall(r"rgb\([^)]*\)", ring)[-1]
+        ring_color = self.page.evaluate("() => getComputedStyle(document.querySelector('#btn-jump')).outlineColor")
         self.assertGreaterEqual(contrast(channels(ring_color), WHITE), 3.0)
 
     def test_unoffered_accent_uses_the_default(self):
