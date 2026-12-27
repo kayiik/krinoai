@@ -52,7 +52,7 @@
 
   /* Older names the views still use, now fed by the tokens above. */
   --sunken: var(--surface-2);
-  --border-strong: #8590a2;
+  --border-strong: #cfd4dc;
   --text: var(--fg);
   --text-2: var(--fg2);
   --faint: var(--muted);
@@ -662,7 +662,7 @@ select { appearance: none; padding-right: 30px; background-image: linear-gradien
 .sched.off .sched-name { color: var(--muted); }
 .switch { position: relative; display: inline-flex; width: 34px; height: 20px; flex: none; }
 .switch input { position: absolute; inset: 0; opacity: 0; margin: 0; cursor: pointer; z-index: 1; }
-.switch span { position: absolute; inset: 0; border-radius: 999px; background: var(--border-strong); transition: background .15s; }
+.switch span { position: absolute; inset: 0; border-radius: 999px; background: var(--control-border); transition: background .15s; }
 .switch span::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0, 0, 0, .25); transition: transform .15s; }
 .switch input:checked + span { background: var(--accent); }
 .switch input:checked + span::after { transform: translateX(14px); }
@@ -2006,7 +2006,7 @@ input:not([type="checkbox"]):not([type="radio"]):focus-visible, select:focus-vis
 .conn { font-weight: 600; padding: 4px 10px; }
 
 /* Buttons and links: one size, one radius, quiet secondaries, a visible focus ring. */
-.btn { height: 34px; padding: 0 var(--sp-3); border-radius: var(--btn-radius); border-color: var(--border-strong); font-weight: 600; font-size: 13.5px; }
+.btn { height: 34px; padding: 0 var(--sp-3); border-radius: var(--btn-radius); border-color: var(--control-border); font-weight: 600; font-size: 13.5px; }
 .btn-primary { background: var(--accent); border-color: var(--accent); box-shadow: none; }
 .btn-primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
 .btn-sm { height: 30px; padding: 0 10px; border-radius: var(--btn-radius); font-size: 13px; }
@@ -2030,8 +2030,8 @@ a { text-underline-offset: 2px; }
 .chip-code { border-radius: var(--radius-xs); }
 
 /* Forms: one control height and label style everywhere. */
-input:not([type="checkbox"]):not([type="radio"]), select { min-height: 36px; border-color: var(--border-strong); border-radius: var(--btn-radius); }
-textarea { border-color: var(--border-strong); border-radius: var(--btn-radius); }
+input:not([type="checkbox"]):not([type="radio"]), select { min-height: 36px; border-color: var(--control-border); border-radius: var(--btn-radius); }
+textarea { border-color: var(--control-border); border-radius: var(--btn-radius); }
 .field > span, .field > legend { font-size: var(--fs-sm); font-weight: 600; color: var(--text-2); }
 .tabs-line { gap: var(--sp-1); border-bottom: 1px solid var(--border); margin: 0 0 var(--sp-4); }
 .tabs-line [role="tab"], .tabs-line .tab-link { padding: var(--sp-2) var(--sp-3); font-size: 14px; }
@@ -2223,7 +2223,7 @@ a.ov-title:hover { color: var(--accent-text); }
 .alt { height: 26px; font-size: 12.5px; }
 .q-foot { padding-top: var(--sp-3); }
 .rec { background: var(--status-done-soft); color: var(--status-done); }
-.filter-chip { border-radius: 999px; border-color: var(--border-strong); }
+.filter-chip { border-radius: 999px; border-color: var(--control-border); }
 .need-actions { gap: var(--sp-2); margin-top: var(--sp-3); }
 
 /* ---------- New mission modal and New project form ---------- */
