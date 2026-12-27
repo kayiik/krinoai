@@ -52,7 +52,7 @@
 
   /* Older names the views still use, now fed by the tokens above. */
   --sunken: var(--surface-2);
-  --border-strong: #cfd4dc;
+  --border-strong: #8590a2;
   --text: var(--fg);
   --text-2: var(--fg2);
   --faint: var(--muted);
@@ -142,7 +142,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
 code, pre, .mono { font-family: var(--mono); font-size: 12.5px; }
 [hidden] { display: none !important; }
 :focus { outline: none; }
-:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 2px; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
 .skip { position: absolute; left: 8px; top: -40px; z-index: 100; background: var(--surface); padding: 6px 10px; border-radius: var(--radius-sm); box-shadow: var(--shadow-lg); }
 .skip:focus { top: 8px; }
@@ -2014,7 +2014,7 @@ input:not([type="checkbox"]):not([type="radio"]):focus-visible, select:focus-vis
 .btn-ghost, .btn-quiet { border-color: transparent; background: transparent; color: var(--text-2); }
 .btn-quiet { border-color: var(--border); }
 .btn-ghost:hover, .btn-quiet:hover { background: var(--surface-2); color: var(--text); }
-.btn:focus-visible, .icon-btn:focus-visible, a:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.btn:focus-visible, .icon-btn:focus-visible, a:focus-visible, summary:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 2px; }
 a { text-underline-offset: 2px; }
 
 /* Semantic status badges. */
