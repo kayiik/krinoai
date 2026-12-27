@@ -57,6 +57,11 @@ jobs:
             dom_workbench.WorkbenchTests.test_run_gate_keeps_feedback_while_inspecting_its_upstream_step \
             dom_workbench.ProjectConversationTests \
             dom_studio.ConversationHistoryRefreshTests \
+            dom_studio.SettingsPageTests \
+            dom_studio.PlainCopyTests \
+            dom_workbench.WorkbenchTests.test_settings_harnesses_and_tiers \
+            dom_studio.KrinoUiTests.test_playground_tokens_and_defaults \
+            dom_studio.InboxDecisionTests.test_os_dark_preference_does_not_introduce_a_dark_look \
             dom_studio.InboxDecisionTests \
             dom_studio.KrinoUiTests \
             dom_studio.BoardProjectSearchTests.test_project_page_has_channel_routines_memory_tabs \
