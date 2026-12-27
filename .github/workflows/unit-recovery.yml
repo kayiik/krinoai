@@ -57,6 +57,19 @@ jobs:
             dom_workbench.WorkbenchTests.test_run_gate_keeps_feedback_while_inspecting_its_upstream_step \
             dom_workbench.ProjectConversationTests \
             dom_studio.ConversationHistoryRefreshTests \
+            dom_studio.ModelPickerTests \
+            dom_studio.HomeConversationTests \
+            dom_studio.FreshConversationTests \
+            dom_studio.LegacyDraftTests \
+            dom_studio.WorkflowRunTests \
+            dom_studio.BoardProjectSearchTests \
+            dom_studio.MissionMessageTests.test_mobile_progress_stays_folded_and_the_composer_follows_the_conversation \
+            dom_workbench.WorkbenchTests.test_home_shows_only_the_latest_attempt_of_each_step \
+            dom_studio.SettingsPageTests \
+            dom_studio.PlainCopyTests \
+            dom_workbench.WorkbenchTests.test_settings_harnesses_and_tiers \
+            dom_studio.InboxDecisionTests \
+            dom_studio.KrinoUiTests \
             dom_studio.BoardProjectSearchTests.test_project_page_has_channel_routines_memory_tabs \
             dom_workbench.RuntimeMachineTests \
             dom_workbench.WorkbenchTests.test_access_inbox_scopes_each_decision_and_retains_partial_or_failure \
@@ -78,7 +91,6 @@ jobs:
             dom_item_system_notices.ItemSystemNoticeTests \
             dom_item_title_bar.ItemTitleBarTests \
             dom_settings_polish.SettingsPolishTests \
-            dom_studio.KrinoUiTests.test_control_borders_and_focus_stay_visible_with_light_accents \
             dom_studio.MissionMessageTests.test_put_back_reference_write_failure_stays_recoverable_after_reload \
             dom_studio.MissionMessageTests.test_partial_put_back_replay_preserves_edits_and_reference_positions \
             dom_studio.MissionMessageTests.test_partial_put_back_does_not_relink_an_explicitly_removed_reference \

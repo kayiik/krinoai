@@ -1714,34 +1714,26 @@ class WorkbenchTests(WorkbenchHarness):
         self.assertEqual(self.bodies[path], {"text": "Summarize this note", "selection": cfg})
 
     def test_settings_harnesses_and_tiers(self):
-        self.api_get["/api/settings"] = (200, {"max_agents": 2, "model_tiers": {"fast": "tiny"},
-            "server_harness": {"protocol": "opencode-health-v1", "url": "http://127.0.0.1:7777"}})
-        self.api_post["/api/harnesses/server/test"] = {"connected": True, "ready": True, "can_execute": False}
+        self.desk["settings"]["model_tiers"] = {"fast": "tiny"}
         self.open("#/settings/models")
-        expect(self.page.get_by_label("Fast", exact=True)).to_have_value("tiny")
-        self.page.get_by_label("Frontier", exact=True).fill("large")
+        tiers = self.page.locator("#model-tier-fields")
+        expect(tiers.get_by_label("Fast")).to_have_value("tiny")
+        tiers.get_by_label("Frontier").fill("large")
         self.page.locator("#form-models").get_by_role("button", name="Save").click()
         self.page.wait_for_timeout(100)
         self.assertEqual(self.bodies["/api/settings"], {"model_tiers": {"fast": "tiny", "workhorse": None, "frontier": "large"}})
-        self.page.locator("#st-clis").click()
+        self.open("#/settings/advanced")
+        self.page.locator("#claude-print-box > summary").click()
         dialog = self.page.locator("#form-clis")
-        dialog.get_by_role("button", name="Test connection").click()
-        expect(self.page.locator("#harness-status")).to_contain_text("execution unavailable")
         dialog.get_by_label("Claude executable", exact=True).fill(r"C:\fixtures\claude.exe")
         dialog.get_by_label("Claude model ID", exact=True).fill("fixture-model")
-        dialog.get_by_label("Supply the dedicated KRINO_CLAUDE_API_KEY to Claude").check()
-        dialog.get_by_label("Use KRINO_OPENCODE_PASSWORD for HTTP Basic authentication").check()
-        dialog.get_by_label("Basic username", exact=True).fill("local")
+        dialog.get_by_label("Supply KRINO_CLAUDE_API_KEY to Claude").check()
         dialog.get_by_role("button", name="Save").click()
         self.page.wait_for_timeout(100)
-        self.assertEqual(self.bodies["/api/harnesses/server/test"], {})
         self.assertNotIn("model_tiers", self.bodies["/api/settings"])
         self.assertEqual(self.bodies["/api/settings"]["generic_harness"], {
             "protocol":"claude-print-v1", "executable":r"C:\fixtures\claude.exe", "model":"fixture-model",
             "secret_env":"KRINO_CLAUDE_API_KEY"})
-        self.assertEqual(self.bodies["/api/settings"]["server_harness"], {
-            "protocol":"opencode-server-v1", "url":"http://127.0.0.1:7777",
-            "secret_env":"KRINO_OPENCODE_PASSWORD", "username":"local"})
 
     def test_settings_link_opens_a_page_and_leaving_returns_to_the_route(self):
         self.open("#/inbox")
@@ -2990,7 +2982,7 @@ class WorkbenchTests(WorkbenchHarness):
         self.open_activity()
         buttons = self.page.locator("#insp-working button.insp-step")
         expect(buttons).to_have_count(1)
-        expect(buttons.first).to_contain_text("attempt 2")
+        expect(buttons.first).to_contain_text("Attempt 2")
 
     def test_lost_start_response_retries_the_original_request_even_after_the_form_is_edited(self):
         self.desk["workflows"][0]["definition"] = {"steps": [{"key": "g", "kind": "gate", "prompt": "ok", "depends_on": []}]}
