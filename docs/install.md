@@ -16,7 +16,7 @@ irm https://raw.githubusercontent.com/kayiik/krinoai/main/scripts/install.ps1 | 
 The installer downloads `krino-windows-x86_64.zip`, verifies its SHA-256 against
 `SHA256SUMS.txt` when present, and installs `krino.exe` to
 `%LOCALAPPDATA%\Programs\Krino`. Override with `KRINO_VERSION` (for example
-`v0.7.0`), `KRINO_INSTALL_DIR`, `KRINO_REPO` or `KRINO_ARCHIVE`.
+`v0.7.1`), `KRINO_INSTALL_DIR`, `KRINO_REPO` or `KRINO_ARCHIVE`.
 
 ### From source
 

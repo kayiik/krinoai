@@ -3,7 +3,7 @@
 #
 # Environment overrides:
 #   KRINO_COMPONENT    krino (default) or krino-relay (Linux x86_64)
-#   KRINO_VERSION      Release tag (e.g. "v0.7.0") or "latest" (default: latest)
+#   KRINO_VERSION      Release tag (e.g. "v0.7.1") or "latest" (default: latest)
 #   KRINO_REPO         GitHub repo "owner/repo" (default: kayiik/krinoai)
 #   KRINO_INSTALL_DIR  Destination folder for krino (default: $HOME/.local/bin)
 #   KRINO_ARCHIVE      Optional local .tar.gz archive path (skips network download)
