@@ -34,7 +34,7 @@ curl -fsSL https://raw.githubusercontent.com/kayiik/krinoai/main/scripts/install
 Installers download the matching archive (`krino-windows-x86_64.zip`, `krino-macos-arm64.tar.gz`,
 `krino-macos-x86_64.tar.gz`, or `krino-linux-x86_64.tar.gz`), verify its SHA-256 against
 `SHA256SUMS.txt` when present, and install `krino` to `%LOCALAPPDATA%\Programs\Krino` (Windows) or
-`~/.local/bin` (macOS/Linux). Override defaults with `KRINO_VERSION` (e.g. `v0.7.0`),
+`~/.local/bin` (macOS/Linux). Override defaults with `KRINO_VERSION` (e.g. `v0.7.1`),
 `KRINO_INSTALL_DIR`, `KRINO_REPO`, or `KRINO_ARCHIVE` (for installing a local archive).
 
 ### Option 2: Install onto `PATH` with Cargo
